@@ -57,6 +57,14 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 400 参数错误，401 凭据无效，403 无权限，404 不存在或不可见，409 版本或状态冲突（含对旧轮或已处理提交的迟到、重复审核）。遇到冲突先重新获取详情。
 
+## Web 工作台
+
+app/page.tsx 是单页客户端组件，app/style.css 提供样式，两者对照 docs/design/Xteam-Flow.html 实现（XT-005）。顶栏按「日程 / 看板 / 项目 / 需求 / 审核」切换视图，窄屏（≤730px）折叠为菜单弹窗；日程视图按成员或项目显示一周日历条（731–900px 显示三天，≤730px 转为日程列表），看板视图提供四列看板与列表两种形态并支持筛选、排序。任务详情为侧滑弹窗，依次展示属性、下一个动作（谁 · 做什么，Skill 可代办的动作标注「Agent 可执行」）、打回记录、逐轮交付记录、任务动态与版本号。
+
+页面只调用 GET /api/tasks、GET /api/drafts、GET /api/notifications/inbox、GET /api/auth/config，以及 POST /api/tasks、POST /api/tasks/{id}/{action}（claim/progress/submit/pass/fail/reject/accept）、POST /api/drafts、POST /api/drafts/{id}/assign、POST /api/auth/logout。列头计数、角标与筛选都基于 GET /api/tasks 返回的同一份列表；可见范围完全由服务端决定（开发者只收到本人任务，页面不提供「看全部」切换）。任务快照 spec.project 可能是项目名（Skill/CLI 派发）或项目 ID（页面表单），显示时统一解析为项目名。请求失败按状态码呈现：403 说明所需角色，409 提供「重新读取」或「基于最新版本重试」，服务端错误提供重试；动作弹窗沿用服务端 Zod 校验（note 必填，空提交时提示原因）。
+
+尚未在 Web 接线、当前经 Skill/API 使用：需求版本编辑、模板与附件、批量派发、工期申请与审批、技术方案提交与评审、日报生成与通知发送。
+
 ## 正式版演进
 
 在业务层保留权限和状态约束，抽离认证及持久化。引入 organizations、memberships、projects、requirements、requirement_versions、tasks、submissions、reviews、events 和通知发件箱。所有资源按组织校验，审核绑定到具体提交。附件使用私有存储和限时授权。模型调用与通知采用持久化作业，按任务版本去重，避免阻塞交互。服务端负责授权与最终状态，Skill 无特权。

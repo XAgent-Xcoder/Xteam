@@ -8,7 +8,7 @@
 
 ## 当前版本 0.1
 
-单机原型，支持手动派发、项目默认负责人、个人任务、四列看板、进度记录、版本化提交、初审、TL 验收和打回。独立审核使用单独演示身份手动操作，未调用模型。无需 Supabase 或模型密钥。
+单机原型，支持手动派发、项目默认负责人、个人任务、四列看板、进度记录、版本化提交、初审、TL 验收和打回。Web 工作台对照 docs/design/Xteam-Flow.html 实现，分为日程、看板、项目、需求、审核五个视图，桌面与窄屏均可操作。独立审核使用单独演示身份手动操作，未调用模型。无需 Supabase 或模型密钥。
 
 ## 启动
 
@@ -99,7 +99,7 @@ curl -X POST http://127.0.0.1:3100/api/tokens \
 
 ### 需求版本、模板与附件
 
-需求支持版本化演进：POST /api/requirements 只需 goal 即可先记一条需求（与旧草稿入口一致），TL 之后用 POST /api/requirements/{id}/versions 编辑生成新版本，旧版本只读保留；POST /api/requirements/{id}/publish 派发时把当前版本号固化进任务快照，之后的编辑产生新版本但不影响已派发任务引用的旧版本。POST /api/requirements/{id}/review（TL 或审核者）可标记评审通过与否，不影响派发校验。组织模板（POST /api/templates 存、GET /api/templates 取）属组织，跨组织不可读；需求创建时可传 template 编号套用模板。附件（POST /api/requirements/{id}/attachments，TL 上传 base64）内容只存本机 .local/attachments/<组织>/，仅 TL 与被派发到该需求的成员可见，下载接口每次重新校验访问权。旧 /api/drafts 接口行为不变；Web 端需求编辑入口由后续任务接线，当前经 Skill/API 使用。
+需求支持版本化演进：POST /api/requirements 只需 goal 即可先记一条需求（与旧草稿入口一致），TL 之后用 POST /api/requirements/{id}/versions 编辑生成新版本，旧版本只读保留；POST /api/requirements/{id}/publish 派发时把当前版本号固化进任务快照，之后的编辑产生新版本但不影响已派发任务引用的旧版本。POST /api/requirements/{id}/review（TL 或审核者）可标记评审通过与否，不影响派发校验。组织模板（POST /api/templates 存、GET /api/templates 取）属组织，跨组织不可读；需求创建时可传 template 编号套用模板。附件（POST /api/requirements/{id}/attachments，TL 上传 base64）内容只存本机 .local/attachments/<组织>/，仅 TL 与被派发到该需求的成员可见，下载接口每次重新校验访问权。旧 /api/drafts 接口行为不变；Web「需求」视图只覆盖私有草稿的保存与派发，需求版本编辑、模板与附件入口由后续任务接线，当前经 Skill/API 使用。
 
 ### 批量派发
 
@@ -145,4 +145,4 @@ export XTEAM_TOKEN="$(node -p "require('./.local/keys.json').tl")"
 python3 skills/xteam/scripts/team.py list
 ```
 
-可以说“记个移动端需求，Google 登录完回原页面，先别派”。之后说“把刚刚那条按 P1、中等、T+2 派给移动端默认负责人，本周五交付，成功回跳且取消后能重试就算通过”。也可以一次给齐信息直接派发。TL 可在对话里查询进度、查看证据、打回和最终验收。自然语言由使用该 Skill 的本地 Agent 理解，服务端执行确定的操作。草稿目前仅通过 Skill/API 管理，派发后进入 Web 看板。
+可以说“记个移动端需求，Google 登录完回原页面，先别派”。之后说“把刚刚那条按 P1、中等、T+2 派给移动端默认负责人，本周五交付，成功回跳且取消后能重试就算通过”。也可以一次给齐信息直接派发。TL 可在对话里查询进度、查看证据、打回和最终验收。自然语言由使用该 Skill 的本地 Agent 理解，服务端执行确定的操作。Web「需求」视图可保存私有草稿并直接派发，派发后进入看板；需求版本编辑、模板与附件仍经 Skill/API 管理。
