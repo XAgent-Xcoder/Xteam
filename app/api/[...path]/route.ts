@@ -11,7 +11,8 @@ async function handle(
     req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] || "";
   try {
     if (path[0] === "auth") return handleAuth(path, req);
-    const body = req.method === "POST" ? await req.json() : null;
+    const body =
+      req.method === "POST" || req.method === "DELETE" ? await req.json().catch(() => null) : null;
     if (path[0] === "tokens")
       return Response.json(handleTokens(path, req.method, token, body), {
         headers: { "Cache-Control": "no-store" },
@@ -29,4 +30,4 @@ async function handle(
     return failure(error);
   }
 }
-export { handle as GET, handle as POST };
+export { handle as GET, handle as POST, handle as DELETE };

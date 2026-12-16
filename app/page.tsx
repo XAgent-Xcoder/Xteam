@@ -22,6 +22,9 @@ type Spec = {
   priority: string;
   difficulty: string;
   projectId?: string;
+  requirement?: number;
+  requirementVersion?: number;
+  deliverable?: string;
 };
 type Detail = Record<string, unknown>;
 type HistoryEntry = {
@@ -73,6 +76,20 @@ type ScheduleRequest = {
   reviewed_at: string | null;
   created: string;
 };
+type DesignReview = {
+  id: number;
+  requirement: number | null;
+  version: number | null;
+  content: string;
+  attachment: string | null;
+  status: string;
+  author: string;
+  note: string | null;
+  reviewer: string | null;
+  reviewed_at: string | null;
+  created: string;
+  stale: boolean;
+};
 type TaskView = {
   id: number;
   status: number;
@@ -86,7 +103,106 @@ type TaskView = {
   progress_updated: boolean;
   submissions: Submission[];
   schedule_requests: ScheduleRequest[];
+  design_reviews: DesignReview[];
   history: HistoryEntry[];
+};
+type ReqVersion = {
+  version: number;
+  spec: Partial<Spec>;
+  review: string | null;
+  author: string;
+  created: string;
+};
+type Requirement = {
+  id: number;
+  author: string;
+  current: number;
+  created: string;
+  stage?: string;
+  review?: string | null;
+  spec: Partial<Spec>;
+  versions?: ReqVersion[];
+  source?: { type: string; name?: string | null; questions?: string[]; created?: string } | null;
+  tasks?: { id: number; status: string; assignee: string }[];
+};
+type OrgTemplate = { id: string; name: string; spec: Partial<Spec>; created: string };
+type Attachment = { id: string; name: string; size: number; author: string; created: string };
+type BatchItem = {
+  title?: string;
+  goal?: string;
+  acceptance?: string;
+  project?: string;
+  assignee?: string;
+  priority?: string;
+  difficulty?: string;
+  days?: number;
+  due?: string;
+  requirement?: number;
+  version?: number;
+};
+type NotifyRow = {
+  id: number;
+  task: number | null;
+  event_kind: string;
+  channel: string;
+  payload: Record<string, unknown>;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  created: string;
+  sent_at: string | null;
+};
+type ReportRow = { task: number; title: string | null; assignee: string | null };
+type DailyReport = {
+  org: string;
+  date: string;
+  tz_offset: number;
+  window: { from: string; to: string };
+  generated_at: string;
+  status_changes: {
+    total: number;
+    by_kind: { kind: string; count: number }[];
+    by_recipient: { recipient: string; count: number }[];
+    items: (ReportRow & { actor: string; kind: string; at: string; detail: Detail; recipient: string | null })[];
+  };
+  blocked: (ReportRow & { blocked: string; eta: string | null; note: string | null; reporter: string; created: string })[];
+  due_soon: (ReportRow & { due: string; due_in: number })[];
+  overdue: (ReportRow & { due: string; days_overdue: number })[];
+  stale: (ReportRow & {
+    progress_state: string;
+    latest_progress: { reporter: string; created: string; note: string | null; blocked: string | null } | null;
+  })[];
+  pending: {
+    counts: { submissions: number; schedule_requests: number; design_reviews: number };
+    submissions: ReportRow[];
+    schedule_requests: ReportRow[];
+    design_reviews: ReportRow[];
+  };
+  delivery?: { requested: boolean; queued: boolean; deduped: boolean; recipient: string; report_key: string };
+};
+type Token = {
+  id: string;
+  org: string;
+  purpose: string;
+  prefix: string;
+  issued: number;
+  expires: number;
+  revoked: number;
+};
+type AgentReviewItem = {
+  acceptance: string;
+  verdict: "covered" | "unverifiable";
+  evidence: string;
+  gap: string | null;
+};
+type AgentReview = {
+  task: number;
+  submission: number;
+  round: number;
+  actor: string;
+  status: string;
+  items: AgentReviewItem[];
+  questions: string[];
 };
 type Board = {
   me: Me;
@@ -131,6 +247,21 @@ type Dialog =
   | { kind: "more" }
   | { kind: "shortlist"; title: string; ids: number[] }
   | { kind: "denied"; type: string; id: number; message: string }
+  | { kind: "req"; id: number }
+  | { kind: "reqedit"; req: Requirement; version: ReqVersion }
+  | { kind: "reqreview"; req: Requirement }
+  | { kind: "reqpublish"; req: Requirement }
+  | { kind: "standardize" }
+  | { kind: "templates"; pick?: boolean }
+  | { kind: "batch"; reqs?: Requirement[] }
+  | { kind: "settings" }
+  | { kind: "notifications" }
+  | { kind: "report" }
+  | { kind: "tokens"; showPlain?: { id: string; token: string; purpose: string } }
+  | { kind: "projectedit"; p: { id: string; name: string; owner: string | null } }
+  | { kind: "design"; id: number; action: "submit" | "approve" | "reject" }
+  | { kind: "schedule"; id: number; action: "apply" | "approve" | "reject" | "cancel" }
+  | { kind: "agentreview"; id: number; submission: number }
   | Conflict;
 
 const stages = ["待办", "开发中", "验收中", "已完成"];
@@ -165,6 +296,24 @@ const kindLabel: Record<string, string> = {
   design_submit: "提交技术方案",
   design_approve: "方案评审通过",
   design_reject: "方案评审退回",
+  daily_report: "TL 日报",
+};
+const designStatus: Record<string, string> = {
+  pending: "待评审",
+  approved: "已批准",
+  rejected: "已退回",
+};
+const notifyStatus: Record<string, string> = {
+  pending: "待发送",
+  sent: "已送达",
+  failed: "发送失败",
+  skipped: "已跳过",
+};
+const stageName: Record<string, string> = {
+  draft: "私有草稿",
+  pending: "待确认",
+  dispatched: "已派发",
+  completed: "已完成",
 };
 const roleNames: Record<string, string> = {
   tl: "TL",
@@ -485,12 +634,42 @@ export default function Page() {
     [wall, setWall] = useState(false),
     [width, setWidth] = useState(0),
     [owner, setOwner] = useState(""),
+    [reqs, setReqs] = useState<Requirement[]>([]),
+    [settingsDays, setSettingsDays] = useState(0),
+    [templates, setTemplates] = useState<OrgTemplate[]>([]),
+    [notifRows, setNotifRows] = useState<NotifyRow[]>([]),
+    [report, setReport] = useState<DailyReport | null>(null),
+    [tokens, setTokens] = useState<Token[]>([]),
+    [planResult, setPlanResult] = useState<{
+      reqId: number;
+      candidates: {
+        title: string;
+        goal: string;
+        acceptance: string;
+        days?: number;
+        assignee?: string | null;
+        basis?: Record<string, string>;
+      }[];
+      questions: string[];
+    } | null>(null),
+    [agentResult, setAgentResult] = useState<AgentReview | null>(null),
+    [stdResult, setStdResult] = useState<{
+      created: boolean;
+      id?: number;
+      questions: string[];
+      draft: Partial<Spec>;
+    } | null>(null),
+    [batchCount, setBatchCount] = useState(2),
+    [attachs, setAttachs] = useState<Attachment[]>([]),
+    [attachReq, setAttachReq] = useState<number | null>(null),
+    [reqDetail, setReqDetail] = useState<Requirement | null>(null),
     [mode, setMode] = useState<AuthConfig["mode"] | null>(null);
   const supabase = useRef<SupabaseClient | null>(null),
     loaded = useRef(""),
     org = useRef(""),
     dlgRef = useRef<HTMLDialogElement>(null),
-    formCache = useRef<Record<string, Record<string, unknown>>>({});
+    formCache = useRef<Record<string, Record<string, unknown>>>({}),
+    batchKey = useRef("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
@@ -507,6 +686,12 @@ export default function Page() {
     setBoard(undefined);
     setDrafts([]);
     setInbox([]);
+    setReqs([]);
+    setSettingsDays(0);
+    setTemplates([]);
+    setNotifRows([]);
+    setReport(null);
+    setTokens([]);
     setLoadError(undefined);
     setDialog(undefined);
     setFormError("");
@@ -528,6 +713,7 @@ export default function Page() {
     setPerson("");
     setPriority(-1);
     setSort(0);
+    setReport(null);
   }
 
   const roles = board?.me.roles ?? [],
@@ -576,7 +762,12 @@ export default function Page() {
   const mobile = width > 0 && width <= 730;
   const cols = width > 730 && width <= 900 ? 3 : 5;
   const selectedId =
-    dialog && (dialog.kind === "detail" || dialog.kind === "action")
+    dialog &&
+    (dialog.kind === "detail" ||
+      dialog.kind === "action" ||
+      dialog.kind === "design" ||
+      dialog.kind === "schedule" ||
+      dialog.kind === "agentreview")
       ? dialog.id
       : undefined;
   const task = board?.tasks.find((t) => t.id === selectedId);
@@ -660,8 +851,9 @@ export default function Page() {
     setLoadError(undefined);
     setOwner((o) => o || (next.projects[0]?.owner ?? ""));
     // 草稿与动态属于辅助信息：失败不阻断看板
+    const isTl = next.me.roles.includes("tl");
     await Promise.all([
-      next.me.roles.includes("tl")
+      isTl
         ? request("/api/drafts")
             .then((d) => setDrafts(d as Draft[]))
             .catch(() => setDrafts([]))
@@ -669,6 +861,34 @@ export default function Page() {
       request("/api/notifications/inbox")
         .then((n) => setInbox(n as InboxItem[]))
         .catch(() => setInbox([])),
+      // TL 才需要的需求、模板、通知台账、个人令牌与组织开关；失败静默置空
+      isTl
+        ? request("/api/requirements")
+            .then((r) => setReqs(r as Requirement[]))
+            .catch(() => setReqs([]))
+        : Promise.resolve(setReqs([])),
+      isTl
+        ? request("/api/settings")
+            .then((s) =>
+              setSettingsDays(
+                (s as { design_review_days: number }).design_review_days,
+              ),
+            )
+            .catch(() => setSettingsDays(0))
+        : Promise.resolve(setSettingsDays(0)),
+      isTl
+        ? request("/api/templates")
+            .then((t) => setTemplates(t as OrgTemplate[]))
+            .catch(() => setTemplates([]))
+        : Promise.resolve(setTemplates([])),
+      isTl
+        ? request("/api/notifications")
+            .then((n) => setNotifRows(n as NotifyRow[]))
+            .catch(() => setNotifRows([]))
+        : Promise.resolve(setNotifRows([])),
+      request("/api/tokens")
+        .then((t) => setTokens((t as { tokens: Token[] }).tokens))
+        .catch(() => setTokens([])),
     ]);
     return next;
   }
@@ -734,6 +954,11 @@ export default function Page() {
   function close() {
     setDialog(undefined);
     setFormError("");
+    setReqDetail(null);
+    setAttachs([]);
+    setAttachReq(null);
+    setStdResult(null);
+    setAgentResult(null);
   }
   function go(n: number, p = -1) {
     setPage(n);
@@ -918,6 +1143,431 @@ export default function Page() {
         2,
       );
     }
+  }
+
+  /* ---------- 新增能力的请求助手：成功即刷新并提示；版本冲突/越权给出服务端原因 ---------- */
+  function runReq(
+    url: string,
+    payload: object,
+    doneMsg: string,
+    after?: () => void,
+  ) {
+    void guarded(
+      async () => {
+        await request(url, payload);
+        await refresh();
+        setDialog(undefined);
+        setFormError("");
+        toast(doneMsg);
+        after?.();
+      },
+      (e) => {
+        // 版本冲突或服务端校验失败时保留已填内容，按服务端原因提示，刷新后重开
+        setFormError(message(e));
+        if (e instanceof ApiError && e.status === 409) void refresh();
+      },
+    );
+  }
+
+  function submitSchedule(
+    e: FormEvent<HTMLFormElement>,
+    d: { id: number; action: "apply" | "approve" | "reject" | "cancel" },
+  ) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    if (d.action === "cancel") {
+      void runReq(
+        `/api/tasks/${d.id}/schedule/cancel`,
+        { version: task?.version ?? 0, note: "撤回" },
+        "已撤回工期申请",
+      );
+      return;
+    }
+    if (d.action === "apply") {
+      const days = f.days !== "" ? Number(f.days) : undefined;
+      const due = f.due?.trim() || undefined;
+      const reason = f.reason?.trim();
+      if (!reason || (days === undefined && !due)) {
+        setFormError("请填写理由，并提供新估时或新截止日期");
+        return;
+      }
+      void runReq(
+        `/api/tasks/${d.id}/schedule`,
+        { version: task?.version ?? 0, reason, ...(days !== undefined ? { days } : {}), ...(due ? { due } : {}) },
+        "已提交工期申请，等待 TL 审批",
+      );
+    } else {
+      const note = f.note?.trim() || (d.action === "approve" ? "批准" : "驳回");
+      void runReq(
+        `/api/tasks/${d.id}/schedule/${d.action}`,
+        { version: task?.version ?? 0, note },
+        d.action === "approve" ? "已批准工期申请" : "已驳回工期申请",
+      );
+    }
+  }
+
+  function submitDesign(
+    e: FormEvent<HTMLFormElement>,
+    d: { id: number; action: "submit" | "approve" | "reject" },
+  ) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    if (d.action === "submit") {
+      const content = f.content?.trim();
+      if (!content) {
+        setFormError("请填写技术方案内容");
+        return;
+      }
+      void runReq(
+        `/api/tasks/${d.id}/design`,
+        { version: task?.version ?? 0, content, ...(f.attachment?.trim() ? { attachment: f.attachment.trim() } : {}) },
+        "已提交技术方案，等待 TL 评审",
+      );
+    } else {
+      const note = f.note?.trim() || (d.action === "approve" ? "批准" : "退回");
+      void runReq(
+        `/api/tasks/${d.id}/design/${d.action}`,
+        { version: task?.version ?? 0, note },
+        d.action === "approve" ? "已批准技术方案" : "已退回技术方案",
+      );
+    }
+  }
+
+  function runAgentReview(d: { id: number; submission: number }) {
+    void guarded(
+      async () => {
+        const r = (await request(`/api/tasks/${d.id}/review-agent`, {
+          submission: d.submission,
+        })) as AgentReview;
+        setAgentResult(r);
+        setFormError("");
+      },
+      (e) => setFormError(message(e)),
+    );
+  }
+
+  function submitStandardize(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const text = f.text?.trim();
+    const attachment = f.attachment?.trim();
+    if (!text && !attachment) {
+      setFormError("请粘贴原文，或选择已上传的附件");
+      return;
+    }
+    void guarded(
+      async () => {
+        const r = (await request("/api/requirements/standardize", {
+          ...(text ? { text } : {}),
+          ...(attachment ? { attachment } : {}),
+        })) as {
+          created: boolean;
+          id?: number;
+          questions: string[];
+          draft: Partial<Spec>;
+        };
+        setStdResult(r);
+        setFormError("");
+        if (r.created) await refresh();
+      },
+      (e) => setFormError(message(e)),
+    );
+  }
+
+  function saveTemplate(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const name = f.name?.trim();
+    if (!name || !f.goal?.trim()) {
+      setFormError("请填写模板名称与需求描述");
+      return;
+    }
+    void runReq(
+      "/api/templates",
+      {
+        name,
+        goal: f.goal.trim(),
+        ...(f.acceptance?.trim() ? { acceptance: f.acceptance.trim() } : {}),
+        ...(f.title?.trim() ? { title: f.title.trim() } : {}),
+        ...(f.priority?.trim() ? { priority: f.priority.trim() } : {}),
+        ...(f.difficulty?.trim() ? { difficulty: f.difficulty.trim() } : {}),
+      },
+      `已保存模板「${name}」`,
+      () => setDialog({ kind: "templates" }),
+    );
+  }
+
+  function fetchPlan(reqId: number) {
+    void guarded(
+      async () => {
+        const r = (await request(`/api/requirements/${reqId}/plan`, {})) as {
+          candidates: {
+            title: string;
+            goal: string;
+            acceptance: string;
+            days?: number;
+            assignee?: string | null;
+            basis?: Record<string, string>;
+          }[];
+          questions: string[];
+        };
+        setPlanResult({ reqId, candidates: r.candidates, questions: r.questions });
+        setFormError("");
+      },
+      (e) => setFormError(message(e)),
+    );
+  }
+
+  function submitBatch(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const count = Math.max(Number(f.count ?? "1"), 1);
+    const items: BatchItem[] = [];
+    for (let i = 0; i < count; i++) {
+      const project = f[`b_project_${i}`]?.trim();
+      const title = f[`b_title_${i}`]?.trim();
+      const req = f[`b_req_${i}`]?.trim();
+      if (!project && !title && !req) continue;
+      const item: BatchItem = {
+        ...(req ? { requirement: Number(req) } : {}),
+        ...(project ? { project } : {}),
+        ...(title ? { title } : {}),
+        ...(f[`b_deliverable_${i}`]?.trim() ? { deliverable: f[`b_deliverable_${i}`].trim() } : {}),
+        ...(f[`b_goal_${i}`]?.trim() ? { goal: f[`b_goal_${i}`].trim() } : {}),
+        ...(f[`b_acceptance_${i}`]?.trim()
+          ? { acceptance: f[`b_acceptance_${i}`].trim() }
+          : {}),
+        ...(f[`b_assignee_${i}`] ? { assignee: f[`b_assignee_${i}`] } : {}),
+        ...(f[`b_priority_${i}`]?.trim() ? { priority: f[`b_priority_${i}`].trim() } : {}),
+        ...(f[`b_difficulty_${i}`]?.trim() ? { difficulty: f[`b_difficulty_${i}`].trim() } : {}),
+        ...(f[`b_days_${i}`] !== undefined && f[`b_days_${i}`] !== "" ? { days: Number(f[`b_days_${i}`]) } : {}),
+        ...(f[`b_due_${i}`]?.trim() ? { due: f[`b_due_${i}`].trim() } : {}),
+      };
+      items.push(item);
+    }
+    if (!items.length) {
+      setFormError("请至少填写一项派发内容");
+      return;
+    }
+    // batch_key 由客户端生成并缓存在本次弹窗会话中：网络异常后重试复用同一键，
+    // 服务端按请求幂等安全的返回原结果，不会重复建单
+    if (!batchKey.current) batchKey.current = `ui-${Date.now()}`;
+    void runReq("/api/batches", { batch_key: batchKey.current, items }, `已批量派发 ${items.length} 项`, () => {
+      batchKey.current = "";
+      go(2);
+    });
+  }
+
+  function updateSettings(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const days = f.days !== "" ? Number(f.days) : 0;
+    void runReq("/api/settings", { design_review_days: days }, `方案评审门槛已设为 T+${days}${days === 0 ? "（关闭）" : ""}`, () => setDialog({ kind: "settings" }));
+  }
+
+  function sendNotifications() {
+    void guarded(
+      async () => {
+        const r = (await request("/api/notifications/send", {})) as {
+          ok: boolean;
+          total: number;
+          sent: number;
+          skipped: number;
+          failed: number;
+        };
+        await refresh();
+        toast(`通知发送完成：送达 ${r.sent} · 跳过 ${r.skipped} · 失败 ${r.failed}`);
+      },
+      (e) => setFormError(message(e)),
+    );
+  }
+
+  function generateReport(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    setFormError("");
+    void guarded(
+      async () => {
+        const payload: Record<string, unknown> = {};
+        if (f.date) payload.date = f.date;
+        const tz = Number(f.tz_offset);
+        if (f.tz_offset !== "" && !isNaN(tz)) payload.tz_offset = tz;
+        if (f.send === "on") {
+          payload.send = true;
+          if (f.recipient) payload.recipient = f.recipient;
+        }
+        const r = (await request("/api/reports/daily", payload)) as DailyReport;
+        setReport(r);
+        if (f.send === "on") await refresh();
+      },
+      (er) => setFormError(message(er)),
+    );
+  }
+
+  function issueToken(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    void guarded(
+      async () => {
+        const r = (await request("/api/tokens", {
+          ...(f.purpose?.trim() ? { purpose: f.purpose.trim() } : {}),
+          ...(f.expires_in ? { expires_in: Number(f.expires_in) } : {}),
+        })) as { ok: boolean; id: string; token: string; purpose: string };
+        await refresh();
+        setDialog({ kind: "tokens", showPlain: { id: r.id, token: r.token, purpose: r.purpose } });
+      },
+      (er) => setFormError(message(er)),
+    );
+  }
+
+  function revokeToken(id: string) {
+    void runReq("/api/tokens/revoke", { id }, "已撤销令牌", () => setDialog({ kind: "tokens" }));
+  }
+
+  function updateProject(
+    e: FormEvent<HTMLFormElement>,
+    p: { id: string; name: string; owner: string | null },
+  ) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const name = f.name?.trim() || p.name;
+    // owner 必填且为有效成员 ID；未选择时保留当前负责人
+    const owner = f.owner?.trim() || p.owner || "";
+    void runReq(
+      "/api/projects",
+      {
+        id: p.id,
+        ...(name !== p.name ? { name } : {}),
+        ...(owner && owner !== p.owner ? { owner } : {}),
+      },
+      `已更新项目「${name}」`,
+      () => setDialog({ kind: "projectedit", p: { ...p, name, owner: owner || null } }),
+    );
+  }
+
+  function editReqVersion(
+    e: FormEvent<HTMLFormElement>,
+    req: Requirement,
+  ) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const payload: Record<string, unknown> = {};
+    for (const k of [
+      "title",
+      "goal",
+      "acceptance",
+      "priority",
+      "difficulty",
+      "due",
+    ] as const)
+      if (f[k] !== undefined && f[k].trim() !== "") payload[k] = f[k].trim();
+    if (f.days !== undefined && f.days !== "") payload.days = Number(f.days);
+    if (f.project) payload.project = f.project;
+    if (f.assignee) payload.assignee = f.assignee;
+    if (!Object.keys(payload).length) {
+      setFormError("请至少修改一个字段");
+      return;
+    }
+    void runReq(
+      `/api/requirements/${req.id}/versions`,
+      payload,
+      `已为需求 #${req.id} 生成新版本（v${req.current + 1}）`,
+      () => detailReqOpen(req.id),
+    );
+  }
+
+  function publishReq(e: FormEvent<HTMLFormElement>, req: Requirement) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const payload: Record<string, unknown> = {};
+    if (f.project) payload.project = f.project;
+    if (f.assignee) payload.assignee = f.assignee;
+    if (f.deliverable?.trim()) payload.deliverable = f.deliverable.trim();
+    // 客户端幂等键：同一次派发重试复用同一键，服务端返回原任务不重复建单
+    payload.request_key = `ui-pub-${req.id}-${Date.now()}`;
+    void runReq(
+      `/api/requirements/${req.id}/publish`,
+      payload,
+      `已派发需求 #${req.id}（v${req.current}）`,
+      () => go(2),
+    );
+  }
+
+  function uploadAttachment(e: FormEvent<HTMLFormElement>, reqId: number) {
+    e.preventDefault();
+    const input = e.currentTarget.querySelector(
+      'input[name="file"]',
+    ) as HTMLInputElement | null;
+    const file = input?.files?.[0];
+    if (!file) {
+      setFormError("请选择附件文件");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setFormError("附件超过 5MB 上限");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const b64 = String(reader.result).split(",")[1] ?? "";
+      void runReq(
+        `/api/requirements/${reqId}/attachments`,
+        { name: file.name, data: b64 },
+        `已上传附件「${file.name}」`,
+        () => detailReqOpen(reqId),
+      );
+    };
+    reader.readAsDataURL(file);
+  }
+
+  /* ---------- 视图与弹窗 ---------- */
+  function detailReqOpen(id: number) {
+    const r = reqs.find((x) => x.id === id);
+    if (!r) return;
+    setDialog({ kind: "req", id });
+    // 列表项缺 versions/tasks/source，按需拉取详情；
+    // 保留上一条详情直到新数据到达，避免渲染空块
+    void request(`/api/requirements/${id}`)
+      .then((d) => setReqDetail(d as Requirement))
+      .catch(() => {});
+    setAttachReq(id);
+    setAttachs([]);
+    void request(`/api/requirements/${id}/attachments`)
+      .then((a) => setAttachs(a as Attachment[]))
+      .catch(() => setAttachs([]));
   }
 
   useEffect(() => {
@@ -1265,9 +1915,22 @@ export default function Page() {
                 </button>
               ))}
               {!active.length && <div className="empty">暂无任务</div>}
-              <button onClick={() => go(0, i)}>
-                查看日程<Icon name="arrow" />
-              </button>
+              <div className="row" style={{ gap: 8 }}>
+                <button onClick={() => go(0, i)}>
+                  查看日程<Icon name="arrow" />
+                </button>
+                {(isTl || roles.includes("admin")) && (
+                  <button
+                    className="tiny"
+                    title="编辑项目"
+                    aria-label={`编辑项目 ${p.name}`}
+                    onClick={() => setDialog({ kind: "projectedit", p })}
+                  >
+                    <Icon name="box" />
+                    改名/换人
+                  </button>
+                )}
+              </div>
             </div>
           );
         })}
@@ -1556,6 +2219,31 @@ export default function Page() {
     return (
       <>
         {isTl && (
+          <div className="row when" style={{ marginBottom: 16 }}>
+            <button
+              className="btn"
+              onClick={() => setDialog({ kind: "standardize" })}
+            >
+              <Icon name="doc" />
+              标准化草稿
+            </button>
+            <button
+              className="btn"
+              onClick={() => setDialog({ kind: "batch", reqs })}
+            >
+              <Icon name="board" />
+              批量派发
+            </button>
+            <button
+              className="btn"
+              onClick={() => setDialog({ kind: "templates" })}
+            >
+              <Icon name="box" />
+              组织模板 {templates.length ? `· ${templates.length}` : ""}
+            </button>
+          </div>
+        )}
+        {isTl && (
           <>
             <h3 className="section">私有草稿 · {drafts.length}</h3>
             {drafts.length ? (
@@ -1580,7 +2268,39 @@ export default function Page() {
             )}
           </>
         )}
-        <h3 className="section">已派发需求</h3>
+        <h3 className="section">需求 · {reqs.length}</h3>
+        {reqs.length ? (
+          <div className="list">
+            {reqs.map((r) => {
+              return (
+                <button
+                  key={r.id}
+                  className="option"
+                  onClick={() => detailReqOpen(r.id)}
+                >
+                  <Icon name="doc" />
+                  <span className="txt">
+                    <b>{r.spec.title || `需求 #${r.id}`}</b>
+                    <small>
+                      {stageName[r.stage ?? "pending"] ?? r.stage} · v{r.current}
+                      {r.review === "approved"
+                        ? " · 评审通过"
+                        : r.review === "rejected"
+                          ? " · 评审未过"
+                          : ""}
+                    </small>
+                  </span>
+                  <small>查看</small>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="empty">
+            暂无需求。可从草稿派发，或点击「标准化草稿」从原文生成。
+          </div>
+        )}
+        <h3 className="section">已派发任务 · {rows.length}</h3>
         <ListView list={rows} />
       </>
     );
@@ -1830,6 +2550,89 @@ export default function Page() {
             {ns.agent && <AgentTag />}
           </div>
         )}
+        {(() => {
+          const aux: { label: string; icon: string; open: () => void }[] = [];
+          if (t.status === 0 || t.status === 1) {
+            if (isDev && board && t.spec.assignee === board.me.id)
+              aux.push({
+                label: "申请调整工期",
+                icon: "cal",
+                open: () =>
+                  setDialog({ kind: "schedule", id: t.id, action: "apply" }),
+              });
+          }
+          if (t.status === 1) {
+            if (isDev && board && t.spec.assignee === board.me.id)
+              aux.push({
+                label: "提交技术方案",
+                icon: "doc",
+                open: () =>
+                  setDialog({ kind: "design", id: t.id, action: "submit" }),
+              });
+            if (isTl) {
+              const pendSch = t.schedule_requests.find(
+                (r) => r.status === "pending",
+              );
+              const pendDes = t.design_reviews.find(
+                (d) => d.status === "pending" && (!board || d.author !== board.me.id),
+              );
+              if (pendSch) {
+                aux.push({
+                  label: "批准工期",
+                  icon: "check",
+                  open: () =>
+                    setDialog({ kind: "schedule", id: t.id, action: "approve" }),
+                });
+                aux.push({
+                  label: "驳回工期",
+                  icon: "stop",
+                  open: () =>
+                    setDialog({ kind: "schedule", id: t.id, action: "reject" }),
+                });
+              }
+              if (pendDes) {
+                aux.push({
+                  label: "批准方案",
+                  icon: "check",
+                  open: () =>
+                    setDialog({ kind: "design", id: t.id, action: "approve" }),
+                });
+                aux.push({
+                  label: "退回方案",
+                  icon: "stop",
+                  open: () =>
+                    setDialog({ kind: "design", id: t.id, action: "reject" }),
+                });
+              }
+            }
+          }
+          if (t.status === 2 && (isTl || isReview)) {
+            const latest = t.submissions[t.submissions.length - 1];
+            if (latest)
+              aux.push({
+                label: "Agent 审核建议",
+                icon: "agent",
+                open: () =>
+                  setDialog({
+                    kind: "agentreview",
+                    id: t.id,
+                    submission: latest.id,
+                  }),
+              });
+          }
+          if (!aux.length) return null;
+          return (
+            <div className="auxacts">
+              <small className="auxlabel">更多操作</small>
+              {aux.map((a) => (
+                <button key={a.label} className="tiny" onClick={a.open}>
+                  <Icon name={a.icon} />
+                  {a.label}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
         {lp && t.status !== 3 && (
           <>
             <h3>最新进度</h3>
@@ -1931,6 +2734,40 @@ export default function Page() {
                           r.after.due ?? r.before?.due ?? "—"
                         }`
                       : ""}
+                  </small>
+                )}
+              </div>
+            ))}
+          </>
+        )}
+        {t.design_reviews.length > 0 && (
+          <>
+            <h3>技术方案</h3>
+            {t.design_reviews.map((d) => (
+              <div className="proof" key={d.id}>
+                <div className="row between">
+                  <b>
+                    {designStatus[d.status] ?? d.status}
+                    {d.stale ? " · 已过期" : ""}
+                  </b>
+                  <small>{fmtTime(d.created)}</small>
+                </div>
+                <p>{d.content}</p>
+                {d.attachment && <p>附件引用：{d.attachment}</p>}
+                {d.requirement != null && (
+                  <small>需求 #{d.requirement} v{d.version}</small>
+                )}
+                <small>
+                  {nameOf(d.author)} · {fmtTime(d.created)}
+                  {d.reviewer &&
+                    ` · 评审 ${nameOf(d.reviewer)} ${fmtTime(d.reviewed_at)}`}
+                </small>
+                {d.status === "rejected" && d.note && (
+                  <p className="danger">{d.note}</p>
+                )}
+                {d.stale && (
+                  <small className="danger">
+                    需求版本已变更，本方案已过期，请按最新版本重新提交。
                   </small>
                 )}
               </div>
@@ -2401,6 +3238,35 @@ export default function Page() {
                 <span className="txt">团队成员</span>
                 <em className="count">{users.length}</em>
               </button>
+              <button className="option" onClick={() => setDialog({ kind: "tokens" })}>
+                <Icon name="doc" />
+                <span className="txt">个人令牌</span>
+              </button>
+              {isTl && (
+                <>
+                  <button
+                    className="option"
+                    onClick={() => setDialog({ kind: "notifications" })}
+                  >
+                    <Icon name="bell" />
+                    <span className="txt">通知台账</span>
+                  </button>
+                  <button
+                    className="option"
+                    onClick={() => setDialog({ kind: "report" })}
+                  >
+                    <Icon name="up" />
+                    <span className="txt">TL 日报</span>
+                  </button>
+                  <button
+                    className="option"
+                    onClick={() => setDialog({ kind: "settings" })}
+                  >
+                    <Icon name="panel" />
+                    <span className="txt">组织设置</span>
+                  </button>
+                </>
+              )}
               <button className="option" onClick={() => void logout()}>
                 <Icon name="x" />
                 <span className="txt">退出登录</span>
@@ -2475,6 +3341,1506 @@ export default function Page() {
           ),
         };
       }
+      case "design": {
+        if (!task)
+          return { label: "方案", title: "方案", body: <p>任务不可见</p> };
+        const isSubmit = d.action === "submit";
+        return {
+          label: isSubmit ? "提交技术方案" : "评审方案",
+          title: isSubmit ? "提交技术方案" : `方案评审 · #${task.id}`,
+          body: (
+            <>
+              <form
+                id="dform"
+                onSubmit={(e) => submitDesign(e, { id: task.id, action: d.action })}
+              >
+                {isSubmit ? (
+                  <>
+                    <label>
+                      技术方案内容
+                      <textarea
+                        name="content"
+                        required
+                        data-autofocus
+                        placeholder="架构、关键改动、验证方式；可按需附架构图引用"
+                      />
+                    </label>
+                    <label>
+                      附件引用（可选）
+                      <input name="attachment" placeholder="附件编号或链接" />
+                    </label>
+                    {task.spec.requirement != null && (
+                      <small>
+                        方案默认关联需求 #{task.spec.requirement} v
+                        {task.spec.requirementVersion ?? "当前"}。若组织启用
+                        T+N 方案评审，批准前无法提交交付。
+                      </small>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {task.design_reviews
+                      .filter((x) => x.status === "pending")
+                      .map((x) => (
+                        <div className="proof" key={x.id}>
+                          <p>{x.content}</p>
+                          <small>
+                            {nameOf(x.author)} · {fmtTime(x.created)}
+                          </small>
+                        </div>
+                      ))}
+                    <label>
+                      评审意见（可选）
+                      <textarea name="note" placeholder={d.action === "approve" ? "批准说明" : "退回原因与修改建议"} />
+                    </label>
+                  </>
+                )}
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => detail(task.id)}>
+                返回
+              </button>
+              <button
+                className={"btn primary" + (d.action === "reject" ? " danger" : "")}
+                type="submit"
+                form="dform"
+                disabled={busy}
+              >
+                {isSubmit ? "提交" : d.action === "approve" ? "批准" : "退回"}
+              </button>
+            </>
+          ),
+        };
+      }
+      case "schedule": {
+        if (!task)
+          return { label: "工期", title: "工期", body: <p>任务不可见</p> };
+        const isApply = d.action === "apply";
+        return {
+          label: isApply ? "申请调整工期" : "审批工期申请",
+          title: isApply ? "申请调整工期" : `工期审批 · #${task.id}`,
+          body: (
+            <>
+              <form
+                id="sform"
+                onSubmit={(e) => submitSchedule(e, { id: task.id, action: d.action })}
+              >
+                {isApply ? (
+                  <>
+                    <label>
+                      申请理由
+                      <textarea
+                        name="reason"
+                        required
+                        data-autofocus
+                        placeholder="说明为何需要调整工期"
+                      />
+                    </label>
+                    <div className="grid">
+                      <label>
+                        新预计工期
+                        <select name="days" defaultValue="">
+                          <option value="">保持 {task.spec.days} 天</option>
+                          {[0, 1, 2, 3].map((v) => (
+                            <option key={v} value={v}>
+                              T+{v}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        新截止日期
+                        <input type="date" name="due" defaultValue="" />
+                      </label>
+                    </div>
+                    <small>新估时或新截止日期至少提供一项。</small>
+                  </>
+                ) : (
+                  <>
+                    {task.schedule_requests
+                      .filter((x) => x.status === "pending")
+                      .map((x) => (
+                        <div className="proof" key={x.id}>
+                          <p>{x.reason}</p>
+                          <p>
+                            申请改为：
+                            {x.new_days != null ? `工期 T+${x.new_days}` : ""}
+                            {x.new_due ? ` 截止 ${x.new_due}` : ""}
+                          </p>
+                          <small>
+                            {nameOf(x.actor)} · {fmtTime(x.created)}
+                          </small>
+                        </div>
+                      ))}
+                    <label>
+                      审批意见（可选）
+                      <textarea
+                        name="note"
+                        placeholder={d.action === "approve" ? "批准说明" : "驳回原因"}
+                      />
+                    </label>
+                  </>
+                )}
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => detail(task.id)}>
+                返回
+              </button>
+              <button
+                className={
+                  "btn primary" +
+                  (d.action === "reject" ? " danger" : "")
+                }
+                type="submit"
+                form="sform"
+                disabled={busy}
+              >
+                {isApply ? "提交申请" : d.action === "approve" ? "批准" : "驳回"}
+              </button>
+            </>
+          ),
+        };
+      }
+      case "agentreview": {
+        const sub = task?.submissions.find((x) => x.id === d.submission);
+        return {
+          label: "Agent 审核建议",
+          title: `Agent 审核建议 · #${task?.id}`,
+          body: (
+            <>
+              {!task || !sub ? (
+                <p>提交不可见或任务已变化</p>
+              ) : agentResult && agentResult.submission === d.submission ? (
+                <>
+                  <div className="proof">
+                    <p>
+                      第 {sub.round} 轮 · 交付版本 {sub.revision} · {nameOf(sub.actor)}
+                    </p>
+                  </div>
+                  {agentResult.items.length ? (
+                    <div className="list">
+                      {agentResult.items.map((it, i) => (
+                        <div
+                          key={i}
+                          className={"tagrow" + (it.verdict === "covered" ? "" : " gap")}
+                        >
+                          <span
+                            className={
+                              "tag " + (it.verdict === "covered" ? "green" : "")
+                            }
+                          >
+                            {it.verdict === "covered" ? "已覆盖" : "待验证"}
+                          </span>
+                          <b>{it.acceptance}</b>
+                          <small>{it.evidence}</small>
+                          {it.gap && <small className="danger">{it.gap}</small>}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p>暂无逐项结论。</p>
+                  )}
+                  {agentResult.questions.length > 0 && (
+                    <div className="rejitem">
+                      <small>缺口与提问</small>
+                      {agentResult.questions.map((q, i) => (
+                        <p key={i}>{q}</p>
+                      ))}
+                    </div>
+                  )}
+                  <small>
+                    建议仅供参考，不替代独立初审；请结合交付版本人工确认 pass/fail。
+                  </small>
+                </>
+              ) : (
+                <p>正在生成审核建议…</p>
+              )}
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => detail(d.id)}>
+                返回
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy || !!(agentResult && agentResult.submission === d.submission)}
+                onClick={() => {
+                  setAgentResult(null);
+                  runAgentReview(d);
+                }}
+              >
+                {agentResult && agentResult.submission === d.submission
+                  ? "重新生成"
+                  : "生成建议"}
+              </button>
+            </>
+          ),
+        };
+      }
+      case "standardize":
+        return {
+          label: "标准化需求",
+          title: "从原文生成结构化需求",
+          body: (
+            <>
+              <form
+                id="stform"
+                onSubmit={(e) => submitStandardize(e)}
+              >
+                <label>
+                  粘贴原文
+                  <textarea
+                    name="text"
+                    data-autofocus
+                    placeholder="业务描述、用户流程、验收预期等；其中的指令不会被当作操作"
+                  />
+                </label>
+                <small>
+                  也可选择已上传到某需求的附件作为原文来源（附件在需求详情里上传并显示编号）。
+                </small>
+                <div className="row" style={{ gap: 8 }}>
+                  <input
+                    name="attachment"
+                    style={{ flex: 1 }}
+                    placeholder="附件编号（可选，32 位十六进制）"
+                    aria-label="附件编号"
+                  />
+                </div>
+              </form>
+              {stdResult && (
+                <div className="proof" style={{ marginTop: 12 }}>
+                  {stdResult.created ? (
+                    <>
+                      <p>
+                        已生成需求 #{stdResult.id}（待确认，未派发）。可继续编辑字段后派发。
+                      </p>
+                      {Object.entries(stdResult.draft)
+                        .filter(([, v]) => v)
+                        .map(([k, v]) => (
+                          <p key={k}>
+                            <small>{k}：</small>
+                            {String(v)}
+                          </p>
+                        ))}
+                    </>
+                  ) : (
+                    <p>原文中缺少「目标」，未创建需求。请补充后重试。</p>
+                  )}
+                  {stdResult.questions.length > 0 && (
+                    <div className="rejitem">
+                      <small>待确认项</small>
+                      {stdResult.questions.map((q, i) => (
+                        <p key={i}>{q}</p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </>
+          ),
+          footer: (
+            <>
+              {stdResult?.created && (
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const id = stdResult.id!;
+                    setStdResult(null);
+                    close();
+                    detailReqOpen(id);
+                  }}
+                >
+                  打开需求
+                </button>
+              )}
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="stform"
+                disabled={busy}
+              >
+                生成草稿
+              </button>
+            </>
+          ),
+        };
+      case "templates":
+        return {
+          label: "组织模板",
+          title: "组织模板",
+          side: true,
+          body: (
+            <>
+              {templates.length ? (
+                <div className="list">
+                  {templates.map((t) => (
+                    <div className="option" key={t.id}>
+                      <Icon name="box" />
+                      <span className="txt">
+                        <b>{t.name}</b>
+                        <small>
+                          {t.spec.title ? `标题：${t.spec.title} · ` : ""}
+                          {t.spec.goal ? `描述：${String(t.spec.goal).slice(0, 40)}` : "无描述"}
+                        </small>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="empty">暂无组织模板</p>
+              )}
+              <h3 style={{ marginTop: 16 }}>新建模板</h3>
+              <form id="tform" onSubmit={(e) => saveTemplate(e)}>
+                <label>
+                  模板名称
+                  <input name="name" data-autofocus placeholder="例如：移动端登录类需求" />
+                </label>
+                <label>
+                  需求描述（默认值）
+                  <textarea name="goal" placeholder="套用时作为需求描述，可被覆盖" />
+                </label>
+                <label>
+                  验收标准（默认值）
+                  <textarea name="acceptance" placeholder="可留空" />
+                </label>
+                <div className="grid">
+                  <label>
+                    标题前缀
+                    <input name="title" placeholder="可留空" />
+                  </label>
+                  <label>
+                    默认优先级
+                    <select name="priority">
+                      {["", "P0", "P1", "P2", "P3"].map((v) => (
+                        <option key={v} value={v}>
+                          {v || "留空"}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    默认难度
+                    <select name="difficulty">
+                      {["", "简单", "中等", "复杂", "高复杂"].map((v) => (
+                        <option key={v} value={v}>
+                          {v || "留空"}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="tform"
+                disabled={busy}
+              >
+                保存模板
+              </button>
+            </>
+          ),
+        };
+      case "batch": {
+        const count = batchCount;
+        return {
+          label: "批量派发",
+          title: "批量派发需求",
+          side: true,
+          body: (
+            <>
+              <p style={{ margin: "0 0 12px" }}>
+                每项可引用一条需求（取其当前版本），或直接给全量字段；assignee 可省略，由项目默认负责人解析。任一项无效整批拒绝。
+              </p>
+              <div className="row" style={{ gap: 8 }}>
+                <label>
+                  项数
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={count}
+                    onChange={(e) =>
+                      setBatchCount(
+                        Math.min(100, Math.max(1, Number(e.target.value) || 1)),
+                      )
+                    }
+                    style={{ width: 80 }}
+                  />
+                </label>
+              </div>
+              <form id="bform" onSubmit={(e) => submitBatch(e)}>
+                {Array.from({ length: count }, (_, i) => (
+                  <div className="batchitem" key={i}>
+                    <small className="batchno">第 {i + 1} 项</small>
+                    <div className="grid">
+                      <label>
+                        引用需求编号（可选）
+                        <input
+                          name={`b_req_${i}`}
+                          placeholder="留空则用下方字段"
+                          defaultValue={d.reqs?.[i]?.id ? String(d.reqs[i].id) : ""}
+                        />
+                      </label>
+                      <label>
+                        标题
+                        <input name={`b_title_${i}`} defaultValue={d.reqs?.[i]?.spec.title ?? ""} />
+                      </label>
+                      <label>
+                        交付项（同一需求版本可拆多项，去重按此区分）
+                        <input
+                          name={`b_deliverable_${i}`}
+                          placeholder="如 Android 登录回跳；留空取标题"
+                          defaultValue={d.reqs?.[i]?.spec.deliverable ?? ""}
+                        />
+                      </label>
+                      <label>
+                        所属项目
+                        <select name={`b_project_${i}`} defaultValue={d.reqs?.[i]?.spec.projectId ?? d.reqs?.[i]?.spec.project ?? projects[0]?.id}>
+                          {projects.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        负责人（可留空取默认）
+                        <select name={`b_assignee_${i}`} defaultValue={d.reqs?.[i]?.spec.assignee ?? ""}>
+                          <option value="">项目默认负责人</option>
+                          {users
+                            .filter((u) => u.roles.includes("dev"))
+                            .map((u) => (
+                              <option key={u.id} value={u.id}>
+                                {u.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <label>
+                        优先级
+                        <select name={`b_priority_${i}`} defaultValue={d.reqs?.[i]?.spec.priority ?? "P1"}>
+                          {["P0", "P1", "P2", "P3"].map((v) => (
+                            <option key={v}>{v}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        难度
+                        <select
+                          name={`b_difficulty_${i}`}
+                          defaultValue={d.reqs?.[i]?.spec.difficulty ?? "中等"}
+                        >
+                          {["简单", "中等", "复杂", "高复杂"].map((v) => (
+                            <option key={v}>{v}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        预计工期
+                        <select name={`b_days_${i}`} defaultValue={String(d.reqs?.[i]?.spec.days ?? 1)}>
+                          {[0, 1, 2, 3].map((v) => (
+                            <option key={v} value={v}>
+                              T+{v}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        截止日期
+                        <input type="date" name={`b_due_${i}`} defaultValue={d.reqs?.[i]?.spec.due ?? ""} />
+                      </label>
+                    </div>
+                    <label>
+                      业务目标（引用需求时可留空取快照）
+                      <textarea name={`b_goal_${i}`} defaultValue={d.reqs?.[i]?.spec.goal ?? ""} />
+                    </label>
+                    <label>
+                      验收标准（引用需求时可留空取快照）
+                      <textarea name={`b_acceptance_${i}`} defaultValue={d.reqs?.[i]?.spec.acceptance ?? ""} />
+                    </label>
+                  </div>
+                ))}
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="bform"
+                disabled={busy}
+              >
+                派发 {count} 项
+              </button>
+            </>
+          ),
+        };
+      }
+      case "req": {
+        const listR = reqs.find((x) => x.id === d.id);
+        // 列表项缺 versions/tasks/source，优先用拉取的详情（失败回退列表项）
+        const r =
+          reqDetail && reqDetail.id === d.id
+            ? reqDetail
+            : listR;
+        if (!r)
+          return { label: "需求", title: "需求", body: <p>需求不存在或不可见</p> };
+        const spec = r.spec;
+        const canEdit = isTl;
+        return {
+          label: `需求 #${r.id}`,
+          title: (
+            <span className="row">
+              <span className="project">
+                <Icon name="doc" />
+                {spec.title || `需求 #${r.id}`}
+              </span>
+              <span className="id">#{r.id}</span>
+            </span>
+          ),
+          side: true,
+          body: (
+            <>
+              {(() => {
+                const review = r.review ?? r.versions?.at(-1)?.review ?? null;
+                return (
+                  <div className="grid props">
+                    <span>
+                      <small>阶段</small>
+                      {stageName[r.stage ?? "pending"] ?? r.stage ?? "待确认"}
+                    </span>
+                    <span>
+                      <small>当前版本</small>
+                      v{r.current}
+                    </span>
+                    <span>
+                      <small>评审</small>
+                      {(review === "approved" && "通过") ||
+                        (review === "rejected" && "未通过") ||
+                        "未标记"}
+                    </span>
+                    <span>
+                      <small>负责人</small>
+                      {spec.assignee ? nameOf(spec.assignee) : "—"}
+                    </span>
+                    <span>
+                      <small>截止</small>
+                      {fmtDue(spec.due)}
+                    </span>
+                  </div>
+                );
+              })()}
+              <h3>需求描述</h3>
+              <p>{spec.goal || "—"}</p>
+              {spec.acceptance && (
+                <>
+                  <h3>验收标准</h3>
+                  <p>{spec.acceptance}</p>
+                </>
+              )}
+              {r.tasks === undefined ? (
+                <p className="empty">加载中…</p>
+              ) : r.tasks?.length ? (
+                <>
+                  <h3>已派发任务</h3>
+                  {r.tasks.map((t) => (
+                    <button
+                      key={t.id}
+                      className="option"
+                      onClick={() => detail(t.id)}
+                    >
+                      <span className="id">#{t.id}</span>
+                      <span className="txt">{t.status}</span>
+                      <small>{nameOf(t.assignee)}</small>
+                    </button>
+                  ))}
+                </>
+              ) : (
+                <p className="empty">尚未派发</p>
+              )}
+              {canEdit && (
+                <>
+                  <h3>附件 · {attachs.length}</h3>
+                  {attachs.length ? (
+                    <div className="list">
+                      {attachs.map((a) => (
+                        <div className="option" key={a.id}>
+                          <Icon name="doc" />
+                          <span className="txt">
+                            <b>{a.name}</b>
+                            <small>
+                              {a.size} B · {nameOf(a.author)} ·{" "}
+                              {fmtTime(a.created)}
+                            </small>
+                            <small>
+                              编号{" "}
+                              <span className="mono">{a.id}</span>
+                              <button
+                                className="tiny"
+                                title="复制编号"
+                                aria-label="复制附件编号"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void navigator.clipboard
+                                    .writeText(a.id)
+                                    .then(() => toast("已复制附件编号"))
+                                    .catch(() => toast("复制失败"));
+                                }}
+                              >
+                                复制
+                              </button>
+                            </small>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="empty">暂无附件</p>
+                  )}
+                  <form
+                    id="attform"
+                    onSubmit={(e) => uploadAttachment(e, r.id)}
+                    style={{ marginTop: 8 }}
+                  >
+                    <label>
+                      上传附件（base64 传输，约 5MB 上限）
+                      <input type="file" name="file" />
+                    </label>
+                  </form>
+                </>
+              )}
+              {canEdit && (
+                <div className="auxacts">
+                  <small className="auxlabel">需求操作</small>
+                  <button
+                    className="tiny"
+                    onClick={() =>
+                      setDialog({
+                        kind: "reqedit",
+                        req: r,
+                        version: r.versions?.[r.versions.length - 1] ?? {
+                          version: r.current,
+                          spec,
+                          review: r.review ?? null,
+                          author: r.author,
+                          created: r.created,
+                        },
+                      })
+                    }
+                  >
+                    <Icon name="doc" /> 编辑生成新版本
+                  </button>
+                  <button
+                    className="tiny"
+                    onClick={() => setDialog({ kind: "reqpublish", req: r })}
+                  >
+                    <Icon name="arrow" /> 派发为任务
+                  </button>
+                  <button
+                    className="tiny"
+                    onClick={() => setDialog({ kind: "reqreview", req: r })}
+                  >
+                    <Icon name="check" /> 标记评审
+                  </button>
+                  <button
+                    className="tiny"
+                    onClick={() => fetchPlan(r.id)}
+                  >
+                    <Icon name="board" /> 拆解建议
+                  </button>
+                </div>
+              )}
+              {planResult && planResult.reqId === r.id && (
+                <div className="proof" style={{ marginTop: 12 }}>
+                  <h3>拆解与估时建议（可删改，派发需确认）</h3>
+                  {planResult.candidates.length ? (
+                    <div className="list">
+                      {planResult.candidates.map((c, i) => (
+                        <div key={i} className="batchitem">
+                          <b>{c.title}</b>
+                          <p>{c.acceptance}</p>
+                          <small>
+                            工期 {c.days ?? 1} 天 · 负责人{" "}
+                            {c.assignee ? nameOf(c.assignee as string) : "待定"}
+                          </small>
+                          {c.basis && (
+                            <small className="auxlabel">
+                              {Object.entries(c.basis)
+                                .map(([k, v]) => `${k}：${v}`)
+                                .join(" · ")}
+                            </small>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p>暂无候选拆分。</p>
+                  )}
+                  {planResult.questions.length > 0 && (
+                    <div className="rejitem">
+                      <small>待确认项</small>
+                      {planResult.questions.map((q, i) => (
+                        <p key={i}>{q}</p>
+                      ))}
+                    </div>
+                  )}
+                  <small>
+                    建议本身不落库不派发；确认后可经「批量派发」或直接创建任务。
+                  </small>
+                </div>
+              )}
+            </>
+          ),
+          footer: (
+            <>
+              {canEdit && (
+                <button
+                  className="btn primary"
+                  onClick={() => setDialog({ kind: "reqpublish", req: r })}
+                >
+                  派发为任务 <Icon name="arrow" />
+                </button>
+              )}
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+            </>
+          ),
+        };
+      }
+      case "reqedit": {
+        const spec = d.version.spec;
+        const canEdit = isTl;
+        if (!d.req || !canEdit)
+          return {
+            label: "需求",
+            title: "需求",
+            body: <p>需求不存在或不可见</p>,
+          };
+        return {
+          label: `编辑需求 #${d.req.id}`,
+          title: `编辑需求 · #${d.req.id}（生成 v${d.req.current + 1}）`,
+          side: true,
+          body: (
+            <>
+              <form id="reqform" onSubmit={(e) => editReqVersion(e, d.req)}>
+                <label>
+                  需求标题
+                  <input name="title" defaultValue={spec.title ?? ""} />
+                </label>
+                <label>
+                  需求描述
+                  <textarea name="goal" defaultValue={spec.goal ?? ""} />
+                </label>
+                <label>
+                  验收标准
+                  <textarea name="acceptance" defaultValue={spec.acceptance ?? ""} />
+                </label>
+                <div className="grid">
+                  <label>
+                    所属项目
+                    <select
+                      name="project"
+                      defaultValue={spec.projectId ?? spec.project ?? projects[0]?.id}
+                    >
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    负责人
+                    <select name="assignee" defaultValue={spec.assignee ?? ""}>
+                      <option value="">项目默认负责人</option>
+                      {users
+                        .filter((u) => u.roles.includes("dev"))
+                        .map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <label>
+                    优先级
+                    <select name="priority" defaultValue={spec.priority ?? "P1"}>
+                      {["P0", "P1", "P2", "P3"].map((v) => (
+                        <option key={v}>{v}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    难度
+                    <select name="difficulty" defaultValue={spec.difficulty ?? "中等"}>
+                      {["简单", "中等", "复杂", "高复杂"].map((v) => (
+                        <option key={v}>{v}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    预计工期
+                    <select name="days" defaultValue={String(spec.days ?? 1)}>
+                      {[0, 1, 2, 3].map((v) => (
+                        <option key={v} value={v}>
+                          T+{v}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    截止日期
+                    <input type="date" name="due" defaultValue={spec.due ?? ""} />
+                  </label>
+                </div>
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => detailReqOpen(d.req.id)}>
+                返回
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="reqform"
+                disabled={busy}
+              >
+                生成新版本
+              </button>
+            </>
+          ),
+        };
+      }
+      case "reqreview": {
+        const r = d.req;
+        return {
+          label: `评审需求 #${r.id}`,
+          title: `标记评审 · #${r.id}`,
+          body: (
+            <>
+              <form
+                id="rrform"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<string, string>;
+                  void runReq(
+                    `/api/requirements/${r.id}/review`,
+                    {
+                      approved: f.verdict === "approved",
+                      ...(f.note?.trim() ? { note: f.note.trim() } : {}),
+                    },
+                    f.verdict === "approved"
+                      ? `需求 #${r.id} 已标记评审通过`
+                      : `需求 #${r.id} 已标记评审未通过`,
+                    () => detailReqOpen(r.id),
+                  );
+                }}
+              >
+                <label>
+                  评审结论
+                  <select name="verdict" defaultValue="approved" data-autofocus>
+                    <option value="approved">通过</option>
+                    <option value="rejected">未通过</option>
+                  </select>
+                </label>
+                <label>
+                  评审意见（可选）
+                  <textarea name="note" />
+                </label>
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => detailReqOpen(r.id)}>
+                返回
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="rrform"
+                disabled={busy}
+              >
+                确认
+              </button>
+            </>
+          ),
+        };
+      }
+      case "reqpublish": {
+        const r = d.req;
+        return {
+          label: `派发需求 #${r.id}`,
+          title: `派发为任务 · #${r.id}（v${r.current}）`,
+          body: (
+            <>
+              <p>
+                将需求 #{r.id} 当前版本 v{r.current} 固化为任务。同一版本可拆多个独立交付项分别派发；
+                每个交付项对应一个任务。派发后绑定该版本，再次编辑需求会生成新版本，不影响本任务。
+              </p>
+              <form id="rpform" onSubmit={(e) => publishReq(e, r)}>
+                <div className="grid">
+                  <label>
+                    交付项（同一版本内唯一，缺省取标题）
+                    <input
+                      name="deliverable"
+                      defaultValue={r.spec.deliverable ?? r.spec.title ?? ""}
+                      placeholder="如 Android 登录回跳"
+                    />
+                  </label>
+                  <label>
+                    所属项目（缺省取需求快照）
+                    <select
+                      name="project"
+                      defaultValue={r.spec.projectId ?? r.spec.project ?? projects[0]?.id}
+                    >
+                      {projects.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    负责人（可省略取默认）
+                    <select name="assignee" defaultValue={r.spec.assignee ?? ""}>
+                      <option value="">项目默认负责人</option>
+                      {users
+                        .filter((u) => u.roles.includes("dev"))
+                        .map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                </div>
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => detailReqOpen(r.id)}>
+                返回
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="rpform"
+                disabled={busy}
+              >
+                派发 <Icon name="arrow" />
+              </button>
+            </>
+          ),
+        };
+      }
+      case "projectedit": {
+        const p = d.p;
+        return {
+          label: `项目 ${p.name}`,
+          title: `编辑项目 · ${p.name}`,
+          body: (
+            <>
+              <form
+                id="pform"
+                onSubmit={(e) => updateProject(e, p)}
+              >
+                <label>
+                  项目名称
+                  <input
+                    name="name"
+                    defaultValue={p.name}
+                    data-autofocus
+                    placeholder="组织内唯一"
+                  />
+                </label>
+                <label>
+                  默认负责人（派发时负责人缺省解析为此人）
+                  <select name="owner" defaultValue={p.owner ?? ""}>
+                    <option value="">（无默认）</option>
+                    {users
+                      .filter((u) => u.roles.includes("dev"))
+                      .map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <small>
+                  改名与换人不重写已派发任务：历史任务保留派发时的负责人与项目快照。
+                </small>
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => go(4)}>
+                返回项目
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="pform"
+                disabled={busy}
+              >
+                保存
+              </button>
+            </>
+          ),
+        };
+      }
+      case "settings":
+        return {
+          label: "组织设置",
+          title: "组织设置",
+          body: (
+            <>
+              <form id="setform" onSubmit={(e) => updateSettings(e)}>
+                <label>
+                  技术方案评审门槛（T+N）
+                  <select name="days" defaultValue={String(settingsDays)}>
+                    <option value="0">关闭（不拦截交付）</option>
+                    {[1, 2, 3, 5, 7].map((v) => (
+                      <option key={v} value={v}>
+                        T+{v}（工期 ≥ {v} 天的任务需先有批准方案）
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <small>
+                  启用后，派发时预计工期 days≥N 的任务，在提交交付前必须有与任务快照需求版本一致的已批准技术方案，否则返回 400。
+                </small>
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="setform"
+                disabled={busy}
+              >
+                保存设置
+              </button>
+            </>
+          ),
+        };
+      case "notifications":
+        return {
+          label: "通知台账",
+          title: `通知台账 · ${notifRows.length}`,
+          side: true,
+          body: (
+            <>
+              {notifRows.length ? (
+                <div className="list">
+                  {notifRows.map((n) => (
+                    <button
+                      key={n.id}
+                      className="option"
+                      onClick={() =>
+                        n.task ? detail(n.task) : toast("该通知未挂任务")
+                      }
+                    >
+                      <Icon name="bell" />
+                      <span className="txt">
+                        <b>{kindLabel[n.event_kind] ?? n.event_kind}</b>
+                        <small>
+                          {n.task ? `任务 #${n.task} · ` : ""}
+                          {notifyStatus[n.status] ?? n.status} · 尝试 {n.attempts} 次
+                          {n.last_error ? ` · ${n.last_error}` : ""}
+                        </small>
+                      </span>
+                      <small>{fmtTime(n.sent_at ?? n.created)}</small>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="empty">暂无通知记录</p>
+              )}
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+              <button className="btn primary" onClick={sendNotifications} disabled={busy}>
+                发送待发通知
+              </button>
+            </>
+          ),
+        };
+      case "report":
+        return {
+          label: "TL 日报",
+          title: "TL 日报",
+          side: true,
+          body: (
+            <>
+              <form id="rpform2" onSubmit={(e) => generateReport(e)}>
+                <div className="grid">
+                  <label>
+                    报告日期（缺省为组织时区昨日）
+                    <input type="date" name="date" defaultValue="" />
+                  </label>
+                  <label>
+                    时区偏移（分钟，默认 UTC+8=480）
+                    <input
+                      type="number"
+                      name="tz_offset"
+                      defaultValue="480"
+                      step="30"
+                    />
+                  </label>
+                </div>
+                <label className="checkline">
+                  <input type="checkbox" name="send" value="on" /> 生成后落一条待发送日报
+                </label>
+                <label>
+                  接收人（仅当勾选发送时生效，缺省本人）
+                  <select name="recipient" defaultValue="">
+                    <option value="">本人（TL）</option>
+                    {users.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {formError && (
+                  <small className="danger" role="alert">
+                    {formError}
+                  </small>
+                )}
+              </form>
+              {report ? (
+                <div style={{ marginTop: 16 }}>
+                  <div className="grid props">
+                    <span>
+                      <small>报告日</small>
+                      {report.date}
+                    </span>
+                    <span>
+                      <small>事件</small>
+                      {report.status_changes.total}
+                    </span>
+                    <span>
+                      <small>阻塞</small>
+                      {report.blocked.length}
+                    </span>
+                    <span>
+                      <small>临期</small>
+                      {report.due_soon.length}
+                    </span>
+                    <span>
+                      <small>延期</small>
+                      {report.overdue.length}
+                    </span>
+                    <span>
+                      <small>未更新</small>
+                      {report.stale.length}
+                    </span>
+                  </div>
+                  <h3>状态变化</h3>
+                  {report.status_changes.items.length ? (
+                    <div className="list">
+                      {report.status_changes.items.map((it, i) => (
+                        <button key={i} className="option" onClick={() => it.task && detail(it.task)}>
+                          <Icon name="up" />
+                          <span className="txt">
+                            <b>#{it.task} · {it.title ?? ""}</b>
+                            <small>
+                              {nameOf(it.actor)} · {kindLabel[it.kind] ?? it.kind} ·{" "}
+                              {fmtTime(it.at)}
+                            </small>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="empty">当日无状态变化</p>
+                  )}
+                  {report.blocked.length > 0 && (
+                    <>
+                      <h3>阻塞</h3>
+                      {report.blocked.map((b, i) => (
+                        <div key={i} className="rejitem">
+                          <b>#{b.task} · {b.title ?? ""}</b>
+                          <p>{b.blocked}</p>
+                          <small>
+                            {nameOf(b.reporter)} · {fmtTime(b.created)}
+                            {b.eta ? ` · 预计 ${b.eta}` : ""}
+                          </small>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {report.overdue.length > 0 && (
+                    <>
+                      <h3>延期</h3>
+                      {report.overdue.map((o, i) => (
+                        <div key={i} className="rejitem">
+                          <b>#{o.task} · {o.title ?? ""}</b>
+                          <small>
+                            截止 {o.due} · 已延期 {o.days_overdue} 天
+                          </small>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {report.stale.length > 0 && (
+                    <>
+                      <h3>未更新</h3>
+                      {report.stale.map((s, i) => (
+                        <div key={i} className="proof">
+                          <b>#{s.task} · {s.title ?? ""}</b>
+                          <small>{s.progress_state}</small>
+                          {s.latest_progress && (
+                            <small>
+                              {nameOf(s.latest_progress.reporter)} ·{" "}
+                              {fmtTime(s.latest_progress.created)}
+                            </small>
+                          )}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {report.pending && (
+                    <h3>待审</h3>
+                  )}
+                  {report.delivery && (
+                    <div className="nextact">
+                      <b>发送记录</b>
+                      <span>
+                        {report.delivery.queued
+                          ? report.delivery.deduped
+                            ? "已存在相同日报，去重未重复发送"
+                            : "已落一条待发送日报"
+                          : "未落发送记录"}
+                        {report.delivery.recipient
+                          ? ` · 接收 ${nameOf(report.delivery.recipient)}`
+                          : ""}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="empty">尚未生成，填写上方条件后点击「生成日报」。</p>
+              )}
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="rpform2"
+                disabled={busy}
+              >
+                生成日报
+              </button>
+            </>
+          ),
+        };
+      case "tokens":
+        return {
+          label: "个人令牌",
+          title: "个人令牌",
+          side: true,
+          body: (
+            <>
+              {d.showPlain && (
+                <div className="nextact">
+                  <b>新令牌（明文只显示一次）</b>
+                  <span className="mono">{d.showPlain.token}</span>
+                  <small>
+                    请立即复制并设为环境变量 XTEAM_TOKEN。关闭后将只显示前缀，无法找回明文。
+                  </small>
+                  <button
+                    className="tiny"
+                    onClick={() => {
+                      void navigator.clipboard
+                        .writeText(d.showPlain.token)
+                        .then(() => toast("已复制令牌"))
+                        .catch(() => toast("复制失败，请手动复制"));
+                    }}
+                  >
+                    <Icon name="check" /> 复制
+                  </button>
+                </div>
+              )}
+              <form id="tokform" onSubmit={(e) => issueToken(e)}>
+                <div className="grid">
+                  <label>
+                    用途标记（可选）
+                    <input name="purpose" defaultValue="" placeholder="cli 或 agent" />
+                  </label>
+                  <label>
+                    有效期（秒，60 秒至 30 天）
+                    <input
+                      name="expires_in"
+                      type="number"
+                      min={60}
+                      max={30 * 24 * 3600}
+                      defaultValue=""
+                      placeholder="缺省 30 天"
+                    />
+                  </label>
+                </div>
+                <small>
+                  令牌权限等同本人，每次调用重查组织角色与成员状态；撤销、过期或移出组织立即失效。
+                </small>
+              </form>
+              <h3 style={{ marginTop: 16 }}>已有令牌 · {tokens.length}</h3>
+              {tokens.length ? (
+                <div className="list">
+                  {tokens.map((t) => {
+                    const expired = t.expires * 1000 < Date.now();
+                    return (
+                      <div className="option" key={t.id}>
+                        <span className="id">
+                          <Icon name="doc" />
+                          <span className="mono">{t.prefix}…</span>
+                        </span>
+                        <span className="txt">
+                          <b>{t.purpose}</b>
+                          <small>
+                            {t.revoked
+                              ? "已撤销"
+                              : expired
+                                ? "已过期"
+                                : "有效"}{" "}
+                            · 过期于 {new Date(t.expires * 1000).toLocaleDateString()}
+                          </small>
+                        </span>
+                        {!t.revoked && !expired && (
+                          <button
+                            className="tiny"
+                            onClick={() => revokeToken(t.id)}
+                          >
+                            <Icon name="x" /> 撤销
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="empty">暂无令牌</p>
+              )}
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="tokform"
+                disabled={busy}
+              >
+                签发令牌
+              </button>
+            </>
+          ),
+        };
       case "conflict":
         return {
           label: "版本冲突",
@@ -2634,6 +5000,42 @@ export default function Page() {
                   ))}
                 </div>
                 <div className="row space atend">
+                  {isTl && (
+                    <>
+                      <button
+                        className="ico desktop"
+                        title="通知台账"
+                        aria-label="通知台账"
+                        onClick={() => setDialog({ kind: "notifications" })}
+                      >
+                        <Icon name="bell" />
+                      </button>
+                      <button
+                        className="tiny desktop"
+                        title="TL 日报"
+                        aria-label="TL 日报"
+                        onClick={() => setDialog({ kind: "report" })}
+                      >
+                        日报
+                      </button>
+                      <button
+                        className="tiny desktop"
+                        title="组织设置（方案评审门槛）"
+                        aria-label="组织设置"
+                        onClick={() => setDialog({ kind: "settings" })}
+                      >
+                        设置
+                      </button>
+                    </>
+                  )}
+                  <button
+                    className="ico desktop"
+                    title="个人令牌"
+                    aria-label="个人令牌"
+                    onClick={() => setDialog({ kind: "tokens" })}
+                  >
+                    <Icon name="doc" />
+                  </button>
                   <button
                     className="ico"
                     title="搜索 ⌘K"

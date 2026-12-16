@@ -46,10 +46,10 @@ def resolve_base(parser):
 def build_parser():
     parser = argparse.ArgumentParser(prog='team.py', description='Xteam 命令行客户端')
     commands = parser.add_subparsers(dest='action', required=True)
-    for name in ('list', 'get', 'draft', 'drafts', 'show-draft', 'assign', 'create',
+    for name in ('list', 'get', 'draft', 'show-draft', 'assign', 'create',
                  'claim', 'progress', 'submit', 'accept', 'reject'):
         cmd = commands.add_parser(name)
-        if name not in ('list', 'draft', 'drafts', 'create'):
+        if name not in ('list', 'draft', 'create'):
             cmd.add_argument('id', type=int)
         if name in ('claim', 'progress', 'submit', 'accept', 'reject'):
             cmd.add_argument('version', type=int)
@@ -73,6 +73,17 @@ def build_parser():
             cmd.add_argument('--submission', type=int,
                              help='审核对象提交编号，缺省取最新一轮')
 
+    # 草稿：不带子命令时仍列本人未派发草稿（旧用法）；edit/delete 对应
+    # POST /api/drafts/{id} 与 DELETE /api/drafts/{id}，仅作者、仅未派发草稿
+    drafts = commands.add_parser('drafts', help='草稿：列本人未派发草稿；edit 生成新版本，delete 删除')
+    draft_sub = drafts.add_subparsers(dest='draft_action')
+    draft_edit = draft_sub.add_parser('edit', help='编辑草稿生成新版本（仅作者、仅 draft 阶段）')
+    draft_edit.add_argument('id', type=int)
+    draft_edit.add_argument('--file', default='-', metavar='PATH',
+                            help='新版字段 JSON 文件；- 表示从 stdin 读取（缺省）')
+    draft_delete = draft_sub.add_parser('delete', help='删除草稿（仅作者、仅 draft 阶段）')
+    draft_delete.add_argument('id', type=int)
+
     tokens = commands.add_parser('tokens', help='个人令牌（签发需已登录成员凭据）')
     sub = tokens.add_subparsers(dest='sub', required=True)
     issue = sub.add_parser('issue', help='签发个人令牌，明文只在本次响应出现一次')
@@ -89,12 +100,21 @@ def build_parser():
     version.add_argument('id', type=int)
     publish = sub.add_parser('publish', help='派发并冻结当前版本号进任务快照')
     publish.add_argument('id', type=int)
+    publish.add_argument('--deliverable',
+                         help='交付项 ID（字符串）；同需求版本可按交付项拆成多个任务')
+    publish.add_argument('--request-key',
+                         help='请求幂等键；同键同内容重放原结果，同键不同内容返回 409；缺省不发送')
 
     batches = commands.add_parser('batches', help='批量派发（TL）')
     sub = batches.add_subparsers(dest='sub', required=True)
-    create = sub.add_parser('create', help='批量建单，stdin JSON 含 items 数组（1–100 项）')
+    create = sub.add_parser('create',
+                            help='批量建单，stdin JSON 含 items 数组（1–100 项，每项可含 deliverable）')
     create.add_argument('--batch-key',
-                        help='幂等键；缺省自动生成并打印，重试必须复用同一键')
+                        help='批量幂等键，语义等同请求幂等键 request_key；'
+                             '缺省自动生成并打印，重试必须复用同一键')
+    create.add_argument('--request-key',
+                        help='请求幂等键别名，语义等同 --batch-key；'
+                             '与 --batch-key 同时提供时必须一致')
 
     # 工期申请（XT-203）：申请只落申请记录不改任务（version 不变），
     # 仅 TL 审批通过才写回 days/due 并 version+1；字段名与服务端 schema 一致
@@ -176,7 +196,11 @@ def main(argv=None):
             method=method)
         try:
             with OPENER.open(req, timeout=timeout) as response:
-                return json.load(response)
+                raw = response.read()
+                if not raw.strip():
+                    # DELETE 等成功响应可无正文（如 204），不视为解析失败
+                    return {}
+                return json.loads(raw)
         except urllib.error.HTTPError as exc:
             raise SystemExit(f'HTTP {exc.code} {exc.read().decode()}')
         except ValueError:
@@ -193,7 +217,10 @@ def main(argv=None):
 
     def confirm(readback_path, extra=None):
         payload = {'unconfirmed': True,
-                   'action': args.action + ((' ' + args.sub) if getattr(args, 'sub', None) else ''),
+                   'action': args.action + (
+                       (' ' + (getattr(args, 'sub', None) or getattr(args, 'draft_action', None)))
+                       if (getattr(args, 'sub', None) or getattr(args, 'draft_action', None))
+                       else ''),
                    'readback': readback(readback_path)}
         payload.update(extra or {})
         payload.setdefault('hint', '请求超时或连接中断，未收到服务端回执；以上为回读结果。'
@@ -223,6 +250,21 @@ def main(argv=None):
             parser.error('输入必须为 JSON 对象')
         return obj
 
+    def file_object(path):
+        """按 --file 读取字段 JSON；- 表示 stdin，缺省与 stdin 行为一致。"""
+        if path in (None, '-'):
+            return stdin_object()
+        try:
+            with open(path, encoding='utf-8') as handle:
+                obj = json.load(handle)
+        except OSError as exc:
+            parser.error(f'无法读取 {path}：{exc}')
+        except ValueError:
+            parser.error(f'{path} 不是合法 JSON')
+        if not isinstance(obj, dict):
+            parser.error(f'{path} 必须包含 JSON 对象')
+        return obj
+
     def emit(result):
         print(json.dumps(result, ensure_ascii=False, indent=2))
 
@@ -230,7 +272,21 @@ def main(argv=None):
     if action == 'list':
         emit(call('GET', '/api/tasks'))
     elif action == 'drafts':
-        emit(call('GET', '/api/drafts'))
+        if args.draft_action is None:
+            emit(call('GET', '/api/drafts'))
+        elif args.draft_action == 'edit':
+            ident = str(check_id(args.id))
+            emit(write('POST', f'/api/drafts/{ident}', file_object(args.file),
+                       f'/api/drafts/{ident}',
+                       {'hint': '请求超时或连接中断；编辑可能已生成新版本。'
+                                '请核对回读的草稿版本与字段，已生效则勿重复提交；'
+                                '编辑仅限作者且草稿未派发，已派发返回 409'}))
+        else:
+            ident = str(check_id(args.id))
+            emit(write('DELETE', f'/api/drafts/{ident}', None, '/api/drafts',
+                       {'hint': '请求超时或连接中断；删除可能已生效。'
+                                '请核对回读草稿列表中是否仍有该编号，'
+                                '已不存在则勿重复删除；仅作者可删除未派发草稿'}))
     elif action == 'get':
         emit(call('GET', '/api/tasks/' + str(check_id(args.id))))
     elif action == 'show-draft':
@@ -391,11 +447,34 @@ def main(argv=None):
                                 '确认未创建才可重发，避免重复需求'}))
         else:
             ident = str(check_id(args.id))
+            if args.sub == 'publish':
+                # 服务端把 request_key 视为独立信封字段（不进入任务 spec），
+                # deliverable 是任务字段；两者都只在显式提供时加入请求体。
+                # 既有的 publish 仍要求从 stdin 传入字段（可传 {}）；只带新参数
+                # 且 stdin 是终端时不读取，避免交互式调用被 stdin 阻塞。
+                has_flag = bool(args.deliverable or args.request_key)
+                if has_flag and sys.stdin.isatty():
+                    body = {}
+                else:
+                    body = stdin_object(required=not has_flag) or {}
+                key = {k: body.pop(k) for k in ('request_key',) if k in body}
+                if args.deliverable:
+                    body['deliverable'] = args.deliverable
+                if args.request_key:
+                    body['request_key'] = args.request_key
+                elif key.get('request_key'):
+                    # stdin 未带 --request-key 时保留其中的键（旧客户端风格）
+                    body['request_key'] = key['request_key']
+                hint = ('请核对回读中的版本历史与引用任务，确认本次发布是否已生效，'
+                        '确认未生效才可重发；携带 request_key 时同键同内容重放原结果，'
+                        '同键不同内容返回 409；未携带时按需求版本 + 交付项去重，'
+                        '重复派发返回 409')
+            else:
+                body = stdin_object()
+                hint = ('请核对回读中的版本历史，确认本次编辑是否已生成新版本，'
+                        '确认未生效才可重发')
             emit(write('POST', f'/api/requirements/{ident}/{args.sub}',
-                       stdin_object(), f'/api/requirements/{ident}',
-                       {'hint': '请核对回读中的版本历史与引用任务，'
-                                '确认本次' + ('编辑' if args.sub == 'version' else '发布')
-                                + '是否已生效，确认未生效才可重发'}))
+                       body, f'/api/requirements/{ident}', {'hint': hint}))
     elif action == 'batches':
         body = stdin_object()
         items = body.get('items')
@@ -403,11 +482,18 @@ def main(argv=None):
             parser.error('请在 stdin JSON 提供 items 数组')
         if not 1 <= len(items) <= 100:
             parser.error('items 需为 1–100 项')
-        key = args.batch_key or body.get('batch_key')
+        # batch_key 与 request_key 语义等同（批量沿用 batch_key）。两个参数
+        # 同时给出且不一致时明确报错，避免把不同批次误当重试；仅正文含键
+        # 时保持旧优先级（正文 batch_key 优先于正文 request_key）。
+        if args.batch_key and args.request_key and args.batch_key != args.request_key:
+            parser.error('--batch-key 与 --request-key 必须一致')
+        key = (args.batch_key or args.request_key
+               or body.get('batch_key') or body.get('request_key'))
         generated = not key
         if generated:
             key = time.strftime('%Y-%m-%d') + '-' + uuid.uuid4().hex[:8]
         payload = dict(body)
+        payload.pop('request_key', None)
         payload['batch_key'] = key
         if generated:
             print(f'batch_key={key}', file=sys.stderr)

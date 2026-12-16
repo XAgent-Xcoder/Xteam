@@ -71,45 +71,57 @@ const itemSpec = (over = {}) => ({
   ...over,
 });
 
-test("同一需求同版本重复派发：第二次 409 且任务数不变，报错指明既有任务", async (t) => {
+test("同一交付项重复派发：第二次 409 且任务数不变，报错指明既有任务；同版本不同交付项允许", async (t) => {
   const token = sandbox(t);
   const post = (user, path, body) => dispatch(path, "POST", token[user], body);
   const list = (user) => dispatch(["tasks"], "GET", token[user], null).tasks;
 
   const req = post("aTl", ["requirements"], itemSpec({ goal: "登录后返回应用" }));
+  // 显式交付项便于区分同一需求版本下的多个独立交付
   const first = post("aTl", ["requirements", String(req.id), "publish"], {
     assignee: "a-lin",
+    deliverable: "Android 登录回跳",
   });
   assert.equal(first.spec.requirement, req.id);
   assert.equal(first.spec.requirementVersion, 1);
+  assert.equal(first.spec.deliverable, "Android 登录回跳");
 
-  // 相同需求相同版本连续派发第二次：409，提示既有任务编号与变更途径
+  // 同一需求版本、同一交付项再派发：409，提示既有任务编号与变更途径
   assert.throws(
     () =>
       post("aTl", ["requirements", String(req.id), "publish"], {
         assignee: "a-chen",
-        title: "换个人再做一遍",
+        deliverable: "Android 登录回跳",
       }),
     (error) =>
       error.status === 409 &&
-      error.message.includes(`需求 #${req.id} 版本 1 已派发为任务 ${first.id}`) &&
-      error.message.includes("请勿重复派发") &&
-      error.message.includes("编辑需求产生新版本"),
+      error.message.includes(`交付项「Android 登录回跳」`) &&
+      error.message.includes(`已派发为任务 ${first.id}`) &&
+      error.message.includes("请勿重复派发"),
   );
   assert.equal(list("aTl").length, 1);
 
-  // TL 编辑需求产生新版本后可再次派发：新版本不受旧版本防重复影响
-  post("aTl", ["requirements", String(req.id), "versions"], {
-    goal: "登录后回跳原页面并保留会话",
-  });
+  // 同一需求版本、不同交付项：允许分别派发（第二阶段：需求可拆多个交付项）
   const second = post("aTl", ["requirements", String(req.id), "publish"], {
     assignee: "a-chen",
+    deliverable: "iOS 登录回跳",
   });
-  assert.equal(second.spec.requirementVersion, 2);
+  assert.equal(second.spec.requirementVersion, 1);
+  assert.equal(second.spec.deliverable, "iOS 登录回跳");
   assert.equal(list("aTl").length, 2);
+
+  // 不指定交付项时默认取标题：与既有任务同标题即视为同一交付项，仍 409
+  assert.throws(
+    () =>
+      post("aTl", ["requirements", String(req.id), "publish"], {
+        assignee: "a-lin",
+        title: "Android 登录回跳",
+      }),
+    (error) => error.status === 409 && error.message.includes("请勿重复派发"),
+  );
 });
 
-test("批次内两项引用同一需求同版本：整批 400 汇总报错，无任何任务写入", async (t) => {
+test("批次内两项引用同一需求同版本且同一交付项：整批 400 汇总报错，无任何任务写入；不同交付项放行", async (t) => {
   const token = sandbox(t);
   const post = (user, path, body) => dispatch(path, "POST", token[user], body);
   const list = (user) => dispatch(["tasks"], "GET", token[user], null).tasks;
@@ -120,8 +132,8 @@ test("批次内两项引用同一需求同版本：整批 400 汇总报错，无
       post("aTl", ["batches"], {
         batch_key: "xt-fix-dup-in-batch",
         items: [
-          itemSpec({ requirement: req.id, assignee: "a-lin" }),
-          itemSpec({ requirement: req.id, assignee: "a-chen", title: "同一需求再来一份" }),
+          itemSpec({ requirement: req.id, assignee: "a-lin", deliverable: "Android 回跳" }),
+          itemSpec({ requirement: req.id, assignee: "a-chen", deliverable: "Android 回跳" }),
         ],
       }),
     (error) =>
@@ -129,9 +141,20 @@ test("批次内两项引用同一需求同版本：整批 400 汇总报错，无
       error.message.includes("整批拒绝") &&
       error.message.includes("第 2 项") &&
       error.message.includes(`需求 #${req.id} 版本 1`) &&
-      error.message.includes("重复引用"),
+      error.message.includes("交付项"),
   );
   assert.equal(list("aTl").length, 0);
+
+  // 同一需求版本拆多个不同交付项：整批放行，各建一单
+  const ok = post("aTl", ["batches"], {
+    batch_key: "xt-fix-split-in-batch",
+    items: [
+      itemSpec({ requirement: req.id, assignee: "a-lin", deliverable: "Android 回跳" }),
+      itemSpec({ requirement: req.id, assignee: "a-chen", deliverable: "iOS 回跳" }),
+    ],
+  });
+  assert.equal(ok.tasks.length, 2);
+  assert.equal(list("aTl").length, 2);
 });
 
 test("batch_key 幂等比对请求内容：同内容 replayed:true，不同内容 409 带差异要点且不返回旧产出", async (t) => {

@@ -1995,3 +1995,59 @@ body:has(dialog[open]) {
     gap: 6px;
   }
 }
+
+/* ---------- 新增能力 UI ---------- */
+.mono {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 13px;
+  word-break: break-all;
+  background: #eef1f6;
+  border: 1px solid #d8dee9;
+  border-radius: 6px;
+  padding: 2px 6px;
+  display: inline-block;
+}
+.auxacts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 12px 0;
+}
+.auxlabel {
+  color: #6a7180;
+  font-size: 12px;
+  font-weight: 600;
+  margin-right: 2px;
+}
+.tagrow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  padding: 8px 0;
+  border-bottom: 1px dashed #e3e7ee;
+}
+.tagrow.gap {
+  background: #fff7f4;
+}
+.batchitem {
+  border: 1px solid #e3e7ee;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: #fbfcfe;
+}
+.batchno {
+  font-weight: 700;
+  color: #44506b;
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.checkline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}

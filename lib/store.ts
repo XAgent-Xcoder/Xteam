@@ -22,6 +22,9 @@ export type Requirement = {
   org: string;
   author: string;
   current: number;
+  // 需求生命周期（统一模型）：draft 私有草稿 / pending 待确认 /
+  // dispatched 已派发 / completed 已完成。与任务四态相互独立
+  stage: string;
 };
 
 export type RequirementVersion = {
@@ -178,6 +181,20 @@ export type Notification = {
   sent_at: string | null;
 };
 
+// 请求幂等（与业务唯一性分别实现）：同一（组织+操作者+操作类型+请求幂等键）
+// 重复提交只落一次；请求内容摘要一致返回原结果，不一致返回 409。
+// 业务唯一性（需求版本+交付项）由 tasks.spec 的 requirement/version/deliverable
+// 另行约束，两者互不替代
+export type RequestKey = {
+  org: string;
+  actor: string;
+  kind: string;
+  key: string;
+  fingerprint: string;
+  result: string;
+  created: string;
+};
+
 export function store() {
   const db = new DatabaseSync(".local/workflow.db");
   db.exec(`PRAGMA busy_timeout=3000;
@@ -270,10 +287,29 @@ export function store() {
       event_kind TEXT NOT NULL, recipient TEXT NOT NULL,
       channel TEXT NOT NULL DEFAULT 'inbox', payload TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-      last_error TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, sent_at TEXT);`);
+      last_error TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, sent_at TEXT);
+    CREATE TABLE IF NOT EXISTS request_keys(
+      org TEXT NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+      fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+      created TEXT DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(org, actor, kind, key));`);
   syncProjects(db);
   syncBatches(db);
+  syncRequirements(db);
   return db;
+}
+
+// 需求生命周期统一（stage 列）：旧库 requirements 无该列时补加，
+// 既有行沿用旧行为视作 pending（待确认）。草稿统一到 requirements(stage='draft')
+// 后，旧的 drafts 表保留只读兼容，不再写入
+function syncRequirements(db: DatabaseSync) {
+  const cols = db.prepare("PRAGMA table_info(requirements)").all() as {
+    name: string;
+  }[];
+  if (!cols.some((c) => c.name === "stage"))
+    db.exec(
+      "ALTER TABLE requirements ADD COLUMN stage TEXT NOT NULL DEFAULT 'pending'",
+    );
 }
 
 // 批量派发幂等修复（request 列存请求内容摘要）：建表语句是

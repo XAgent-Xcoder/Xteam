@@ -37,6 +37,9 @@ const create = z
     difficulty: z.enum(["简单", "中等", "复杂", "高复杂"]),
     days: z.number().int().min(0).max(3),
     due: z.iso.date(),
+    // 交付项（第二阶段）：同一需求版本可拆成多个独立交付项分别派发；
+    // 业务唯一性＝需求版本+交付项，缺省取交付项标题
+    deliverable: z.string().trim().min(1).max(120).optional(),
   })
   .strict();
 const draftSchema = create.partial().extend({ goal: field }).strict();
@@ -90,6 +93,8 @@ const batchItem = z
     difficulty: z.enum(["简单", "中等", "复杂", "高复杂"]).optional(),
     days: z.number().int().min(0).max(3).optional(),
     due: z.iso.date().optional(),
+    // 交付项（第二阶段）：同需求版本可拆多项，重复交付项被业务唯一性拦截
+    deliverable: z.string().trim().min(1).max(120).optional(),
   })
   .strict();
 const batchSchema = z
@@ -219,7 +224,10 @@ export function dispatch(
     404,
     "接口不存在",
   );
-  if (path[0] === "drafts") check(me.roles.includes("tl"));
+  // 草稿属 TL 私有（作者即 TL，dev/review 一律 403，含读单条）；需求读按可见性
+  // 过滤、写操作在各自分支内校验角色，故这里只对 drafts 整体前置拦截
+  if (path[0] === "drafts")
+    check(me.roles.includes("tl"), 403, "仅 TL 可管理需求");
   const db = store();
   try {
     db.exec(method === "POST" ? "BEGIN IMMEDIATE" : "BEGIN");
@@ -333,6 +341,48 @@ export function dispatch(
       db
         .prepare("INSERT INTO events(task,actor,kind,detail) VALUES(?,?,?,?)")
         .run(id, me.id, kind, JSON.stringify(data));
+    // 请求幂等（第二阶段）：key＝组织+操作者+操作类型+请求幂等键。重复提交时
+    // 若请求内容摘要一致则返回原结果，不一致返回 409。与业务唯一性（需求版本+
+    // 交付项）分开：即使换请求键，同一交付项仍会被业务唯一性拦住
+    const canonical = (v: unknown): unknown => {
+      if (Array.isArray(v)) return v.map(canonical);
+      if (v && typeof v === "object")
+        return Object.fromEntries(
+          Object.keys(v as Record<string, unknown>)
+            .sort()
+            .map((k) => [k, canonical((v as Record<string, unknown>)[k])]),
+        );
+      return v;
+    };
+    const idempotent = <T>(
+      kind: string,
+      key: string | undefined,
+      input: unknown,
+      run: () => T,
+    ): T => {
+      if (!key) return run();
+      const fingerprint = JSON.stringify(canonical(input));
+      const prior = db
+        .prepare(
+          "SELECT fingerprint,result FROM request_keys WHERE org=? AND actor=? AND kind=? AND key=?",
+        )
+        .get(me.org, me.id, kind, key) as
+        | { fingerprint: string; result: string }
+        | undefined;
+      if (prior) {
+        check(
+          prior.fingerprint === fingerprint,
+          409,
+          "同一请求幂等键已用于不同内容，请更换请求幂等键",
+        );
+        return JSON.parse(prior.result) as T;
+      }
+      const result = run();
+      db.prepare(
+        "INSERT INTO request_keys(org,actor,kind,key,fingerprint,result) VALUES(?,?,?,?,?,?)",
+      ).run(me.org, me.id, kind, key, fingerprint, JSON.stringify(result));
+      return result;
+    };
     // 通知队列（XT-304）：派发与返工的成功路径在同一业务事务内落 pending
     // 待发行，发送端（/notifications/send）独立投递；收件人缺失不落行，
     // payload 只含任务摘要，不含令牌等敏感信息；渠道按 lib/notify.ts 的
@@ -438,8 +488,32 @@ export function dispatch(
       requirement?: { id: number; version: number },
       batch?: { key: string; index: number },
     ) => {
+      // 单项派发的请求幂等：引用需求时由 request_key 去重（同键同内容返回原任务）
+      const requestKey =
+        !batch && input && typeof input === "object"
+          ? (input as { request_key?: string }).request_key
+          : undefined;
+      const requestRun = () => publishRun(input, draftId, requirement, batch);
+      if (requestKey && requirement)
+        return idempotent(
+          "publish",
+          requestKey,
+          { input, requirement, version: requirement.version },
+          requestRun,
+        );
+      return requestRun();
+    };
+    const publishRun = (
+      input: unknown,
+      draftId?: number,
+      requirement?: { id: number; version: number },
+      batch?: { key: string; index: number },
+    ) => {
       check(me.roles.includes("tl"));
-      const raw = create.partial().parse(input);
+      // request_key 只在单项派发构造 publish 时用于幂等，不进入任务 spec
+      const inputNoKey = { ...(input as Record<string, unknown>) };
+      delete inputNoKey.request_key;
+      const raw = create.partial().parse(inputNoKey);
       check(raw.project, 400, "请选择有效项目");
       const project = projectRow(raw.project);
       check(project, 400, "请选择有效项目");
@@ -465,31 +539,32 @@ export function dispatch(
           ? { requirement: requirement.id, requirementVersion: requirement.version }
           : {}),
       };
-      // 防重复派发：同组织内已有引用相同需求版本的任务即拒绝（验收修复）。
-      // 连续派发两次不得创建多个任务；TL 需变更时先编辑需求产生新版本再派发
+      // 业务唯一性＝需求版本 + 交付项（第二阶段）：同一交付项在同一需求版本下
+      // 至多建一个任务；不同交付项允许分别派发（如登录优化 v1 → Android/iOS/服务端）。
+      // 未显式给交付项且引用了需求时，默认取交付项标题。这是业务层的“同一交付项
+      // 不得重复创建”，与请求幂等（组织+操作者+操作类型+请求键）分开实现
+      let deliverable: string | undefined = data.deliverable;
       if (requirement) {
-        const dup = (db.prepare("SELECT id,spec FROM tasks").all() as Task[]).find(
-          (t) => {
-            const s = JSON.parse(t.spec) as {
-              requirement?: number;
-              requirementVersion?: number;
-            };
-            return (
-              s.requirement === requirement.id &&
-              s.requirementVersion === requirement.version &&
+        deliverable = deliverable ?? String(data.title ?? "").trim();
+        const sameReq = (db.prepare("SELECT id,spec FROM tasks").all() as Task[])
+          .map((t) => ({ id: t.id, s: JSON.parse(t.spec) as Record<string, unknown> }))
+          .filter(
+            (t) =>
+              t.s.requirement === requirement.id &&
+              t.s.requirementVersion === requirement.version &&
+              (t.s.deliverable ?? String(t.s.title ?? "").trim()) === deliverable &&
               (!me.teamMode ||
                 !!db
                   .prepare("SELECT org FROM task_orgs WHERE task=? AND org=?")
-                  .get(t.id, me.org))
-            );
-          },
-        );
+                  .get(t.id, me.org)),
+          );
         check(
-          !dup,
+          sameReq.length === 0,
           409,
-          `需求 #${requirement.id} 版本 ${requirement.version} 已派发为任务 ${dup?.id}，请勿重复派发；如需变更请先编辑需求产生新版本`,
+          `交付项「${deliverable}」在需求 #${requirement.id} 版本 ${requirement.version} 下已派发为任务 ${sameReq[0]?.id}，请勿重复派发；如需修改请编辑需求产生新版本`,
         );
       }
+      if (deliverable) spec.deliverable = deliverable;
       const id = Number(
         db.prepare("INSERT INTO tasks(spec) VALUES(?)").run(JSON.stringify(spec))
           .lastInsertRowid,
@@ -509,16 +584,23 @@ export function dispatch(
               index: batch.index,
               requirement: requirement?.id,
               requirementVersion: requirement?.version,
+              deliverable: spec.deliverable,
             }
           : {
               note: "派发需求",
               draftId,
               requirement: requirement?.id,
               requirementVersion: requirement?.version,
+              deliverable: spec.deliverable,
             },
       );
       if (draftId)
         db.prepare("UPDATE drafts SET task=? WHERE id=?").run(id, draftId);
+      // 生命周期：派发后把被引用的需求置为已派发（原版本冻结，后续编辑生成新版本）
+      if (requirement)
+        db.prepare("UPDATE requirements SET stage='dispatched' WHERE id=?").run(
+          requirement.id,
+        );
       // 派发通知（XT-304）：assign 待发事件随派发同事务落库
       notify(id, "assign", data.assignee, {
         task: id,
@@ -530,38 +612,176 @@ export function dispatch(
       return view(get(id)!);
     };
     if (path[0] === "drafts") {
+      // 草稿统一到 requirements(stage='draft')（第二阶段：草稿作为需求生命周期的一个阶段）。
+      // 对外保持旧的草稿接口形状：GET 返回本人草稿、POST 新建、/{id}/assign 派发、
+      // 以及新增的 /{id} 编辑生成新版本与 DELETE 删除（仅作者、仅 draft 阶段）
+      const dbyTask = (id: number) =>
+        db
+          .prepare("SELECT id,task FROM drafts WHERE id=?")
+          .get(id) as { id: number; task: number | null } | undefined;
+      const draftShape = (id: number, spec: unknown, task: number | null) => ({
+        id,
+        spec,
+        task,
+      });
       if (method === "GET" && path.length === 1) {
-        return db
-          .prepare(
-            "SELECT * FROM drafts WHERE author=? AND task IS NULL ORDER BY id DESC",
-          )
-          .all(me.id)
-          .map((row) => ({ ...row, spec: JSON.parse(String(row.spec)) }));
+        // 兼容：草稿在 requirements(stage='draft') 中；旧 drafts 表若有历史行也一并列出
+        const reqs = (
+          db
+            .prepare(
+              "SELECT * FROM requirements WHERE org=? AND author=? AND stage='draft' ORDER BY id DESC",
+            )
+            .all(me.org, me.id) as Requirement[]
+        ).map((r) => {
+          const v = (
+            db
+              .prepare(
+                "SELECT spec FROM requirement_versions WHERE requirement=? AND version=?",
+              )
+              .get(r.id, r.current) as { spec: string } | undefined
+          )!;
+          return draftShape(r.id, JSON.parse(v.spec), null);
+        });
+        const legacy = (
+          db
+            .prepare(
+              "SELECT * FROM drafts WHERE author=? AND task IS NULL ORDER BY id DESC",
+            )
+            .all(me.id) as { id: number; spec: string; task: number | null }[]
+        ).map((row) => draftShape(row.id, JSON.parse(String(row.spec)), row.task));
+        return [...reqs, ...legacy];
       }
       if (method === "POST" && path.length === 1) {
         const spec = draftSchema.parse(body);
         const id = Number(
           db
-            .prepare("INSERT INTO drafts(author,spec) VALUES(?,?)")
-            .run(me.id, JSON.stringify(spec)).lastInsertRowid,
+            .prepare(
+              "INSERT INTO requirements(org,author,current,stage) VALUES(?,?,1,'draft')",
+            )
+            .run(me.org, me.id).lastInsertRowid,
         );
-        return { id, spec, task: null };
+        db.prepare(
+          "INSERT INTO requirement_versions(requirement,version,spec,author) VALUES(?,?,?,?)",
+        ).run(id, 1, JSON.stringify(spec), me.id);
+        return draftShape(id, spec, null);
       }
       const id = Number(path[1]);
       check(Number.isSafeInteger(id) && id > 0, 404, "草稿编号错误");
-      const row = db
-        .prepare("SELECT * FROM drafts WHERE id=? AND author=?")
-        .get(id, me.id);
-      check(row, 404, "草稿不存在");
-      const spec = JSON.parse(String(row.spec));
-      if (method === "GET" && path.length === 2) return { ...row, spec };
-      check(
-        method === "POST" && path.length === 3 && path[2] === "assign",
-        404,
-        "操作不存在",
-      );
-      check(row.task === null, 409, "此需求已派发，任务编号 " + row.task);
-      return publish({ ...spec, ...create.partial().parse(body) }, id);
+      // 新模型草稿：requirements(stage='draft') 且作者本人
+      const reqRowD = db
+        .prepare(
+          "SELECT * FROM requirements WHERE id=? AND org=? AND author=? AND stage='draft'",
+        )
+        .get(id, me.org, me.id) as Requirement | undefined;
+      // 作者名下的任意阶段需求（用于已派发草稿的重复派发返回 409，而非误报 404）
+      const reqRowAny = db
+        .prepare(
+          "SELECT * FROM requirements WHERE id=? AND org=? AND author=?",
+        )
+        .get(id, me.org, me.id) as Requirement | undefined;
+      // 兼容旧 drafts 表（只读）
+      const legacy = dbyTask(id);
+      // 编辑生成新版本（POST /{id}）：仅作者、仅 draft 阶段
+      if (reqRowD && method === "POST" && path.length === 2) {
+        const input = reqEdit.parse(body);
+        check(Object.keys(input).length > 0, 400, "请提供要修改的字段");
+        const cur = (
+          db
+            .prepare(
+              "SELECT spec FROM requirement_versions WHERE requirement=? AND version=?",
+            )
+            .get(id, reqRowD.current) as { spec: string }
+        ).spec;
+        const spec = { ...JSON.parse(cur), ...input };
+        const version = reqRowD.current + 1;
+        db.prepare(
+          "INSERT INTO requirement_versions(requirement,version,spec,author) VALUES(?,?,?,?)",
+        ).run(id, version, JSON.stringify(spec), me.id);
+        db.prepare("UPDATE requirements SET current=? WHERE id=?").run(
+          version,
+          id,
+        );
+        return draftShape(id, spec, null);
+      }
+      // 删除（DELETE /{id}）：仅作者、仅 draft 阶段
+      if (reqRowD && method === "DELETE" && path.length === 2) {
+        db.prepare("DELETE FROM requirement_versions WHERE requirement=?").run(id);
+        db.prepare("DELETE FROM requirement_sources WHERE requirement=?").run(id);
+        db.prepare("DELETE FROM requirements WHERE id=?").run(id);
+        return { ok: true, id };
+      }
+      // 派发（POST /{id}/assign）：新模型草稿派发当前版本，旧草稿沿用旧路径
+      if (method === "POST" && path.length === 3 && path[2] === "assign") {
+        if (reqRowAny && !reqRowD) {
+          // 已派发/待确认的需求再次走草稿派发：明确 409，提示改用需求派发
+          const t = (
+            db
+              .prepare("SELECT id FROM tasks WHERE spec LIKE ?")
+              .all(`%"requirement":${id}%`) as { id: number }[]
+          )[0];
+          check(false, 409, "此需求已派发，任务编号 " + (t?.id ?? "未知"));
+        }
+        if (reqRowD) {
+          const cur = (
+            db
+              .prepare(
+                "SELECT spec FROM requirement_versions WHERE requirement=? AND version=?",
+              )
+              .get(id, reqRowD.current) as { spec: string }
+          ).spec;
+          const rawBody = (body ?? {}) as Record<string, unknown>;
+          const { request_key: reqKey, ...restBody } = rawBody;
+          return publish(
+            {
+              ...JSON.parse(cur),
+              ...create.partial().parse(restBody),
+              ...(reqKey !== undefined ? { request_key: String(reqKey) } : {}),
+            },
+            undefined,
+            { id, version: reqRowD.current },
+          );
+        }
+        const row = dbyTask(id);
+        check(row, 404, "草稿不存在");
+        check(row!.task === null, 409, "此需求已派发，任务编号 " + row!.task);
+        const spec = JSON.parse(
+          String(
+            (
+              db.prepare("SELECT spec FROM drafts WHERE id=?").get(id) as {
+                spec: string;
+              }
+            ).spec,
+          ),
+        );
+        return publish({ ...spec, ...create.partial().parse(body) }, id);
+      }
+      // 读取单条草稿（GET /{id}）：作者名下任意阶段（派发后仍可回读，task 指向已建任务）
+      if (reqRowAny && method === "GET" && path.length === 2) {
+        const v = (
+          db
+            .prepare(
+              "SELECT spec FROM requirement_versions WHERE requirement=? AND version=?",
+            )
+            .get(id, reqRowAny.current) as { spec: string }
+        ).spec;
+        const linked = (
+          db
+            .prepare("SELECT id FROM tasks WHERE spec LIKE ?")
+            .all(`%"requirement":${id}%`) as { id: number }[]
+        )[0];
+        return draftShape(id, JSON.parse(v), linked?.id ?? null);
+      }
+      if (legacy && method === "GET" && path.length === 2) {
+        const spec = JSON.parse(
+          String(
+            (db.prepare("SELECT spec FROM drafts WHERE id=?").get(id) as {
+              spec: string;
+            }).spec,
+          ),
+        );
+        return draftShape(id, spec, legacy.task);
+      }
+      check(false, 404, "草稿不存在");
     }
     // 需求版本化（XT-201）：goal-only 快速入口、TL 编辑生成新版本（旧版本只读保留）、
     // 发布时冻结当前版本号写入任务快照、评审标记、组织模板与私有附件。
@@ -589,8 +809,13 @@ export function dispatch(
           );
         },
       );
+    // 可见性：私有草稿（stage='draft'）仅作者本人可见；其余阶段沿用旧规则——
+// TL 全见，被派发成员经 refsMe 可见，审核者在任务进入验收中后可见
     const reqVisible = (row: Requirement) =>
-      row.org === me.org && (me.roles.includes("tl") || refsMe(row.id));
+      row.org === me.org &&
+      (row.stage === "draft"
+        ? row.author === me.id
+        : me.roles.includes("tl") || refsMe(row.id));
     if (path[0] === "requirements") {
       if (method === "GET" && path.length === 1) {
         const rows = db
@@ -602,6 +827,7 @@ export function dispatch(
             id: row.id,
             author: row.author,
             current: row.current,
+            stage: row.stage,
             review: ver.review,
             spec: JSON.parse(ver.spec),
             created: row.created,
@@ -818,6 +1044,7 @@ export function dispatch(
           id: row.id,
           author: row.author,
           current: row.current,
+          stage: row.stage,
           created: row.created,
           versions,
           source: src
@@ -865,8 +1092,14 @@ export function dispatch(
       if (path[2] === "publish") {
         check(me.roles.includes("tl"), 403, "仅 TL 可派发需求");
         const cur = verRow(reqId, row.current)!;
+        const rawBody = (body ?? {}) as Record<string, unknown>;
+        const { request_key: reqKey, ...restBody } = rawBody;
         return publish(
-          { ...JSON.parse(cur.spec), ...create.partial().parse(body) },
+          {
+            ...JSON.parse(cur.spec),
+            ...create.partial().parse(restBody),
+            ...(reqKey !== undefined ? { request_key: String(reqKey) } : {}),
+          },
           undefined,
           { id: reqId, version: row.current },
         );
@@ -908,18 +1141,8 @@ export function dispatch(
       check(method === "POST" && path.length === 1, 404, "接口不存在");
       check(me.roles.includes("tl"), 403, "仅 TL 可批量派发");
       const input = batchSchema.parse(body);
-      // 幂等内容核对（验收修复）：键排序后序列化为归一化请求 JSON 落库，
+      // 幂等内容核对（验收修复）：键排序后由上方 canonical 归一化，
       // 重放时先比对请求摘要，相同才安全重试，不同即显式冲突
-      const canonical = (v: unknown): unknown => {
-        if (Array.isArray(v)) return v.map(canonical);
-        if (v && typeof v === "object")
-          return Object.fromEntries(
-            Object.keys(v as Record<string, unknown>)
-              .sort()
-              .map((k) => [k, canonical((v as Record<string, unknown>)[k])]),
-          );
-        return v;
-      };
       const requestJson = JSON.stringify(canonical(input));
       const replay = db
         .prepare("SELECT tasks,request FROM batches WHERE org=? AND batch_key=?")
@@ -962,7 +1185,9 @@ export function dispatch(
         throw new Failure(409, "batch_key 已被不同内容使用：" + diffs.join("；"));
       }
       const errors: string[] = [];
-      const seenReq = new Map<string, number>();
+      // 批内防重复改为交付项级：两项引用同一需求版本但交付项相同才拒绝，
+      // 不同交付项允许（如登录优化拆 Android/iOS/服务端三项）
+      const seenDeliverable = new Map<string, number>();
       const plans: {
         merged: Record<string, unknown>;
         requirement?: { id: number; version: number };
@@ -978,16 +1203,6 @@ export function dispatch(
             const version = item.version ?? row.current;
             const ver = verRow(item.requirement, version);
             check(ver, 400, "需求版本不存在");
-            // 批内防重复（验收修复）：两项引用同一需求同一版本时整批拒绝，
-            // 与派发入口的防重复规则一致
-            const key = `${item.requirement}:${version}`;
-            const prev = seenReq.get(key);
-            check(
-              !prev,
-              409,
-              `需求 #${item.requirement} 版本 ${version} 与第 ${prev} 项重复引用，请合并为一项`,
-            );
-            seenReq.set(key, i + 1);
             base = JSON.parse(ver!.spec);
             requirement = { id: item.requirement, version };
           }
@@ -1003,6 +1218,7 @@ export function dispatch(
               due: item.due,
               assignee: item.assignee,
               project: item.project,
+              deliverable: item.deliverable,
             }).filter(([, v]) => v !== undefined),
           );
           const merged = { ...base, ...override };
@@ -1018,6 +1234,20 @@ export function dispatch(
           );
           merged.assignee = assignee;
           check(create.safeParse(merged).success, 400, "缺少必填字段或字段格式有误");
+          // 批内交付项去重：同需求版本同交付项整批拒绝，不同交付项放行
+          if (requirement) {
+            const dv =
+              (merged.deliverable as string | undefined) ??
+              String(merged.title ?? "").trim();
+            const dkey = `${requirement.id}:${requirement.version}:${dv}`;
+            const prev = seenDeliverable.get(dkey);
+            check(
+              !prev,
+              409,
+              `需求 #${requirement.id} 版本 ${requirement.version} 交付项「${dv}」与第 ${prev} 项重复，请合并或区分交付项`,
+            );
+            seenDeliverable.set(dkey, i + 1);
+          }
           plans.push({ merged, requirement });
         } catch (error) {
           errors.push(
@@ -1213,6 +1443,45 @@ export function dispatch(
         return at === undefined || at <= to;
       });
       const taskById = new Map(existed.map((t) => [t.id, t]));
+      // 历史日报按报告日重建状态（验收修复）：逾期/临期/未更新反映的是报告日
+      // 当时的状态，而非当前状态。用 assign/claim/submit/pass/fail/reject/accept
+      // 事件在 to 之前的最末一条推断当时状态；无任何状态事件的旧数据回落到当前
+      // 状态（历史数据不完整时保持既有行为）。状态机与 allowed 表一致：
+      // claim→开发中、submit→验收中、fail/reject→开发中、accept→已完成
+      const eventStatus = new Map(
+        (
+          db
+            .prepare(
+              me.teamMode
+                ? "SELECT e.task AS task, e.kind AS kind, e.at AS at FROM events e JOIN task_orgs g ON g.task=e.task AND g.org=? WHERE e.at<? AND e.kind IN ('assign','batch_assign','claim','submit','pass','fail','reject','accept') ORDER BY e.at, e.id"
+                : "SELECT task, kind, at FROM events WHERE at<? AND kind IN ('assign','batch_assign','claim','submit','pass','fail','reject','accept') ORDER BY at, id",
+            )
+            .all(...scopeArgs, to) as { task: number; kind: string; at: string }[]
+        ).reduce((m, e) => {
+          m.set(e.task, e.kind);
+          return m;
+        }, new Map<number, string>()),
+      );
+      const statusAt = (t: Task) => {
+        const last = eventStatus.get(t.id);
+        switch (last) {
+          case "assign":
+          case "batch_assign":
+            return 0;
+          case "claim":
+          case "fail":
+          case "reject":
+            return 1;
+          case "submit":
+          case "pass":
+            return 2;
+          case "accept":
+            return 3;
+          default:
+            return t.status;
+        }
+      };
+      const open = existed.filter((t) => statusAt(t) < 3);
       const specs = new Map(
         existed.map((t) => [t.id, JSON.parse(t.spec) as Record<string, unknown>]),
       );
@@ -1269,13 +1538,12 @@ export function dispatch(
           created: p.created,
         }));
       // 临期与延期：按报告日（组织时区）与 spec.due 的日历日差计；
-      // 未完成（status<3）的任务才纳入，无 due 的任务跳过不推测
+      // 未完成（报告日状态<3）的任务才纳入，无 due 的任务跳过不推测
       const dayDiff = (due: string) =>
         Math.round(
           (Date.parse(`${due}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) /
             86400000,
         );
-      const open = existed.filter((t) => t.status < 3);
       const overdue: Record<string, unknown>[] = [];
       const dueSoon: Record<string, unknown>[] = [];
       for (const t of open) {

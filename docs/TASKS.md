@@ -58,6 +58,8 @@
 - 2026-12-15　负责人：设计代理 xt005-design（Joseph 授权）　基线 0.1　增量更新 docs/design/Xteam-Flow.html（内嵌 base64 图未动，未写产品代码）：① 顶栏新增"演示状态"选择器（亦可通过 URL #demo=0..4 直达），覆盖空列表（任务+草稿为空）、请求失败（服务端 500 与网络错误可切换、重试保持失败）、权限不足（dev 点审核/派发、TL 点领取/提交进度被拒，呈现 403 与角色说明）、过期版本（提交验收时 409 冲突面板与"重新读取/基于最新版本重试"引导）；② 任务卡片、列表行与详情弹窗新增"下一个动作"（谁 · 做什么），状态对应 lib/workflow.ts 四态与 claim/progress/submit/pass/reject/accept；③ claim/progress/submit 及相关下一步标注"Agent 可执行"徽章（对应 Skill list/get/claim/progress/submit），TL/审核动作不标注；④ 详情弹窗新增打回记录区块（打回人、理由、时间、重新提交引导），预置 XT-121（已打回）与 XT-118（历史打回）演示数据，打回操作实时追加记录；⑤ 详情新增版本号展示，操作成功递增版本呼应 409 语义。验证：node --check 脚本语法通过；chrome-headless-shell 无头渲染 #demo=0/1/2 与看板/详情/窄屏（1440/390 宽）截图确认布局；追加临时脚本驱动 18 项断言（空态、500/离线切换、三方 403、409 冲突与重试、打回记录、下一动作、徽章、列表徽标）全部通过后删除临时副本。未验收项：真实浏览器人工走查、TL 以外角色在窄屏弹窗的手测、与 app/page.tsx 现有实现的差距收敛。下一步：TL 人工验收原型后决定进入实现拆分。
 - 2026-12-15　负责人：UI 重建代理 ui-rebuild（Joseph 授权，主会话独立复核并修补）　基线 0.1（17d6bcf）　按 docs/design/Xteam-Flow.html 重做 app/page.tsx 与 app/style.css（未动 lib/ 契约、API 与 skills/）：顶栏五个视图「日程 / 看板 / 项目 / 需求 / 审核」，窄屏折叠为菜单弹窗；日程视图（按成员/项目切换的日历条、周切换、≤730px 转为日程列表、阻塞/已完成/逾期条样式与图例）；看板视图（看板/列表切换、筛选与排序、列头计数与角标、「下一个动作」、Agent 可执行徽标、仅 TL 可见「新建需求」）；详情侧滑弹窗（属性、下一个动作、打回记录、交付记录、任务动态、版本号）；需求视图（私有草稿与已派发需求）；审核视图；项目视图；成员与 Agent 接入弹窗（不展示凭据）；403/409/500 状态面板与重试；动作弹窗沿用服务端校验（note 必填，空提交提示原因）。主会话修补：① 项目名显示——Skill/CLI 派发的任务 spec.project 存项目名、页面表单存项目 ID，统一解析为项目名（原先表单创建的任务显示 `demo/移动端`）；② 审核页签补 aria-label（含待审计数）；③ 移除开发者视角的「只看本人 / 看全部」切换——服务端（lib/workflow.ts visible）只下发开发者本人任务，该开关在现行契约下无法生效；看板仍按负责人收口一次，不依赖服务端过滤。与设计稿的有意差异：头像用姓名首字而非照片；阻塞条显示实际阻塞原因；5xx 面板显示服务端返回的可读信息；「新建需求」弹窗多一个「保存草稿」按钮；经 Skill/CLI 创建但尚未派发的需求不在需求视图列出（既有行为，页面不请求 /api/requirements）。验证：pnpm test 82/82、pnpm build 通过；在隔离目录（临时库 + 复制的构建产物，不触碰开发库）以 next start 启动，Playwright 在 1440×900 与 390×844 两种宽度下分别用 TL（tl）与开发者（lin）身份实际操作并截图（output/playwright/，不入库）：登录、日程（日历/按项目/上一周/窄屏日程列表）、看板（卡片/列表/筛选/排序/逾期日期样式）、详情（属性、下一动作、打回记录、两轮交付记录、任务动态）、打回（空原因校验→成功→「已打回」标签与计数）、409 冲突面板（模拟他方先通过后再提交→冲突→重新读取）、新建需求端到端建单、成员、收件箱、Agent 接入、403 与 500 面板（page.route 模拟）及重试、窄屏菜单导航、进度弹窗结构化字段（解除阻塞后阻塞计数归零）；两种宽度均无横向溢出；与设计稿（本地静态服务）在桌面日程/看板与窄屏日程/详情逐屏对照，结构、配色、条样式、图例与详情布局一致；CLI 冒烟通过（3100 空闲）。未验收项：真实 Supabase 登录；真机窄屏（本次为浏览器模拟宽度）；TL 人工对照设计稿验收。兼容性与回退：只改 app/ 下的页面与样式，接口、lib/ 与数据库结构不变，已有任务与草稿不受影响；回退即还原提交 9d7554d。下一步：TL 验收 XT-005 后按交接规范移动索引。
 
+- 2026-12-15　负责人：主会话（Joseph 授权）　基线 0.1（879153d）　接通全部未接线的 Web UI 区块——纯前端改造，未动 lib/、app/api/ 与 skills/ 契约。新增 15 个弹窗（需求详情/编辑版本/标记评审/派发为任务、标准化、组织模板、批量派发、组织设置、通知台账、TL 日报、个人令牌、项目编辑、方案提交/评审、工期申请/审批、Agent 审核建议），把后端已有端点全部接进界面：需求视图列出 /api/requirements 列表并可点开详情（按需拉取 /api/requirements/{id} 补 versions/tasks/source，列表项缺这些字段），详情内可编辑生成新版本（POST /versions）、派发为任务（POST /publish）、标记评审（POST /review）、拆解建议（POST /plan，纯数据不落库）、附件上传与列出（POST/GET /attachments，编号可复制）；任务详情新增「更多操作」按角色与状态给出申请工期/提交方案/批准或驳回/Agent 审核建议入口；顶栏新增 TL 专属通知台账（GET /api/notifications + POST /send）、TL 日报（POST /reports/daily，支持 date/tz_offset/send/recipient）、组织设置（GET/POST /api/settings，方案评审门槛 T+N）与所有角色可开的个人令牌（GET/POST /api/tokens + /revoke，明文只显一次、列表只显示前缀掩码）；项目视图给 TL/admin 加「改名/换人」入口（POST /api/projects）。请求失败按服务端原因提示，409 版本冲突沿用既有暂存与重读。演示库已植入连贯场景：任务 #3（lin 的 Google 回跳）处于验收中并带待审批工期申请、待评审技术方案、结构化进度与已提交交付（第 1 轮，Agent 审核建议已生成），需求 #1 有 v2 与附件，TL 已签发个人令牌，通知台账有 assign 事件，日报可算 8 条状态变化。验证：pnpm build 通过（类型检查与产物）；52 项不依赖端口的后端集成测试全通过（未改 lib，无回归）；在临时服务上逐一核对需求列表/详情（versions/tasks/附件/拆解）、任务详情 design_reviews 与 schedule_requests 的字段名（status/new_days/before/days/due、content/stale）、令牌掩码、通知行、日报分节结构，全部与界面渲染一致；标准字段已对照 lib/workflow.ts 的 Zod schema（reqEdit/reviewMark/attachmentCreate/templateCreate/scheduleApply/scheduleVerdict/designCreate/designVerdict/reportInput/tokenIssue/batchSchema）确认不会触发 400。未验收项：浏览器逐项点击与窄屏走查（本次以 API 字段核对代替，未装 Playwright 无法真机截图）；真实 Supabase 登录；TL 人工验收。下一步：TL 打开 http://127.0.0.1:3100 用演示身份（tl/lin/review）走查需求、任务详情、顶栏四个新入口后验收 XT-005。
+
 ## XT-101
 
 **团队身份与数据库**　依赖 XT 编号 001。
@@ -289,3 +291,42 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 
 - 2026-12-15　文档同步（主会话）　README.md「组织规则开关（T+N）」与 docs/ARCHITECTURE.md「技术方案评审与组织开关」原仍写旧语义「派发距今满 N 天」，已按 ADR-004 改为按任务快照预计工期 days≥N 判断，并补充「同一需求版本仅可派发一项任务」约束；docs/DONE.md XT-205 行为历史验收证据，保留原样，由 ADR-004 承接变更。文档链接与锚点经脚本全量校验通过（含相对路径与 adr）。
 
+
+## 第二轮验收修复与统一需求模型（2026-12-15）
+
+**按第二轮验收报告与负责人决策落地**　未 commit/push。
+
+- 2026-12-15　负责人：主会话（Joseph 授权，文档与 Skill 由并行子代理完成并复核）　基线 0.1（879153d）　
+
+**决策（TL 拍板，已入 PRD/ARCHITECTURE/ADR-005/Skill）**
+- 统一需求生命周期：draft 私有草稿 / pending 待确认 / dispatched 已派发 / completed 已完成；草稿作为需求的一个阶段，不再维护两套模型；需求阶段与任务四态相互独立；派发冻结版本，后续编辑生成新版本。
+- 派发唯一性改为交付项级：业务唯一性＝需求版本 + 交付项（spec.deliverable，缺省取标题）；同一版本可拆多个交付项分别派发，重复交付项拒绝并返回已有任务。
+- 请求幂等与业务唯一性分开：request_keys 表按（组织+操作者+操作类型+请求幂等键）去重，同键同内容返回原结果、同键不同内容 409。
+- AI 能力落位：需求理解/标准化/拆解/估时/优先级/负责人推荐由 TL 本地 Agent + Skill；技术方案/进度总结/交付材料由开发者 Agent；独立审核由审核 Agent；权限状态数据通知由服务端；服务端规则式适配器保留但降级。
+- 难度→默认工期建议：简单 T+0、中等 T+1、复杂 T+2、高复杂 T+3；无法判断 T+3 待复评；TL 显式优先；>T+3 建议拆解；开发者可申请调整。
+- 通知最终只需邮件；时区固定中国时间（UTC+8，缺省 480）；方案评审暂不强制。
+
+**后端（lib/store.ts、lib/workflow.ts、app/api/[...path]/route.ts）**
+- requirements 新增 stage 列（syncRequirements 只补缺迁移，旧行回落 pending）；草稿统一到 requirements(stage='draft')，/api/drafts 保持旧接口形状并新增 POST /{id} 编辑生成新版本、DELETE /{id} 删除（仅作者即 TL、仅 draft 阶段）；route.ts 支持 DELETE。
+- publish 改为交付项级去重（同需求版本同交付项 409 返回既有任务；不同交付项放行）；派发后置需求 stage=dispatched；assign 事件 detail 记录 deliverable。
+- 新增 request_keys 表与幂等助手：引用需求的单项派发（/tasks、/requirements/{id}/publish、/drafts/{id}/assign）支持 request_key，同键同内容返回原结果、不同内容 409；request_key 不进入任务 spec；批量沿用 batch_key 与请求内容摘要比对。
+- 批量派发批内去重改为交付项级；batchItem 增加 deliverable。
+- 历史日报修正：按报告日（window.to）最后一条状态事件重建任务当时状态（assign/claim/submit/pass/fail/reject/accept），逾期/临期/未更新反映报告日当时，而非当前；无事件旧数据回落当前状态。
+
+**前端（app/page.tsx、app/style.css）**
+- 批量派发表单补齐业务目标、难度、交付项字段（修复验收 P0：原先非引用需求时缺 goal/difficulty 必被整批拒绝）；batch_key 缓存到本次弹窗会话，异常重试复用同一键。
+- 需求派发弹窗增加交付项与客户端 request_key；需求列表/详情显示生命周期阶段（stage）。
+- 顶栏 TL 新增的通知台账/日报/设置与个人令牌在窄屏隐藏并并入「更多」菜单，缓解窄屏横向溢出。
+
+**文档与 Skill（子代理完成，主会话复核）**
+- docs/PRD.md、docs/ARCHITECTURE.md、docs/adr/README.md（新增 ADR-005）、README.md 按上述决策同步；planning.md 难度表与示例统一为中等 T+1（文档矛盾①已修）。
+- skills/xteam：team.py 新增 requirements publish --deliverable/--request-key、batches create --request-key、drafts edit/delete；SKILL.md/api.md/planning.md 补 AI 能力分工、难度估时、交付项去重与请求幂等说明。
+
+**验证**
+- pnpm build 通过；后端集成测试 55/55（含新增 tests/lifecycle.test.mjs 3 例：请求幂等、需求生命周期草稿编辑删除与 stage、历史日报状态重建）；改写 tests/acceptance-fixes.test.mjs 2 例为交付项级语义。
+- 起端口的 node 测试 30/30（daily-report/notify/skill-remote，沙箱外）；python3 tests/cli-smoke.py 与 tests/xteam-skill-contract.py 通过（各自独占 3100）。
+
+**未验收项 / 后续**
+- 浏览器逐项点击与窄屏真机走查（本机无 Playwright，窄屏溢出仅做了隐藏顶栏按钮的缓解，未实测 390px）。
+- completed 阶段暂无业务入口（仅枚举与默认值）；邮件适配器、request_keys 并入批量、真实模型适配器、真实 Supabase 登录、跨设备联调仍待做。
+- 下一步：TL 复验本轮改动后按交接规范移动索引；第二轮验收报告中的 P0/P1 已逐项处理（批量表单、交付项去重、历史日报、架构图约束留待方案评审启用时定义）。

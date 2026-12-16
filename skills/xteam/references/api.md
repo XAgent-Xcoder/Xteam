@@ -1,6 +1,6 @@
 # 0.1 可执行契约
 
-入口为 python3 <Skill根目录>/scripts/team.py。命令以下省略入口。脚本仅连接 http://127.0.0.1:3100/api，使用本人的 Bearer 凭据。下表路径相对 /api。ID 为正整数，V 为当前非负整数 version，NOTE 是一个非空参数。不要向用户索要原始 Token。
+入口为 python3 <Skill根目录>/scripts/team.py。命令以下省略入口。脚本默认连接 http://127.0.0.1:3100/api，可用 XTEAM_BASE_URL 覆盖，使用本人的 Bearer 凭据。下表路径相对 /api。ID 为正整数，V 为当前非负整数 version，NOTE 是一个非空参数。不要向用户索要原始 Token。
 
 | 命令 | HTTP | 输入与结果 |
 |---|---|---|
@@ -9,8 +9,10 @@
 | draft | POST /drafts | stdin JSON 至少 goal，返回 id、spec、task:null |
 | drafts | GET /drafts | TL 本人未派发草稿数组 |
 | show-draft ID | GET /drafts/{id} | 本人草稿，已派发时 task 为任务号 |
+| drafts edit ID [--file PATH] | POST /drafts/{id} | 仅 TL 且仅作者、仅未派发草稿；stdin（或 PATH，`-` 为 stdin）提交要改字段，生成新版本；已派发 409 |
+| drafts delete ID | DELETE /drafts/{id} | 仅 TL 且仅作者、仅未派发草稿；删除不可恢复，已派发 409；成功返回 `{ok,id}` |
 | assign ID | POST /drafts/{id}/assign | stdin 补充字段或 {}，合并后校验，返回新任务 |
-| create | POST /tasks | stdin 完整 JSON，直接派发，无通用去重保证 |
+| create | POST /tasks | stdin 完整 JSON，直接派发；不引用需求时请求键不生效，也无通用去重保证 |
 | claim ID V NOTE | POST /tasks/{id}/claim | 本人 0 → 1 |
 | progress ID V NOTE | POST /tasks/{id}/progress | 本人 1 → 1 |
 | submit ID V NOTE --revision REV --tests RESULTS | POST /tasks/{id}/submit | 本人 1 → 2，两个参数均必填 |
@@ -26,11 +28,19 @@
 | design approve ID V [NOTE] 或 design reject ID V [NOTE] | POST /tasks/{id}/design/approve 或 /tasks/{id}/design/reject | TL 评审（不能评审本人方案），只改方案状态，version 不变 |
 | design list ID | GET /tasks/{id} | 只输出 id、version 与 design_reviews（stale=true 表示需求版本已变需重提） |
 | report daily [--date DATE] [--tz-offset MIN] [--send] [--recipient ID] | POST /reports/daily | 仅 TL；缺省昨日与 UTC+8。不带 --send 为只读；带 --send 才落一条通知（幂等），--recipient 仅随 --send 使用 |
+| requirements create | POST /requirements | stdin 至少 goal，返回需求编号与当前版本 |
+| requirements version ID | POST /requirements/{id}/versions | stdin 提交要改字段，合并当前版本生成新版本，旧版本只读保留 |
+| requirements publish ID [--deliverable D] [--request-key K] | POST /requirements/{id}/publish | 派发当前版本并冻结版本号进任务快照；deliverable（交付项 ID，字符串）与 request_key 仅在提供时进入请求体 |
+| batches create [--batch-key K] [--request-key K] | POST /batches | 仅 TL；stdin 含 items（1–100 项，每项可含 deliverable）；整批有效才建单；batch_key 与 request_key 语义等同 |
 
 - 工期与方案命令的可选参数未提供时不进入请求体（服务端保留原值或按缺省处理），请求体只含 version 与实际提供的字段；days 上限、日期格式、需求版本是否存在由服务端校验（400）。
 
+- 需求阶段 stage：draft/pending/dispatched/completed。草稿属于 draft 阶段，可经 POST /drafts/{id} 编辑生成新版本、DELETE /drafts/{id} 删除；两者要求 TL 角色、草稿作者本人且草稿未派发。草稿仍经 POST /drafts/{id}/assign 派发。
+- 交付项去重（业务唯一性）：同一需求版本可按 `deliverable` 拆成多个交付项分别派发；同一需求版本 + 同一交付项只对应一个任务，重复派发返回 409，需先编辑需求产生新版本。
+- 请求幂等（与业务唯一性不同）：幂等键由组织 + 操作者 + 操作类型 + 请求键确定。单项派发用 `request_key`，批量沿用 `batch_key`（语义等同）。同键同内容返回原结果（replayed），同键不同内容返回 409；未提供请求键时字段不进入请求体，重试只能靠业务唯一性拦截。
+
 - tl 管草稿与派发，可看全部演示任务。dev 仅可看本人的任务。review 仅可看验收中任务。身份和状态由服务端核验。
-- 派发字段限定为 title（1–120）、goal、acceptance、project（名称）、assignee（开发者 ID，缺省取项目 owner）、priority（P0/P1/P2/P3）、difficulty（简单/中等/复杂/高复杂）、days（整数 0–3）、due（YYYY-MM-DD）。其他文本去除首尾空白后 1–5000 字符。草稿除 goal 外均可省略。不要添加未知字段。
+- 派发字段限定为 title（1–120）、goal、acceptance、project（名称）、assignee（开发者 ID，缺省取项目 owner）、priority（P0/P1/P2/P3）、difficulty（简单/中等/复杂/高复杂）、days（整数 0–3）、due（YYYY-MM-DD）、deliverable（交付项 ID，1–120 字符，可选；引用需求时缺省取 title）。其他文本去除首尾空白后 1–5000 字符。草稿除 goal 外均可省略。`request_key` 是派发端点的信封字段，不进入任务 spec；不要添加其他未知字段。
 - 任务动作请求为 version、note，提交另传 revision、tests。任务返回 id、spec、status、stage、version、returns、approved、history。history 每条含 actor、kind、detail、at。初始版本 0，每次成功动作加 1，失败不追加历史。状态 0 待办、1 开发中、2 验收中、3 已完成。approved 是数字 0/1。
 
 ## 恢复规则

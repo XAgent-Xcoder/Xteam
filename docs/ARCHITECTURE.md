@@ -34,7 +34,7 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 ## API
 
-统一使用 Authorization 头的 Bearer 个人凭据。根路径 /api/tasks。POST 请求使用 JSON。创建字段为 title、goal、acceptance、project、assignee、priority、difficulty、days、due。project 可传项目名称或稳定项目 ID；assignee 可省略，此时解析项目默认负责人（见「项目与默认负责人」）。任务动作均需 version 和非空 note。
+统一使用 Authorization 头的 Bearer 个人凭据。根路径 /api/tasks。POST 请求使用 JSON。创建字段为 title、goal、acceptance、project、assignee、priority、difficulty、days、due、deliverable。project 可传项目名称或稳定项目 ID；assignee 可省略，此时解析项目默认负责人（见「项目与默认负责人」）；deliverable 为交付项 ID，省略且引用需求时默认取交付项标题去首尾空白（见「派发唯一性、交付项与请求幂等」）。任务动作均需 version 和非空 note。
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|
@@ -55,48 +55,131 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 | POST /{id}/design/approve 或 reject | TL | 批准或退回方案；只改方案状态，不改任务状态、版本与打回数 |
 | GET /api/settings、POST /api/settings | 全部可读，TL 或 admin 修改 | 组织规则开关 design_review_days（0–30，默认 0=关闭） |
 
+创建字段为 title、goal、acceptance、project、assignee、priority、difficulty、days、due、deliverable。deliverable 缺省时：引用了需求则取交付项标题（去首尾空白），作为业务唯一性的一部分（见「派发唯一性、交付项与请求幂等」）。
+
 400 参数错误，401 凭据无效，403 无权限，404 不存在或不可见，409 版本或状态冲突（含对旧轮或已处理提交的迟到、重复审核）。遇到冲突先重新获取详情。
 
 ## Web 工作台
 
 app/page.tsx 是单页客户端组件，app/style.css 提供样式，两者对照 docs/design/Xteam-Flow.html 实现（XT-005）。顶栏按「日程 / 看板 / 项目 / 需求 / 审核」切换视图，窄屏（≤730px）折叠为菜单弹窗；日程视图按成员或项目显示一周日历条（731–900px 显示三天，≤730px 转为日程列表），看板视图提供四列看板与列表两种形态并支持筛选、排序。任务详情为侧滑弹窗，依次展示属性、下一个动作（谁 · 做什么，Skill 可代办的动作标注「Agent 可执行」）、打回记录、逐轮交付记录、任务动态与版本号。
 
-页面只调用 GET /api/tasks、GET /api/drafts、GET /api/notifications/inbox、GET /api/auth/config，以及 POST /api/tasks、POST /api/tasks/{id}/{action}（claim/progress/submit/pass/fail/reject/accept）、POST /api/drafts、POST /api/drafts/{id}/assign、POST /api/auth/logout。列头计数、角标与筛选都基于 GET /api/tasks 返回的同一份列表；可见范围完全由服务端决定（开发者只收到本人任务，页面不提供「看全部」切换）。任务快照 spec.project 可能是项目名（Skill/CLI 派发）或项目 ID（页面表单），显示时统一解析为项目名。请求失败按状态码呈现：403 说明所需角色，409 提供「重新读取」或「基于最新版本重试」，服务端错误提供重试；动作弹窗沿用服务端 Zod 校验（note 必填，空提交时提示原因）。
+页面经 REST API 读写任务（GET /api/tasks、POST /api/tasks、POST /api/tasks/{id}/{action}）、草稿（GET/POST /api/drafts、POST /api/drafts/{id}/assign）、需求（/api/requirements 系列）、项目、模板、批量派发、组织设置、通知、日报与个人令牌，登录态经 /api/auth/config 与 /api/auth/logout。列头计数、角标与筛选都基于 GET /api/tasks 返回的同一份列表；可见范围完全由服务端决定（开发者只收到本人任务，页面不提供「看全部」切换）。任务快照 spec.project 可能是项目名（Skill/CLI 派发）或项目 ID（页面表单），显示时统一解析为项目名。请求失败按状态码呈现：403 说明所需角色，409 提供「重新读取」或「基于最新版本重试」，服务端错误提供重试；动作弹窗沿用服务端 Zod 校验（note 必填，空提交时提示原因）。
 
-尚未在 Web 接线、当前经 Skill/API 使用：需求版本编辑、模板与附件、批量派发、工期申请与审批、技术方案提交与评审、日报生成与通知发送。
+需求阶段 completed 的显式流转与草稿编辑/删除（POST/DELETE /api/drafts/{id}）当前经 Skill/API 使用，Web 入口后续接线。
 
 ## 正式版演进
 
-在业务层保留权限和状态约束，抽离认证及持久化。引入 organizations、memberships、projects、requirements、requirement_versions、tasks、submissions、reviews、events 和通知发件箱。所有资源按组织校验，审核绑定到具体提交。附件使用私有存储和限时授权。模型调用与通知采用持久化作业，按任务版本去重，避免阻塞交互。服务端负责授权与最终状态，Skill 无特权。
+在业务层保留权限和状态约束，抽离认证及持久化。引入 organizations、memberships、projects、requirements、requirement_versions、tasks、submissions、reviews、events 和通知发件箱。所有资源按组织校验，审核绑定到具体提交。附件使用私有存储和限时授权。通知采用持久化作业，按任务版本去重，避免阻塞交互。服务端负责授权与最终状态，Skill 无特权。AI 生成类能力优先下沉到成员本地 Agent（见「AI 能力落位」），服务端不承担模型调度。
 
-## TL 草稿接口
+## AI 能力落位
 
-POST /api/drafts 至少提供 goal，其余任务字段可选。GET /api/drafts 只列本人的未派发草稿。GET /api/drafts/{id} 返回原始草稿及关联任务号。POST /api/drafts/{id}/assign 接受补充字段，派发和草稿关联在同一事务完成，重复请求返回 409。POST /api/tasks 仍支持直接派发。两种派发都可省略 assignee，服务端按项目选择默认负责人。草稿限 TL，当前一个草稿对应一个任务。
+需求理解与标准化、需求拆解、难度与工期评估、优先级建议、负责人推荐，优先由 TL 本地 Agent 配合共享 Skill 完成；技术方案与架构设计、开发进度总结、交付材料整理，由开发者 Agent 完成；独立审核由独立审核 Agent 完成；权限、状态、数据与通知由 Xteam 服务端完成。服务端只接受 Agent 提交的确定字段并做校验，不判断生成质量。
 
-## 需求版本化、组织模板与附件
+| 能力 | 承担方 | 服务端职责 |
+|---|---|---|
+| 需求理解与标准化 | TL 本地 Agent + 共享 Skill | 保存版本与来源，记录待确认项 |
+| 需求拆解、难度与工期评估、优先级建议、负责人推荐 | TL 本地 Agent + 共享 Skill | 保存 TL 确认后的字段，不强制换算 |
+| 技术方案与架构设计 | 开发者 Agent | 保存方案、版本关联与评审记录 |
+| 开发进度总结、交付材料整理 | 开发者 Agent | 校验并保存提交证据 |
+| 独立审核 | 独立审核 Agent | 绑定提交轮次，校验独立性与状态 |
+| 权限、状态流转、数据一致性、通知投递 | Xteam 服务端 | 全部服务端执行 |
 
-需求版本化落在 lib/store.ts 的 requirements 与 requirement_versions 表（XT-201）。POST /api/requirements 至少提供 goal（goal-only 快速入口保留），也可传 template 模板编号从组织模板创建。TL 通过 POST /api/requirements/{id}/versions 编辑当前版本生成新版本：内容为上一版本与提交字段的合并，旧版本记录只读保留。发布（POST /api/requirements/{id}/publish，TL）在派发事务内把当前版本号固化进任务快照 spec.requirement 与 spec.requirementVersion；之后的编辑只产生新版本，不重写已派发任务引用的旧版本与字段快照，同一需求可多次派发。GET /api/requirements 按组织过滤：TL 看全部，开发与审核者只看到有任务派发给自己的需求（审核者另含验收中的任务），未派发需求对其他成员不可见（404）。评审标记 POST /api/requirements/{id}/review（TL 或审核者，`{approved, note?}`）只改当前版本的 review 状态（approved/rejected），不影响派发必填字段校验。组织模板存 org_templates 表（属组织）：POST /api/templates 存、GET /api/templates 与 /api/templates/{id} 取（限 TL），跨组织读不到（404）。私有附件：POST /api/requirements/{id}/attachments（TL，`{name, data(base64)}`，上限约 5MB）把内容写入 .local/attachments/<组织>/<附件编号>（.local 已被 gitignore），元数据落 attachments 表；GET /api/attachments/{id} 每次下载都重新校验访问权（TL 或被派发到该需求的成员，其他人 403/404），附件编号校验十六进制格式防路径逃逸，不做通用文件服务。旧 /api/drafts 接口行为保持不变，草稿与需求为并行模型。Web 端编辑入口由后续任务接线。
+现有服务端的 AI 适配器（lib/generate.ts 的 generate、lib/plan.ts 的 plan、lib/review.ts 的 review，均为规则式 mock）保留以兼容既有接口与演示，但降低开发优先级；最终目标是团队成员安装同一份 Xteam Skill，用各自已有的 Agent 即可完成研发协作。
+
+## 草稿接口（统一到 requirements）
+
+草稿不再单独建模型，统一由 requirements(stage='draft') 承载。POST /api/drafts 至少提供 goal，其余任务字段可选，落一条 stage=draft 的需求并生成版本 1；GET /api/drafts 只列本人的 draft 需求；GET /api/drafts/{id} 向后兼容返回 `{id, spec, task}`（spec 为当前版本内容，task 为派发后的关联任务号）；POST /api/drafts/{id}/assign 接受补充字段，派发和草稿关联在同一事务完成，接受请求幂等键（同一请求键同内容重放返回原结果，不同内容返回 409）。新增 POST /api/drafts/{id} 编辑草稿生成新版本（仅作者、仅 draft 阶段），DELETE /api/drafts/{id} 删除草稿（仅作者、仅 draft 阶段，不产生任务）。POST /api/tasks 仍支持直接派发。两种派发都可省略 assignee，服务端按项目选择默认负责人。草稿限 TL，确认派发后需求进入 dispatched 阶段。旧接口路径与返回结构保持兼容，内部不再维护第二套草稿表与语义。
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|
-| POST /api/requirements | TL | goal-only 快速创建（可传 template），生成版本 1 |
-| GET /api/requirements | TL 全部，成员见派发给自己的 | 当前版本与评审状态列表 |
-| GET /api/requirements/{id} | 同上 | 版本历史（只读）与引用任务 |
+| POST /api/drafts | TL | 创建私有草稿（stage=draft），生成版本 1 |
+| GET /api/drafts | TL | 本人 draft 需求列表 |
+| GET /api/drafts/{id} | 作者 | 返回 `{id, spec, task}`，兼容旧客户端 |
+| POST /api/drafts/{id} | 作者 | 编辑草稿生成新版本（仅 draft 阶段，旧版本只读保留） |
+| DELETE /api/drafts/{id} | 作者 | 删除草稿（仅 draft 阶段，不产生任务） |
+| POST /api/drafts/{id}/assign | TL | 派发并在同一事务关联任务；请求幂等去重，内容冲突 409 |
+
+## 需求生命周期与版本化
+
+requirements 表在既有字段（id、org、author、current）上新增 stage，取值 `draft | pending | dispatched | completed`，默认 `pending`；旧数据与直接创建的需求按 pending 兼容。
+
+| 字段 | 说明 |
+|---|---|
+| id | 需求编号 |
+| org | 所属组织 |
+| author | 创建者 |
+| current | 当前版本号 |
+| stage | 阶段：draft / pending / dispatched / completed，默认 pending |
+| created | 创建时间 |
+
+阶段与可见范围：
+
+| 阶段 | 编辑规则 | 可见范围 |
+|---|---|---|
+| draft | 作者可编辑、生成新版本、删除 | 仅创建者本人 |
+| pending | 创建者与授权评审可编辑、生成新版本、比对历史版本 | 创建者与授权评审（TL / review） |
+| dispatched | 原版本冻结；修改生成新版本，不自动影响已派发任务 | 相关授权人员（TL、review 及被派发任务的成员） |
+| completed | 保留历史，不再推进 | 相关授权人员 |
+
+需求状态与任务状态相互独立：任务仍是待办、开发中、验收中、已完成四态，不因需求阶段变化而改变。
+
+需求版本化落在 lib/store.ts 的 requirements、requirement_versions 表（XT-201）。POST /api/requirements 至少提供 goal（goal-only 快速入口保留），也可传 template 模板编号从组织模板创建；不显式走草稿时 stage=pending。TL 通过 POST /api/requirements/{id}/versions 编辑当前版本生成新版本：内容为上一版本与提交字段的合并，旧版本记录只读保留。发布（POST /api/requirements/{id}/publish，TL）在派发事务内把当前版本号固化进任务快照 spec.requirement 与 spec.requirementVersion，并置 stage=dispatched；之后的编辑只产生新版本，不重写已派发任务引用的旧版本与字段快照。涉及已派发任务的需求变更须明确确认并通知相关任务负责人。GET /api/requirements/{id} 返回全部版本，供界面选择两个版本做字段差异对比。GET /api/requirements 按组织过滤：TL 看全部，开发与审核者只看到有任务派发给自己的需求（审核者另含验收中的任务），未派发需求对其他成员不可见（404）；pending/draft 按上表可见范围收口。评审标记 POST /api/requirements/{id}/review（TL 或审核者，`{approved, note?}`）只改当前版本的 review 状态（approved/rejected），不影响派发必填字段校验。组织模板存 org_templates 表（属组织）：POST /api/templates 存、GET /api/templates 与 /api/templates/{id} 取（限 TL），跨组织读不到（404）。私有附件：POST /api/requirements/{id}/attachments（TL，`{name, data(base64)}`，上限约 5MB）把内容写入 .local/attachments/<组织>/<附件编号>（.local 已被 gitignore），元数据落 attachments 表；GET /api/attachments/{id} 每次下载都重新校验访问权（TL 或被派发到该需求的成员，其他人 403/404），附件编号校验十六进制格式防路径逃逸，不做通用文件服务。
+
+| 方法与相对路径 | 角色 | 结果 |
+|---|---|---|
+| POST /api/requirements | TL | goal-only 快速创建（可传 template），生成版本 1，默认 stage=pending |
+| GET /api/requirements | TL 全部，成员见派发给自己的 | 当前版本、阶段与评审状态列表（按阶段可见范围过滤） |
+| GET /api/requirements/{id} | 同上 | 全部版本（只读）、阶段与引用任务；用于历史版本差异对比 |
 | POST /api/requirements/{id}/versions | TL | 编辑当前版本生成新版本，旧版本只读保留 |
-| POST /api/requirements/{id}/publish | TL | 派发并冻结当前版本号进任务快照 |
+| POST /api/requirements/{id}/publish | TL | 派发、冻结当前版本号进任务快照，并置 stage=dispatched |
 | POST /api/requirements/{id}/review | TL 或审核者 | 标记当前版本评审通过与否 |
 | POST /api/templates、GET /api/templates[/{id}] | TL | 组织模板存取，跨组织隔离 |
 | POST /api/requirements/{id}/attachments | TL | 上传附件（base64），内容存 .local |
 | GET /api/requirements/{id}/attachments | 可见该需求者 | 附件元数据列表 |
 | GET /api/attachments/{id} | TL 或被派发成员 | 下载前重新校验访问权 |
 
+## 派发唯一性、交付项与请求幂等
+
+派发唯一性按业务维度判断，与请求幂等分开实现，二者不能互相替代。决策背景与被否方案见 [ADR-005](adr/README.md#adr-005-统一需求生命周期与交付项级去重)。
+
+- 交付项：tasks 的 spec 新增 deliverable（交付项 ID）。引用需求且未显式给出 deliverable 时，默认取交付项标题（去首尾空白）。
+- 业务唯一性：同一组织内同一 (requirement, requirementVersion, deliverable) 至多一个任务；不同交付项允许分别派发。旧的「按需求版本整体去重」（每个需求版本只能建一个任务）已作废——同一需求版本可拆成多个独立交付项分别派发（如登录优化 v1 → Android 回跳 A / iOS 回跳 B / 服务端会话 C）。同一交付项重复派发拒绝，并返回已有任务信息（409，提示编辑需求产生新版本）；不同需求内容相同允许派发。
+- 请求幂等：request_keys 表以 (org, actor, kind, key) 为唯一键（kind 为操作类型，key 为请求幂等键），记录归一化请求内容指纹 fingerprint 与执行结果 result。相同键 + 相同内容返回原执行结果；相同键 + 不同内容返回 409；不同键 + 内容相同允许创建。单项派发与批量派发均支持请求去重、结果回查与冲突检测：重放同一键即回查首次结果，批量沿用 batch_key（语义等同请求键）并由 batches 表保存批次映射，同键同内容返回既有映射（200，replayed=true），同键不同内容返回 409。
+
+request_keys 表结构（任务 spec 与批次映射不重复落库）：
+
+| 字段 | 说明 |
+|---|---|
+| org | 组织 |
+| actor | 操作者成员 ID |
+| kind | 操作类型（如 publish、batch_assign） |
+| key | 客户端生成的请求幂等键（批量即 batch_key） |
+| fingerprint | 归一化请求内容的指纹，用于判定同键不同内容 |
+| result | 首次执行结果（任务号或批次映射） |
+| created | 首次执行时间 |
+
+唯一键 (org, actor, kind, key)。已执行结果只追加不回写，重放直接返回 result。
+
+- 为何分开：只做请求幂等，换一个幂等键仍可能重复创建同一交付项；只做业务唯一性，无法覆盖网络重试的同请求安全回放。
+
+落地现状：需求派发（POST /api/requirements/{id}/publish，以及引用需求的草稿派发）在 request_keys 表落 kind=publish 的请求记录；批量派发暂以 batches 表按 (org, batch_key) 保存请求指纹与任务映射，语义等同请求幂等但键中未含操作者（同一组织内 batch_key 全局唯一），后续可并入 request_keys 统一。不引用需求的直接 POST /api/tasks 暂不接受请求键，重发前须回读比对；交付项级业务唯一性只对引用需求的任务生效。
+
+场景对照：
+
+| 场景 | 结果 |
+|---|---|
+| 同版本、不同交付项 | 允许，各自建任务 |
+| 同版本、同一交付项重复派发 | 拒绝并返回已有任务信息 |
+| 不同需求、内容相同 | 允许 |
+| 已派发任务更换负责人 | 修改原任务归属，保留历史记录 |
+
 ## 批量派发
 
-批量派发落在 lib/store.ts 的 batches 表（XT-202，主键 (org, batch_key)）：POST /api/batches（仅 TL），body 含 batch_key（客户端生成的幂等键，按组织隔离）与 items（1–100 项）。每项两种形态：引用需求（requirement 必填、version 缺省取当前版本，任务字段来自该版本快照，可被项内显式字段覆盖）或独立给全量任务字段；project 必填，assignee 可省略以解析项目默认负责人，解析规则与单项派发一致（默认人须为本组织有效 dev）。实现复用 lib/workflow.ts 的 publish 事务路径：服务端先逐项校验并汇总出错明细，任一无效即整批拒绝（400，错误消息含「第 N 项 原因」），不写任何任务；全部有效才在同一 BEGIN IMMEDIATE 事务内建单并落 batches 表，跨组织项目、负责人与需求引用均在逐项校验阶段被拒。每项任务记录 kind=batch_assign 创建事件，detail 含 batch_key、index（项序号）、requirement 与 requirementVersion。幂等语义：同组织重复同 batch_key 的请求直接返回既有任务映射（200，replayed=true），不返回 409，客户端可安全重试；失败批次不落 batches 表，修正后可用同 batch_key 重试。
+批量派发落在 lib/store.ts 的 batches 表（XT-202，主键 (org, batch_key)）：POST /api/batches（仅 TL），body 含 batch_key（客户端生成的请求幂等键，按组织隔离）与 items（1–100 项）。每项两种形态：引用需求（requirement 必填、version 缺省取当前版本，任务字段来自该版本快照，可被项内显式字段覆盖）或独立给全量任务字段；每项可带 deliverable（交付项 ID），缺省且引用需求时取交付项标题去首尾空白。project 必填，assignee 可省略以解析项目默认负责人，解析规则与单项派发一致（默认人须为本组织有效 dev）。实现复用 lib/workflow.ts 的 publish 事务路径：服务端先逐项校验并汇总出错明细，任一无效即整批拒绝（400，错误消息含「第 N 项 原因」），不写任何任务；校验包括交付项级业务唯一性（同组织同一 requirement+requirementVersion+deliverable 已有任务即拒绝），跨组织项目、负责人与需求引用同样在逐项校验阶段被拒。全部有效才在同一 BEGIN IMMEDIATE 事务内建单并落 batches 表。每项任务记录 kind=batch_assign 创建事件，detail 含 batch_key、index（项序号）、requirement、requirementVersion 与 deliverable。幂等语义：batch_key 按请求幂等语义处理——同组织重复同一 batch_key 且内容一致直接返回既有任务映射（200，replayed=true），不返回 409，客户端可安全重试；同 batch_key、不同内容返回 409；不同 batch_key、相同内容仍受交付项级业务唯一性约束（重复交付项拒绝并返回已有任务）。失败批次不落 batches 表，修正后可用同 batch_key 重试（内容不同则换新键）。
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|
-| POST /api/batches | TL | 批量建单（1–100 项），任一项无效整批拒绝并返回出错项明细；同 batch_key 重放返回既有映射 |
+| POST /api/batches | TL | 批量建单（1–100 项），任一项无效整批拒绝并返回出错项明细；同 batch_key 同内容重放返回既有映射，同键不同内容 409；交付项级重复拒绝 |
 
 ## 逐轮交付与验收
 
@@ -108,13 +191,13 @@ POST /api/drafts 至少提供 goal，其余任务字段可选。GET /api/drafts 
 
 ## 结构化进度
 
-结构化进度落在 lib/store.ts 的 progress_reports 表（XT-204）：task、submission（可选关联提交轮次，须属本任务）、reporter 上报人、note（兼容旧客户端保留）、done 已完成、next 下一步、blocked 阻塞说明（NULL 即未阻塞）、eta 预期日期、risk 风险、created。任务负责人（dev，开发中状态）POST /{id}/progress 上报：note 可单独使用（旧客户端不变），结构化字段全部可选但至少提供一项内容，version 乐观锁与既有动作一致。每条上报只追加不改写：解除阻塞是新增一条 blocked 为空的记录，旧记录保留；GET /{id} 的 progress_reports 返回完整历史（按序），latest_progress 为最新一条，progress_updated=false 即「未更新」——无任何进度记录，或最近一条早于 progressStaleDays（常量 3）天前；单机演示按本地时区日期比较（created 存 UTC），组织时区与天数可配置留作扩展点，XT-305 TL 日报将按组织时区汇总。progress 显式拒绝 days/due/status 字段（400 并提示调整工期走 schedule 接口、推进状态走对应动作接口）：工期与主状态只能经工期审批与状态机动作修改，进度上报不做状态流转（仍递增 version 乐观计数）。
+结构化进度落在 lib/store.ts 的 progress_reports 表（XT-204）：task、submission（可选关联提交轮次，须属本任务）、reporter 上报人、note（兼容旧客户端保留）、done 已完成、next 下一步、blocked 阻塞说明（NULL 即未阻塞）、eta 预期日期、risk 风险、created。任务负责人（dev，开发中状态）POST /{id}/progress 上报：note 可单独使用（旧客户端不变），结构化字段全部可选但至少提供一项内容，version 乐观锁与既有动作一致。每条上报只追加不改写：解除阻塞是新增一条 blocked 为空的记录，旧记录保留；GET /{id} 的 progress_reports 返回完整历史（按序），latest_progress 为最新一条，progress_updated=false 即「未更新」——无任何进度记录，或最近一条早于 progressStaleDays（常量 3）天前；时区固定中国时间（UTC+8，created 存 UTC），按 UTC+8 本地日期比较，天数可配置留作扩展点，XT-305 TL 日报按同一时区汇总。progress 显式拒绝 days/due/status 字段（400 并提示调整工期走 schedule 接口、推进状态走对应动作接口）：工期与主状态只能经工期审批与状态机动作修改，进度上报不做状态流转（仍递增 version 乐观计数）。
 
 ## 技术方案评审与组织开关
 
 技术方案评审落在 lib/store.ts 的 design_reviews 表（XT-205）：task、org、requirement/version（关联的需求版本）、content 方案文本、attachment 附件引用、author 提交人（dev）、status（pending/approved/rejected）、note/reviewer/reviewed_at 评审结论与时间。任务负责人（spec.assignee 且具 dev 角色，任务须处于开发中）POST /{id}/design 提交方案（version 乐观锁，content 必填）：requirement_version 可显式指定，缺省取任务快照的 requirementVersion，版本不存在返回 400；未关联需求的任务方案不绑定版本。同一任务同时只允许一个 pending 方案（409），退回或批准后可重提。TL 用 /{id}/design/approve 或 /{id}/design/reject 审批：方案退回只改方案状态，任务保持在开发中，version 与 returns 均不变（方案退回 ≠ 交付打回）；TL 不能评审本人提交的方案（403）。方案按版本生效：GET /{id} 的 design_reviews 对版本不等于任务快照 requirementVersion 的方案标注 stale=true，新 submit 需按新版本重提方案（当前无改派快照版本的业务接口，快照版本变更后的过期标注由查询时对比计算）。
 
-组织规则开关落在 org_settings 表（XT-205，主键 org）：design_review_days 为 T+N 方案评审门槛天数，默认 0=关闭。PRD 契约中 T 指任务预计工期（T+2 建议要求方案，T+3 要求提交方案、架构图并完成评审），语义已按 TL 验收确认，决策依据见 [ADR-004](adr/README.md#adr-004-方案评审门槛按预计工期判断)。TL 或 admin 用 POST /api/settings `{design_review_days}` 启用（0–30），GET /api/settings 查询。启用 N>0 后，submit 前校验：任务快照预计工期 days≥N 的任务必须有 requirement/version 与任务快照一致的 approved 方案，否则返回 400 并提示先提交方案；days 缺失保守拦截并在报错注明；days<N 不拦截。同一需求同一版本仅可派发一项任务，重复派发 409（决策依据同 ADR-004）。派发（publish/batches）不新增必填技术字段。
+组织规则开关落在 org_settings 表（XT-205，主键 org）：design_review_days 为 T+N 方案评审门槛天数，默认 0=关闭。PRD 契约中 T 指任务预计工期（T+2 建议要求方案，T+3 要求提交方案、架构图并完成评审），语义已按 TL 验收确认，决策依据见 [ADR-004](adr/README.md#adr-004-方案评审门槛按预计工期判断)。TL 或 admin 用 POST /api/settings `{design_review_days}` 启用（0–30），GET /api/settings 查询。启用 N>0 后，submit 前校验：任务快照预计工期 days≥N 的任务必须有 requirement/version 与任务快照一致的 approved 方案，否则返回 400 并提示先提交方案；days 缺失保守拦截并在报错注明；days<N 不拦截。派发（publish/batches）不新增必填技术字段。方案评审暂不强制（默认关闭），保留组织配置能力。派发唯一性不再按需求版本整体判断，改为交付项级去重（见「派发唯一性、交付项与请求幂等」）。
 
 ## 通知队列与渠道适配器
 
@@ -124,6 +207,8 @@ POST /api/drafts 至少提供 goal，其余任务字段可选。GET /api/drafts 
 
 Webhook 配置（环境变量，默认关闭）：新通知行的渠道由 XTEAM_NOTIFY_CHANNEL 决定，缺省 inbox，设为 webhook 时改走 Webhook 渠道，其他取值一律按 inbox；接收地址由 XTEAM_NOTIFY_WEBHOOK_URL 提供（仅 http/https）。未配置地址时该渠道投递失败并在 last_error 注明「未配置」，配置后重试即可送达，不影响已派任务。投递在 send 请求内同步执行（curl 子进程，单条上限 5 秒，不跟随重定向，并忽略本机 curlrc，避免其中的 location 等选项改写上述行为），仅 2xx 视为送达；连接被拒绝、超时、TLS 失败与非 2xx 均置 failed，原因按 curl 退出码或 HTTP 状态码归类且不含地址（地址可能含凭据，不写入 last_error、事件或日志），供下次 send 重试。因同步阻塞，待发行较多时按 channel 分批调用 send。
 
+最终渠道定为邮件：正式接入时新增 email 适配器（SMTP/邮件服务商），通知渠道默认走邮件；当前 inbox 模拟收件箱与 webhook 保留为演示手段，行为不变。时区固定中国时间（UTC+8，分钟偏移 480），暂不强制组织可配。
+
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|
 | POST /api/notifications/send | TL | 批量投递本组织 pending/failed 行（可选 channel 过滤），返回 total/sent/skipped/failed |
@@ -132,11 +217,11 @@ Webhook 配置（环境变量，默认关闭）：新通知行的渠道由 XTEAM
 
 ## TL 日报
 
-TL 日报（XT-305）落在 lib/workflow.ts 的 POST /api/reports/daily（仅 TL，403）：按组织时区自然日汇总昨日（或指定日期 date）的状态变化、阻塞、临期、延期、未更新与待审事项，接收人维度按任务快照负责人标注（by_recipient 计数与逐条明细）。时区以分钟偏移 tz_offset 表示（默认 UTC+8 常量，可按请求覆盖）：events.at 与 CURRENT_TIMESTAMP 均为 UTC，报告日 D 的本地 00:00–24:00 先换算回 UTC 区间（window.from/to）再用字符串比较过滤，跨午夜事件归属由时区偏移决定——临界时刻（本地 00:00 与 24:00）属于哪个报告日以组织时区的本地日历日为准。状态变化取自 events 表按 kind 分类计数与明细（claim/progress/submit/pass/fail/reject/accept/schedule/design 等）；阻塞为最新一条 progress_reports.blocked 非空的任务（解除阻塞即最新条为空，历史保留）；临期（due 与报告日差 0–1 天）与延期（due 早于报告日）按未完成（status<3）任务的 spec.due 日历日差计算；「未更新」沿用 XT-204 定义（最近一条进度早于报告日前 3 天），无任何进度记录的任务如实标注「无记录」且不编造任何字段，缺失进度不推测。待审汇总待初审/待验收提交、待审批工期申请与待评审方案计数及明细。可见范围与任务列表一致：多组织模式按 task_orgs 限定本组织，演示模式保持全量可见，跨组织数据一律不出现。报告为纯数据实时计算返回，服务端不缓存；send=true 时经既有 notifications 通道落一条 event_kind=daily_report 的 pending 行（payload 只含计数摘要与幂等键 report:{org}:{date}:{recipient}，接收人缺省为 TL 本人，须为本组织有效成员），重复执行按幂等键去重不重复落行，实际投递仍由 /notifications/send 独立完成。
+TL 日报（XT-305）落在 lib/workflow.ts 的 POST /api/reports/daily（仅 TL，403）：按中国时间（UTC+8）自然日汇总昨日（或指定日期 date）的状态变化、阻塞、临期、延期、未更新与待审事项，接收人维度按任务快照负责人标注（by_recipient 计数与逐条明细）。时区固定为中国时间（UTC+8，分钟偏移 480），暂不强制组织可配；请求仍可携带 tz_offset，缺省 480，用于演示与测试。**历史日报按报告日重建状态**：逾期、临期、未更新等指标必须反映报告日当时的状态，而不是查询时的当前状态——服务端按事件历史重建截至报告日窗口结束（to）的状态，再计算指标；例如任务在报告日之后才完成，重看该日日报时它仍计为未完成、逾期数字不变。实现上以「事件时间 ≤ window.to」的最后一条状态事件（assign/claim/submit/pass/fail/reject/accept）推断当时状态，进度类记录（progress_reports、schedule_requests、design_reviews）同样按 created ≤ window.to 截断；报告日之后才派发的任务整体排除；无任何状态事件的旧数据回落到当前状态并保持既有行为，不推测不存在的字段。events.at 与 CURRENT_TIMESTAMP 均为 UTC，报告日 D 的本地 00:00–24:00 先换算回 UTC 区间（window.from/to）再用字符串比较过滤，跨午夜事件归属由中国时区的本地日历日决定——临界时刻（本地 00:00 与 24:00）属于哪个报告日以本地日历日为准。状态变化取自 events 表按 kind 分类计数与明细（claim/progress/submit/pass/fail/reject/accept/schedule/design 等）；阻塞为报告日当时最新一条进度 blocked 非空的任务（解除阻塞即最新条为空，历史保留）；临期（due 与报告日差 0–1 天）与延期（due 早于报告日）按报告日当时未完成（status<3）任务的 spec.due 日历日差计算，完成时间取自事件历史而非当前 status；「未更新」沿用 XT-204 定义（截至报告日最近一条进度早于报告日前 3 天），无任何进度记录的任务如实标注「无记录」且不编造任何字段，缺失进度不推测。待审汇总报告日当时的待初审/待验收提交、待审批工期申请与待评审方案计数及明细。可见范围与任务列表一致：多组织模式按 task_orgs 限定本组织，演示模式保持全量可见，跨组织数据一律不出现。报告为纯数据实时计算返回，服务端不缓存；send=true 时经既有 notifications 通道落一条 event_kind=daily_report 的 pending 行（payload 只含计数摘要与幂等键 report:{org}:{date}:{recipient}，接收人缺省为 TL 本人，须为本组织有效成员），重复执行按幂等键去重不重复落行，实际投递仍由 /notifications/send 独立完成。
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|
-| POST /api/reports/daily | TL | 组织时区日报（date/tz_offset/send/recipient 均可选）；纯数据返回，send 时按 report:{org}:{date}:{recipient} 幂等落一条 pending 通知 |
+| POST /api/reports/daily | TL | 中国时区（UTC+8）日报（date/send/recipient 可选，tz_offset 缺省 480）；按报告日重建状态，纯数据返回，send 时按 report:{org}:{date}:{recipient} 幂等落一条 pending 通知 |
 
 ## 团队版演进顺序
 
@@ -145,13 +230,14 @@ TL 日报（XT-305）落在 lib/workflow.ts 的 POST /api/reports/daily（仅 TL
 | 关系 | 目标约束 | 对现有调用的影响 |
 |---|---|---|
 | 组织 → 成员 → 项目 | 每次请求先校验有效成员，再按项目查资源 | 保留个人令牌，组织和角色不可由客户端任意指定 |
-| 需求 → 不可变版本 → 多个任务 | 已派任务锁定需求版本、负责人和验收项 | 保留单项创建。批量请求另设去重标识 |
+| 需求 → 不可变版本 → 多个任务 | 已派任务锁定需求版本、负责人和验收项；需求阶段独立于任务状态 | 保留单项创建。同一版本可拆多个交付项；派发按交付项级业务唯一性去重，另设请求幂等键 |
 | 任务 → 多轮提交 → 审核记录 | 判断当前轮次、代码版本与任务版本 | 保留原有动作，迟到审核只入历史，不改状态 |
-| 业务事件 → 通知与日报 | 事务内登记事件，事务外发送，按收件人去重 | 操作成功与消息送达分开显示 |
+| 业务事件 → 通知与日报 | 事务内登记事件，事务外发送，按收件人去重；日报按报告日重建状态 | 操作成功与消息送达分开显示 |
 
 ### 异常与恢复
 
-- 直接创建任务当前不保证重试去重。网络超时先查询列表。草稿派发冲突先查草稿关联的 task，避免再次直接创建。
+- 派发带请求幂等键（引用需求的单项派发与批量派发均支持）：网络超时先按同一键回查结果；同键同内容返回原结果，同键不同内容返回 409。业务侧仍按需求版本 + 交付项去重，重发不会因换键产生重复交付项。草稿派发冲突先查草稿关联的 task；不引用需求的直接创建无请求键，超时后先回读列表。
 - 任务版本冲突应重新取详情，展示期间发生的变化。不得自动替换版本并重放审核决定。
 - 现有 submit 只校验版本和测试说明非空，不能证明测试真的运行。报告不可读时，正式版须保持验收中并标为待验证。
+- 历史日报按报告日重建状态，重算不回写旧报告；若历史事件缺失，指标标注无记录而不推测。
 - 团队试点先在独立数据库验证迁移、权限和回退。切换前记录任务数量、归属、打回数、事件顺序。发现跨组织泄露或历史错配立即停止试点写入，保全数据后再恢复。
