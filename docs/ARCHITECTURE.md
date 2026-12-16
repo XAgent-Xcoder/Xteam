@@ -27,7 +27,33 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 ## 个人令牌
 
 个人令牌供脚本与 Agent 长期代表本人调用 API。lib/store.ts 新增 personal_tokens 表（id、member、org、hash=SHA-256 摘要、purpose 用途标记、prefix 掩码前缀、issued/expires、revoked），lib/auth.ts 的 handleTokens 提供三个服务端接口：POST /api/tokens 签发（已登录成员即可，purpose 可选 64 字符内标记，expires_in 60 秒至 30 天，默认 30 天）、GET /api/tokens 列表（只含前缀掩码与元数据，不含摘要与明文）、POST /api/tokens/revoke 撤销（仅限本人令牌）。明文只在签发响应出现一次，服务端库表、日志、错误与列表都不含明文。认证链上 Bearer 先按摘要匹配 personal_tokens（lib/identity.ts 的 tokenIdentity，数据库文件不存在时跳过以保持缺配置 401 语义），命中后校验未撤销、未过期，再重查该成员在签发组织的 membership 当前角色与状态；未命中回落 Supabase 会话验证或演示凭据。令牌不携带角色声明，签发与撤销请求经 Zod strict 校验拒绝未知字段（含 roles），角色只来自服务端 membership，移除成员后其全部令牌立即失效。
-邮箱注册准入（XT-107，设计已定稿，代码待开发）：公开注册页（名字 + 邮箱）建一条 status=pending 的 membership 并发待审通知；通知双轨——未配置 SMTP 时本地模拟（一次性链接直接显示在回执与「我的凭据」页），配置 .local/smtp.json（gitignore）后走 nodemailer 真实投递，nodemailer 为该功能唯一新增依赖。TL 批准一律默认 dev（角色调整仍走 XT-103），拒绝标记 removed 不物理删除；同一邮箱已有待审记录时重复注册 409。批准后发一次性设置密码链接：crypto.scrypt 哈希入库，24 小时过期、用后即焚、重复申请作废旧链接。登录页双轨并行：邮箱 + 密码 或 keys.json 静态令牌，回退语义不变；错误密码与未批准/已拒绝邮箱的登录尝试 401/403 且不泄露该邮箱是否存在。忘记密码复用同款一次性链接，设新密码使旧密码立即失效。申领个人 API key 复用现有 personal_tokens 通道，平台操作（Skill 的 XTEAM_TOKEN 与 Web Bearer）统一携带该 key。
+## XT-107
+
+**邮箱注册与准入 · 单组织，设计已确认，待开发**
+
+采用 [Better Auth](https://better-auth.com/docs/integrations/next) 作为应用内认证库，使用现有 Next.js 和 SQLite。Xteam 保留页面、成员准入、组织角色、任务权限、审计与个人令牌管理。此流程不依赖 Supabase，也无需单独部署认证服务。
+
+### 申请与激活
+
+1. 公开申请页收集名字和邮箱，按规范化邮箱查重，创建待审成员记录并通知 TL。关闭 Better Auth 的公开邮箱注册入口（`emailAndPassword.disableSignUp`）。申请不签发任何凭据。
+2. TL 拒绝时保留审计记录，成员状态标为 `removed`，允许重新申请。批准时默认授予 `dev`，由受信任的服务端流程创建或关联认证身份并发送首次设密邮件。批准和激活分开记录，设密完成前不开放业务权限。
+3. Better Auth 负责密码存储、校验、重置和 Web 会话。首次设密与忘记密码共用邮件投递及一次性链接规则。链接绑定账号与用途，有效期 24 小时，成功消费后失效，补发使旧链接失效。仅已批准待激活成员可首次设密，仅已激活成员可重置。需验证库的默认行为，缺少的失效控制由服务端补齐，不维护第二套密码表。
+4. Nodemailer 通过不入库的 `.local/smtp.json` 配置 SMTP。仅显式本地演示模式允许在受限的本机模拟收件箱查看链接。公开回执、日志和正式环境均不得显示完整链接。投递失败保留审批结果，允许补发。
+
+### 身份与凭据
+
+- Better Auth 用户 ID 与 Xteam 成员 ID 显式绑定。保留现有成员 ID、任务归属和历史记录。使用独立的 `/api/auth/*` 路由，避免与现有业务路由冲突。
+- Web 邮箱登录后使用 HttpOnly 会话 Cookie，写操作校验请求来源。服务端验证会话后即可处理授权操作，包括首次申领个人令牌。浏览器无需保存长期 API Key。
+- Agent 使用现有 `personal_tokens` 和 `XTEAM_TOKEN`，以 Bearer 方式调用业务 API。保留 `keys.json` 静态令牌兼容路径。显式提供 Bearer 时按原令牌规则处理，校验失败不回退到 Cookie，也不把静态令牌自动绑定到同名邮箱。
+- 每次业务请求统一检查组织、成员状态及当前角色。移除成员时撤销会话和个人令牌，并阻断静态凭据的业务访问。退出 Web 仅结束对应会话，撤销单个 Agent Key 不影响其他凭据。
+
+### 重复申请与首个管理员
+
+公开申请按规范化邮箱查重，行为按状态分流：无记录建 pending；pending 返回 409 且不重复建记录、不重复发信；已批准待激活返回 409 并提示查收设密邮件（可补发）；已激活（active）返回 409 提示直接登录或忘记密码，**不得重建账号、覆盖角色或重置密码**；曾拒绝或移除（removed）允许重新申请，复用该邮箱记录置回 pending 并保留历史审计，重新走审批。所有分支对外提示只描述「需要做什么」，不暴露除该邮箱自身以外的账号信息。
+
+首个 TL 由初始化脚本建立：演示模式 `node init.mjs` 写入 `tl` 静态令牌并授予 admin+tl，真实多组织部署由部署者用同一脚本指定首个管理员；**自助申请一律 pending + dev，不能成为 TL**。组织始终须保留至少一名 active 的 tl/admin——成员管理接口拒绝移除组织内最后一名 tl/admin；若组织已无可用 tl/admin，`node init.mjs` 可重建演示 TL 凭据作为恢复入口，只补缺、不覆盖既有数据。
+
+回退时关闭新增邮箱入口及会话鉴权，保留原令牌通道和已写入的身份映射。既有成员权限校验始终生效。开发与验收见[任务详情](TASKS.md#xt-107)。
 
 ## 项目与默认负责人
 
