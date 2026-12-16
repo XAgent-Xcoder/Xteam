@@ -129,6 +129,7 @@ type Requirement = {
 type OrgTemplate = { id: string; name: string; spec: Partial<Spec>; created: string };
 type Attachment = { id: string; name: string; size: number; author: string; created: string };
 type BatchItem = {
+  deliverable?: string;
   title?: string;
   goal?: string;
   acceptance?: string;
@@ -1154,11 +1155,13 @@ export default function Page() {
         setFormError("请填写标题、验收标准和截止日期");
         return;
       }
+      const scope = `draft-assign-${d.id}`;
       void run(
         `/api/drafts/${d.id}/assign`,
-        fields,
+        { ...fields, request_key: opKey(scope) },
         `已派发给 ${nameOf(fields.assignee)} · 草稿 #${d.id}`,
         2,
+        scope,
       );
     } else {
       if (!fields.title || !fields.acceptance || !fields.due) {
@@ -2956,6 +2959,7 @@ export default function Page() {
   }) {
     type Row = {
       reqId: string;
+      version?: number;
       title: string;
       deliverable: string;
       project: string;
@@ -2971,6 +2975,7 @@ export default function Page() {
       const s = r ? reqSpecOf(r) : {};
       return {
         reqId: r ? String(r.id) : "",
+        version: r?.current,
         title: s.title ?? "",
         deliverable: s.deliverable ?? "",
         project: projectIdOf(s.project, s.projectId),
@@ -2991,7 +2996,7 @@ export default function Page() {
     }
     // 手动修改需求编号后，按编号拉取当前版本快照并回填该行（找不到则只清编号提示）
     function loadRequirement(i: number, raw: string) {
-      patch(i, { reqId: raw });
+      patch(i, { reqId: raw, version: undefined });
       const id = Number(raw);
       if (!Number.isSafeInteger(id) || id <= 0) return;
       const known = reqs.find((r) => r.id === id);
@@ -3014,13 +3019,17 @@ export default function Page() {
     function submit() {
       const items: BatchItem[] = [];
       for (const r of rows) {
+        if (r.reqId && !r.version) {
+          setFormError("请等待需求加载完成或检查需求编号");
+          return;
+        }
         if (!r.reqId && !r.title) continue;
         if (!r.reqId && (!r.goal || !r.acceptance || !r.due)) {
           setFormError("未引用需求的行必须填写标题、业务目标、验收标准与截止日期");
           return;
         }
         items.push({
-          ...(r.reqId ? { requirement: Number(r.reqId) } : {}),
+          ...(r.reqId ? { requirement: Number(r.reqId), version: r.version } : {}),
           ...(r.project ? { project: r.project } : {}),
           ...(r.title ? { title: r.title } : {}),
           ...(r.deliverable ? { deliverable: r.deliverable } : {}),

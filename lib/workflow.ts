@@ -768,38 +768,41 @@ export function dispatch(
       }
       // 派发（POST /{id}/assign）：新模型草稿派发当前版本，旧草稿沿用旧路径
       if (method === "POST" && path.length === 3 && path[2] === "assign") {
-        if (reqRowAny && !reqRowD) {
-          // 已派发/待确认的需求再次走草稿派发：明确 409，提示改用需求派发
-          const t = (
-            db
-              .prepare("SELECT id FROM tasks WHERE spec LIKE ?")
-              .all(`%"requirement":${id}%`) as { id: number }[]
-          )[0];
-          check(false, 409, "此需求已派发，任务编号 " + (t?.id ?? "未知"));
-        }
-        if (reqRowD) {
-          return publishRequirement(
-            id,
-            reqRowD.current,
-            (body ?? {}) as Record<string, unknown>,
+        check(me.roles.includes("tl"));
+        const { request_key, ...fields } = (body ?? {}) as Record<string, unknown>;
+        const key = z.string().trim().min(1).max(200).optional().parse(request_key);
+        // 已成功的请求重放时，草稿状态已经改变，先按原始请求查回执。
+        return idempotent("draft.assign", key, { id, fields }, () => {
+          if (reqRowAny && !reqRowD) {
+            // 已派发/待确认的需求再次走草稿派发：明确 409，提示改用需求派发
+            const t = (
+              db
+                .prepare("SELECT id FROM tasks WHERE spec LIKE ?")
+                .all(`%"requirement":${id}%`) as { id: number }[]
+            )[0];
+            check(false, 409, "此需求已派发，任务编号 " + (t?.id ?? "未知"));
+          }
+          if (reqRowD) {
+            return publishRequirement(
+              id,
+              reqRowD.current,
+              fields,
+            );
+          }
+          const row = dbyTask(id);
+          check(row, 404, "草稿不存在");
+          check(row!.task === null, 409, "此需求已派发，任务编号 " + row!.task);
+          const spec = JSON.parse(
+            String(
+              (
+                db.prepare("SELECT spec FROM drafts WHERE id=?").get(id) as {
+                  spec: string;
+                }
+              ).spec,
+            ),
           );
-        }
-        const row = dbyTask(id);
-        check(row, 404, "草稿不存在");
-        check(row!.task === null, 409, "此需求已派发，任务编号 " + row!.task);
-        const spec = JSON.parse(
-          String(
-            (
-              db.prepare("SELECT spec FROM drafts WHERE id=?").get(id) as {
-                spec: string;
-              }
-            ).spec,
-          ),
-        );
-        // 旧 drafts 表兼容路径：request_key 不进入 create 校验（不属于任务字段）
-        const legacyBody = { ...(body as Record<string, unknown>) };
-        delete legacyBody.request_key;
-        return publish({ ...spec, ...create.partial().parse(legacyBody) }, id);
+          return publish({ ...spec, ...create.partial().parse(fields) }, id);
+        });
       }
       // 读取单条草稿（GET /{id}）：作者名下任意阶段（派发后仍可回读，task 指向已建任务）
       if (reqRowAny && method === "GET" && path.length === 2) {
@@ -1226,6 +1229,8 @@ export function dispatch(
       const errors: string[] = [];
       // 批内防重复改为交付项级：两项引用同一需求版本但交付项相同才拒绝，
       // 不同交付项允许（如登录优化拆 Android/iOS/服务端三项）
+      // 同一批次引用同一需求版本的交付项共用一份需求修订。
+      const revisions = new Map<number, { version: number; spec: Record<string, unknown> }>();
       const seenDeliverable = new Map<string, number>();
       const plans: {
         merged: Record<string, unknown>;
@@ -1273,6 +1278,17 @@ export function dispatch(
           );
           merged.assignee = assignee;
           check(create.safeParse(merged).success, 400, "缺少必填字段或字段格式有误");
+          if (requirement && (merged.goal !== base.goal || merged.acceptance !== base.acceptance)) {
+            const { id, version } = requirement;
+            check(reqRow(id)?.current === version, 409, "不能基于历史版本修改需求，请刷新后重试");
+            const prior = revisions.get(id);
+            check(!prior || (prior.spec.goal === merged.goal && prior.spec.acceptance === merged.acceptance),
+              409, "同一需求的业务目标或验收标准不一致，请统一后派发");
+            revisions.set(id, {
+              version: version + 1,
+              spec: { ...base, goal: merged.goal, acceptance: merged.acceptance },
+            });
+          }
           // 批内交付项去重：同需求版本同交付项整批拒绝，不同交付项放行
           if (requirement) {
             const dv =
@@ -1295,6 +1311,22 @@ export function dispatch(
         }
       });
       check(errors.length === 0, 400, "整批拒绝：" + errors.join("；"));
+      // 先完成整批校验，再在建单事务内写版本。交付项属性只进入任务快照。
+      for (const plan of plans) {
+        const ref = plan.requirement;
+        if (!ref) continue;
+        const revision = revisions.get(ref.id);
+        if (!revision || ref.version !== revision.version - 1) continue;
+        check(plan.merged.goal === revision.spec.goal && plan.merged.acceptance === revision.spec.acceptance,
+          409, "同一需求的业务目标或验收标准不一致，请统一后派发");
+        ref.version = revision.version;
+      }
+      for (const [id, revision] of revisions) {
+        db.prepare(
+          "INSERT INTO requirement_versions(requirement,version,spec,author) VALUES(?,?,?,?)",
+        ).run(id, revision.version, JSON.stringify(revision.spec), me.id);
+        db.prepare("UPDATE requirements SET current=? WHERE id=?").run(revision.version, id);
+      }
       const tasks = plans.map((p, i) =>
         publish(p.merged, undefined, p.requirement, {
           key: input.batch_key,

@@ -162,7 +162,7 @@ request_keys 表结构（任务 spec 与批次映射不重复落库）：
 
 - 为何分开：只做请求幂等，换一个幂等键仍可能重复创建同一交付项；只做业务唯一性，无法覆盖网络重试的同请求安全回放。
 
-落地现状：需求派发（POST /api/requirements/{id}/publish，以及引用需求的草稿派发）与直接创建（POST /api/tasks）在 request_keys 表落 kind=publish 的请求记录——只要请求携带 request_key 即按（组织+操作者+kind+键）去重，不要求引用需求；批量派发暂以 batches 表按 (org, batch_key) 保存请求指纹与任务映射，语义等同请求幂等但键中未含操作者（同一组织内 batch_key 全局唯一），后续可并入 request_keys 统一。Web 与 Skill 对直接创建与需求派发统一生成请求键并在重试时复用（Web 点击成功后清除、4xx 清除以便修正后重试；Skill create/assign 自动生成并在超时时用同一键重放）。交付项级业务唯一性只对引用需求的任务生效。
+落地现状：需求派发（POST /api/requirements/{id}/publish）与直接创建（POST /api/tasks）在 request_keys 表落 kind=publish 的请求记录；草稿派发（POST /api/drafts/{id}/assign，仅 TL）落 kind=draft.assign 的请求记录，且在选到已派发的需求时先按原始请求回执（避免重放因草稿状态已变而误报）。只要请求携带 request_key 即按（组织+操作者+kind+键）去重，不要求引用需求；批量派发暂以 batches 表按 (org, batch_key) 保存请求指纹与任务映射，语义等同请求幂等但键中未含操作者（同一组织内 batch_key 全局唯一），后续可并入 request_keys 统一。Web 与 Skill 对直接创建、需求派发与草稿派发统一生成请求键并在重试时复用（Web 点击成功后清除、4xx 清除以便修正后重试；Skill create/assign 自动生成并在超时时用同一键重放）。交付项级业务唯一性只对引用需求的任务生效。
 
 场景对照：
 
@@ -175,7 +175,7 @@ request_keys 表结构（任务 spec 与批次映射不重复落库）：
 
 ## 批量派发
 
-批量派发落在 lib/store.ts 的 batches 表（XT-202，主键 (org, batch_key)）：POST /api/batches（仅 TL），body 含 batch_key（客户端生成的请求幂等键，按组织隔离）与 items（1–100 项）。每项两种形态：引用需求（requirement 必填、version 缺省取当前版本，任务字段来自该版本快照，可被项内显式字段覆盖）或独立给全量任务字段；每项可带 deliverable（交付项 ID），缺省且引用需求时取交付项标题去首尾空白。project 必填，assignee 可省略以解析项目默认负责人，解析规则与单项派发一致（默认人须为本组织有效 dev）。实现复用 lib/workflow.ts 的 publish 事务路径：服务端先逐项校验并汇总出错明细，任一无效即整批拒绝（400，错误消息含「第 N 项 原因」），不写任何任务；校验包括交付项级业务唯一性（同组织同一 requirement+requirementVersion+deliverable 已有任务即拒绝），跨组织项目、负责人与需求引用同样在逐项校验阶段被拒。全部有效才在同一 BEGIN IMMEDIATE 事务内建单并落 batches 表。每项任务记录 kind=batch_assign 创建事件，detail 含 batch_key、index（项序号）、requirement、requirementVersion 与 deliverable。幂等语义：batch_key 按请求幂等语义处理——同组织重复同一 batch_key 且内容一致直接返回既有任务映射（200，replayed=true），不返回 409，客户端可安全重试；同 batch_key、不同内容返回 409；不同 batch_key、相同内容仍受交付项级业务唯一性约束（重复交付项拒绝并返回已有任务）。失败批次不落 batches 表，修正后可用同 batch_key 重试（内容不同则换新键）。
+批量派发落在 lib/store.ts 的 batches 表（XT-202，主键 (org, batch_key)）：POST /api/batches（仅 TL），body 含 batch_key（客户端生成的请求幂等键，按组织隔离）与 items（1–100 项）。每项两种形态：引用需求（requirement 必填、version 缺省取当前版本，任务字段来自该版本快照，可被项内显式字段覆盖）或独立给全量任务字段；每项可带 deliverable（交付项 ID），缺省且引用需求时取交付项标题去首尾空白。project 必填，assignee 可省略以解析项目默认负责人，解析规则与单项派发一致（默认人须为本组织有效 dev）。实现复用 lib/workflow.ts 的 publish 事务路径：服务端先逐项校验并汇总出错明细，任一无效即整批拒绝（400，错误消息含「第 N 项 原因」），不写任何任务；校验包括交付项级业务唯一性（同组织同一 requirement+requirementVersion+deliverable 已有任务即拒绝），跨组织项目、负责人与需求引用同样在逐项校验阶段被拒。全部有效才在同一 BEGIN IMMEDIATE 事务内建单并落 batches 表。每项任务记录 kind=batch_assign 创建事件，detail 含 batch_key、index（项序号）、requirement、requirementVersion 与 deliverable。幂等语义：batch_key 按请求幂等语义处理——同组织重复同一 batch_key 且内容一致直接返回既有任务映射（200，replayed=true），不返回 409，客户端可安全重试；同 batch_key、不同内容返回 409；不同 batch_key、相同内容仍受交付项级业务唯一性约束（重复交付项拒绝并返回已有任务）。失败批次不落 batches 表，修正后可用同 batch_key 重试（内容不同则换新键）。批次覆盖需求内容时统一落一版：若某引用项覆盖了该需求的业务目标或验收标准（与版本快照不一致），整批校验通过后为每个被覆盖的需求生成一个新版本（version+1），所有引用同一需求版本的交付项必须给出相同的 goal 与 acceptance，否则整批 409「同一需求的业务目标或验收标准不一致」；引用历史版本（非当前）并尝试改写内容返回 409「不能基于历史版本修改需求」。交付项级属性（负责人/项目/交付项）只进入任务快照，不生成需求版本。任务快照的 requirementVersion 指向这批新建的版本，保证任务内容与所引用版本一致。
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|

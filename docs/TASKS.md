@@ -373,3 +373,24 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 **验证**　pnpm build 通过；后端集成 57/57；端口型 node 测试 32/32（skill-remote 新增 create、assign 超时同键重放 2 例）；cli-smoke 与 skill-contract 通过；文档链接/锚点全量校验 0 问题。
 
 **未验收项**　浏览器逐项点击与批量选择器真机交互（本机无 Playwright）、真实邮件、真实 Supabase 与跨设备联调。下一步：TL 复验后移索引。
+
+## 第五轮修复 · 草稿派发幂等与批量内容版本（2026-12-16）
+
+**外部代码更新复核后补文档并修正测试**　未 commit/push。
+
+- 2026-12-16　负责人：主会话（Joseph 授权）　基线 0.1（03e664f）
+
+**代码变化（复核）**
+- 草稿派发（POST /api/drafts/{id}/assign）改为前置校验 TL 角色并整体走请求幂等：抽取 request_key 后以 kind=draft.assign 落 request_keys，重放时先按原始请求回执（草稿状态已变也不误报 409）；旧 drafts 表兼容路径同样走该幂等，request_key 不再进入 create 校验。
+- 批量派发：批次项覆盖需求业务目标/验收标准时，整批校验通过后为被覆盖的需求统一生成一个新版本（version+1），同需求同版本的多个交付项必须给出相同 goal/acceptance，否则 409；基于历史版本改写内容返回 409；交付项属性只进任务快照。任务快照 requirementVersion 指向新版本，保证内容一致。
+- 前端 BatchBody：行内记录引用需求的 version，需求未加载完成（version 缺失）时拦截提交；BatchItem 补 deliverable 字段。
+
+**文档同步**
+- docs/ARCHITECTURE.md：批量派发章节补充“批次覆盖内容统一落一版 + 一致性/历史版本校验”；请求幂等“落地现状”补充草稿派发 kind=draft.assign 与草稿派发回执说明；Web/Skill 统一生成并复用请求键覆盖直接创建、需求派发、草稿派发。
+- 既有 POST /api/drafts/{id}/assign 行（TL + 请求幂等）与生命周期章节已一致，无需改。
+
+**验证**
+- pnpm build 通过；后端集成 57/57（tests/batch.test.mjs 两处断言由 requirementVersion=1 更正为 2，因批次补全 acceptance 触发预期的版本生成，非缺陷）；端口型 node 32/32。
+- 文档全量链接/锚点校验 0 问题。
+
+**未验收项**　浏览器逐项点击与批量选择器真机交互（本机无 Playwright）；真实邮件、Supabase、跨设备联调。下一步：TL 复验后移索引。

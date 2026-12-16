@@ -94,7 +94,8 @@ test("两项分两人仅各自可见，同 batch_key 重复请求不重复建单
   assert.equal(batch.tasks[0].assignee, "a-lin");
   assert.equal(batch.tasks[0].projectId, "alpha/移动端");
   assert.equal(batch.tasks[0].requirement, r.id);
-  assert.equal(batch.tasks[0].requirementVersion, 1);
+  // 批次项覆盖了需求内容（补了 acceptance），按新逻辑落一个新版本（v2），任务引用 v2
+  assert.equal(batch.tasks[0].requirementVersion, 2);
   assert.equal(batch.tasks[1].assignee, "a-chen");
   assert.equal(batch.tasks[1].projectId, "alpha/服务端");
   const [first, second] = batch.tasks;
@@ -120,7 +121,7 @@ test("两项分两人仅各自可见，同 batch_key 重复请求不重复建单
   assert.equal(created.detail.batch_key, "xt-batch-1");
   assert.equal(created.detail.index, 1);
   assert.equal(created.detail.requirement, r.id);
-  assert.equal(created.detail.requirementVersion, 1);
+  assert.equal(created.detail.requirementVersion, 2);
 
   // 幂等：重复同 batch_key 请求返回既有映射，不重复建单
   const replay = post("aTl", ["batches"], {
