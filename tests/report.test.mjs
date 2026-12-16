@@ -264,6 +264,17 @@ test("重跑日报数据一致且发送幂等，同报告键不重复落通知�
   // 不发送（缺省）时零写入：不落任何日报通知行
   post("aTl", ["reports", "daily"], { date: "2026-12-15" });
   assert.equal(rows().filter((r) => r.event_kind === "daily_report").length, 2);
+  // 不同报告日的日报是不同事件：两天的日报都要送达，不得因同人同渠道被去重跳过
+  post("aTl", ["reports", "daily"], { date: "2026-12-15", send: true });
+  const summary = post("aTl", ["notifications", "send"], {});
+  // 派发通知 1 行 + 日报 3 行（12-14 两位接收人、12-15 一位）全部送达
+  assert.deepEqual(summary, { ok: true, total: 4, sent: 4, skipped: 0, failed: 0 });
+  assert.deepEqual(
+    dispatch(["notifications", "inbox"], "GET", token.aTl, null)
+      .map((n) => n.payload.date)
+      .sort(),
+    ["2026-12-14", "2026-12-15"],
+  );
 });
 
 test("查询任务创建之前的日期：该任务完全不出现，不包含未发生数据", async (t) => {

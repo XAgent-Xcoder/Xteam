@@ -268,17 +268,30 @@ test("send 置 sent 且模拟收件箱可查，重复 send 按键去重不重复
   assert.equal(inbox[0].sent_at, list[0].sent_at);
   assert.equal(dispatch(["notifications", "inbox"], "GET", token.aChen, null).length, 0);
 
-  // 再次给同一人派发同类事件：send 时同键已有 sent 记录，去重跳过
-  post("aTl", ["tasks"], itemSpec({ assignee: "a-lin", title: "登录缓存" }));
+  // 同一人再次被派发另一任务：属于新事件，必须送达，不得被当作重复跳过
+  const second = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin", title: "登录缓存" }));
   const again = post("aTl", ["notifications", "send"], {});
-  assert.deepEqual(again, { ok: true, total: 1, sent: 0, skipped: 1, failed: 0 });
+  assert.deepEqual(again, { ok: true, total: 1, sent: 1, skipped: 0, failed: 0 });
+  assert.deepEqual(
+    dispatch(["notifications", "inbox"], "GET", token.aLin, null).map((n) => n.payload.task),
+    [second.id, task.id],
+  );
+
+  // 同一任务的同一事件被重复落行（兜底场景）：send 时已有送达记录，去重跳过
+  const db = store();
+  const first = db.prepare("SELECT * FROM notifications WHERE id=?").get(list[0].id);
+  db.prepare(
+    "INSERT INTO notifications(org,task,event_kind,recipient,channel,payload) VALUES(?,?,?,?,?,?)",
+  ).run(first.org, first.task, first.event_kind, first.recipient, first.channel, first.payload);
+  const replay = post("aTl", ["notifications", "send"], {});
+  assert.deepEqual(replay, { ok: true, total: 1, sent: 0, skipped: 1, failed: 0 });
   list = rows();
   const dup = list.find((r) => r.status === "skipped");
   assert.ok(dup);
   assert.ok(/去重/.test(dup.last_error));
   assert.equal(
     dispatch(["notifications", "inbox"], "GET", token.aLin, null).length,
-    1,
+    2,
   );
 });
 

@@ -1116,17 +1116,29 @@ export function dispatch(
           summary.skipped += 1;
           continue;
         }
-        // 去重：同事件、同收件人、同渠道已有送达记录时不重复投递
-        if (
-          db
-            .prepare(
-              "SELECT id FROM notifications WHERE org=? AND event_kind=? AND recipient=? AND channel=? AND status='sent' AND id<>?",
-            )
-            .get(me.org, row.event_kind, row.recipient, row.channel, row.id)
-        ) {
+        // 去重：同一任务的同一事件、同收件人、同渠道已有送达记录时不重复投递
+        // （重试只重投同一行，这里兜底重复落行）；不同任务的派发各自送达。
+        // 不挂任务的事件（如日报）按 payload 摘要去重，日报 payload 含幂等键
+        const dupSql =
+          "SELECT id FROM notifications WHERE org=? AND event_kind=? AND recipient=? AND channel=? AND status='sent' AND id<>?";
+        const dup = row.task
+          ? db
+              .prepare(dupSql + " AND task=?")
+              .get(me.org, row.event_kind, row.recipient, row.channel, row.id, row.task)
+          : db
+              .prepare(dupSql + " AND task IS NULL AND payload=?")
+              .get(
+                me.org,
+                row.event_kind,
+                row.recipient,
+                row.channel,
+                row.id,
+                row.payload,
+              );
+        if (dup) {
           db.prepare(
             "UPDATE notifications SET status='skipped', last_error=? WHERE id=?",
-          ).run("同事件同收件人同渠道已送达，去重跳过", row.id);
+          ).run("同一任务同一事件同收件人同渠道已送达，去重跳过", row.id);
           summary.skipped += 1;
           continue;
         }

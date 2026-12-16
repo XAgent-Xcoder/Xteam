@@ -110,7 +110,7 @@ POST /api/drafts 至少提供 goal，其余任务字段可选。GET /api/drafts 
 
 ## 通知队列与渠道适配器
 
-通知队列落在 lib/store.ts 的 notifications 表（XT-304）：派发（assign，含批量派发 batch_key）、打回（reject/fail）与日报发送（daily_report）在各自业务事务内落一条 pending 待发行（payload 只存任务或日报摘要，不含令牌等敏感信息；收件人为空不落行），发送端独立于业务事务。POST /api/notifications/send（仅 TL，可选 channel 按渠道过滤）批量投递本组织的 pending 与 failed 行：发送前重查 memberships（收件人已移除或非 active 置 skipped，不投任何内容），按 (event_kind, recipient, channel) 去重（同键已有 sent 记录置 skipped），每次投递 attempts+1，成功置 sent 并记 sent_at，失败置 failed 并把可读原因写入 last_error；通知失败不回滚已派任务，failed 行随下次 send 重试。GET /api/notifications（仅 TL，按组织隔离）列出本组织全部行，GET /api/notifications/inbox 供成员查看本人已送达的摘要（联调用模拟收件箱）。
+通知队列落在 lib/store.ts 的 notifications 表（XT-304）：派发（assign，含批量派发 batch_key）、打回（reject/fail）与日报发送（daily_report）在各自业务事务内落一条 pending 待发行（payload 只存任务或日报摘要，不含令牌等敏感信息；收件人为空不落行），发送端独立于业务事务。POST /api/notifications/send（仅 TL，可选 channel 按渠道过滤）批量投递本组织的 pending 与 failed 行：发送前重查 memberships（收件人已移除或非 active 置 skipped，不投任何内容），按 (event_kind, recipient, channel, task) 去重（同一任务的同一事件同键已有 sent 记录置 skipped，不同任务的派发各自送达）；不挂任务的事件（如日报）按 payload 摘要去重（日报 payload 含幂等键，不同报告日各自送达），每次投递 attempts+1，成功置 sent 并记 sent_at，失败置 failed 并把可读原因写入 last_error；通知失败不回滚已派任务，failed 行随下次 send 重试。GET /api/notifications（仅 TL，按组织隔离）列出本组织全部行，GET /api/notifications/inbox 供成员查看本人已送达的摘要（联调用模拟收件箱）。
 
 渠道适配器在 lib/notify.ts：每个渠道实现同步的 send(payload, recipient)，返回成功或失败原因；发送端按行上的 channel 选择适配器，未登记的渠道按「未接入」模拟失败。内置渠道：inbox 为模拟收件箱，投递恒成功且不联网，是缺省渠道；webhook 为通用 Webhook，投递内容为 JSON POST `{ event, recipient, payload }`（event 即事件类型，payload 即任务或日报摘要），外发前剔除 token、secret、password、authorization、api_key、cookie、credential 等键名的字段（含嵌套），不含令牌。
 
