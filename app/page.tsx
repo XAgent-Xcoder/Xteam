@@ -328,6 +328,7 @@ const roleOf: Record<string, string> = {
   claim: "dev",
   progress: "dev",
   submit: "dev",
+  // 初审通过/打回：独立审核角色或 TL 均可，服务端校验（TL 不能审本人交付）
   pass: "review",
   fail: "review",
   reject: "tl",
@@ -793,7 +794,9 @@ export default function Page() {
         : isTl
           ? task.approved
             ? ["accept", "reject"]
-            : ["reject"]
+            : // TL 是当前最终把关人：未初审时可自行初审（pass/fail）或直接打回（reject），
+            // 初审通过后做最终验收；服务端仍会拒绝验收本人交付
+            ["pass", "fail", "reject"]
           : [];
   const title =
     page === 0
@@ -1132,16 +1135,23 @@ export default function Page() {
         },
       );
     if (save) {
-      // 草稿：goal 必填，其余字段可选；只提交已填写字段
+      // 草稿：goal 与 project 必填，其余字段可选；只提交已填写字段。
+      // 项目归属在创建时落定（命中已有项目即归属，未命中服务端新建同名项目）
       if (!fields.goal) {
         setFormError("请先填写需求描述");
         return;
       }
-      const draft: Record<string, unknown> = { goal: fields.goal };
+      if (!fields.project) {
+        setFormError("请填写需求所属项目（已有项目名或新项目名）");
+        return;
+      }
+      const draft: Record<string, unknown> = {
+        goal: fields.goal,
+        project: fields.project,
+      };
       for (const k of [
         "title",
         "acceptance",
-        "project",
         "assignee",
         "priority",
         "difficulty",
@@ -2414,23 +2424,32 @@ export default function Page() {
         <div className="grid">
           <label>
             所属项目
-            <select
+            {/* 项目归属可填已有项目名，也可填写新项目名：需求创建时服务端按名称
+                匹配，命中即归属、未命中即新建（判定与落库都在服务端）。
+                直接派发任务（不建需求）要求项目已存在，新建走需求创建这条路径 */}
+            <input
               name="project"
-              defaultValue={projectIdOf(s.project, s.projectId)}
+              list="project-names"
+              required
+              defaultValue={
+                s.project ??
+                projects.find((p) => p.id === s.projectId)?.name ??
+                ""
+              }
+              placeholder="选择已有项目或输入新项目名"
               onChange={(e) =>
                 setOwner(
-                  projects[e.target.selectedIndex]?.owner ??
+                  projects.find((p) => p.name === e.target.value)?.owner ??
                     devs[0]?.id ??
                     "",
                 )
               }
-            >
+            />
+            <datalist id="project-names">
               {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
+                <option key={p.id} value={p.name} />
               ))}
-            </select>
+            </datalist>
           </label>
           <label>
             负责人

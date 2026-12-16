@@ -125,6 +125,56 @@ test('写操作超时先回读，不自动重发', async () => {
   }
 });
 
+test('requirements version 使用复数 /versions 路径（回归：曾误用 /version 导致 404）', async () => {
+  const paths = [];
+  let bodies = [];
+  const { server, port } = await startServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      paths.push(req.url);
+      bodies.push(raw ? JSON.parse(raw) : null);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: 9, version: 2, spec: { title: 't' } }));
+    });
+  });
+  try {
+    const r = await runCli(['requirements', 'version', '9'],
+      { XTEAM_BASE_URL: `http://127.0.0.1:${port}` },
+      JSON.stringify({ title: 't' }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(paths[0], '/api/requirements/9/versions', '必须打到复数 /versions');
+    assert.deepEqual(bodies[0], { title: 't' });
+  } finally {
+    stopServer(server);
+  }
+});
+
+test('requirements publish 仍打到单数 /publish 且透传 deliverable', async () => {
+  const paths = [];
+  const bodies = [];
+  const { server, port } = await startServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      paths.push(req.url);
+      bodies.push(raw ? JSON.parse(raw) : null);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: 5, spec: {} }));
+    });
+  });
+  try {
+    const r = await runCli(['requirements', 'publish', '9', '--deliverable', 'Android'],
+      { XTEAM_BASE_URL: `http://127.0.0.1:${port}` }, JSON.stringify({ project: '移动端' }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(paths[0], '/api/requirements/9/publish');
+    assert.equal(bodies[0].deliverable, 'Android');
+    assert.equal(bodies[0].project, '移动端');
+  } finally {
+    stopServer(server);
+  }
+});
+
 test('batches 命令参数组装与 batch_key 传递', async () => {
   const bodies = [];
   const { server, port } = await startServer((req, res) => {

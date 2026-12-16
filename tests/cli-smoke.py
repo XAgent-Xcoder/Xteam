@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as directory:
         time.sleep(1)
         assert server.poll() is None
         assert cli('tl', 'list')['tasks'] == []
-        draft = cli('tl', 'draft', body={'goal': '登录回跳'})
+        draft = cli('tl', 'draft', body={'goal': '登录回跳', 'project': '移动端'})
         ident = str(draft['id'])
         assert cli('tl', 'drafts')[0]['id'] == draft['id']
         spec = dict(title='回跳', acceptance='返回原页面', project='移动端',

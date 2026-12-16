@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
             raise RuntimeError('service unavailable')
         spec=json.loads((root/'skills/xteam/references/planning.md').read_text().split('```json')[1].split('```')[0])
         assert call('tl','list')['me']['role']=='tl'
-        d=call('tl','draft',body={'goal':spec['goal']})['id']
+        d=call('tl','draft',body={'goal':spec['goal'],'project':spec['project']})['id']
         assert call('tl','drafts')[0]['id']==d
         assert not call('lin','list')['tasks']
         call('lin','show-draft',d,error=403)

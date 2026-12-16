@@ -128,7 +128,7 @@ test("逐轮提交关联版本与证据、初审与 TL 打回各计一次、迟�
   // 已验收的提交再被审核或再验收一律 409
   assert.throws(() => act("tl", "accept", 9), { status: 409 });
 
-  // 禁止自审（提交人≠初审人≠最终验收人）：
+  // 禁止自审（提交人 ≠ 初审人/最终验收人）：
   // 组合一：交付人兼任审核与 TL，对本人提交的 pass/fail/reject/accept 全部被拒
   roles("lin", ["dev", "review", "tl"]);
   const task2 = call("tl", [], { ...spec, assignee: "lin", title: "登录缓存" });
@@ -138,12 +138,20 @@ test("逐轮提交关联版本与证据、初审与 TL 打回各计一次、迟�
   act2("lin", "submit", 1, { revision: "c1", tests: "回归通过" });
   for (const kind of ["pass", "fail", "reject", "accept"])
     assert.throws(() => act2("lin", kind, 2), { status: 403 });
-  // 组合二：初审人兼任 TL，不能验收本人初审通过的提交
+  // 组合二：初审与最终验收可由同一人完成（TL 为当前最终把关人）；
+  // 独立性只剩“不能审本人交付”，改由开发者验证无初审权
   roles("review", ["review", "tl"]);
   act2("review", "pass", 2);
-  assert.throws(() => act2("review", "accept", 3), { status: 403 });
-  // 独立 TL 验收不受影响
-  assert.equal(act2("tl", "accept", 3).stage, "已完成");
+  assert.equal(act2("review", "accept", 3).stage, "已完成");
+  // 开发者不能初审：换一条新任务，由普通 dev 提交后尝试 pass
+  const task3 = call("tl", [], { ...spec, assignee: "chen", title: "开发者越权" });
+  const act3 = (user, kind, version, extra = {}) =>
+    call(user, [String(task3.id), kind], { version, note: "说明", ...extra });
+  act3("chen", "claim", 0);
+  act3("chen", "submit", 1, { revision: "c2", tests: "回归通过" });
+  assert.throws(() => act3("chen", "pass", 2), { status: 403 });
+  assert.throws(() => act3("chen", "fail", 2), { status: 403 });
+  void task2;
   roles("review", ["review"]);
   roles("lin", ["dev"]);
 });

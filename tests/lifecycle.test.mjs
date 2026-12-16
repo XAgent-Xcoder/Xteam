@@ -138,7 +138,7 @@ test("需求生命周期：草稿可编辑生成新版本、可删除；派发�
   const get = (u, p) => dispatch(p, "GET", token[u], null);
 
   // 作者（TL）建草稿
-  const d = post("aTl", ["drafts"], { goal: "登录后返回应用" });
+  const d = post("aTl", ["drafts"], { goal: "登录后返回应用", project: "移动端" });
   assert.equal(d.task, null);
   const draftId = String(d.id);
 
@@ -157,7 +157,7 @@ test("需求生命周期：草稿可编辑生成新版本、可删除；派发�
   assert.equal(detail.spec.acceptance, "成功回跳并保留会话");
 
   // 删除草稿：仅 draft 阶段、仅作者
-  const d2 = post("aTl", ["drafts"], { goal: "可删除的草稿" });
+  const d2 = post("aTl", ["drafts"], { goal: "可删除的草稿", project: "移动端" });
   assert.deepEqual(del("aTl", ["drafts", String(d2.id)]), { ok: true, id: d2.id });
   assert.equal(get("aTl", ["drafts"]).filter((x) => x.id === d2.id).length, 0);
 
@@ -257,7 +257,7 @@ test("派发时改写需求内容会生成新版本，任务快照与版本内�
   const get = (u, p) => dispatch(p, "GET", token[u], null);
 
   // 草稿目标为“临时目标”
-  const d = post("aTl", ["drafts"], { goal: "临时目标" });
+  const d = post("aTl", ["drafts"], { goal: "临时目标", project: "移动端" });
   // 派发时把目标改为“授权后返回”，并补全任务必填字段
   const task = post("aTl", ["drafts", String(d.id), "assign"], {
     ...taskSpec(),
@@ -269,4 +269,70 @@ test("派发时改写需求内容会生成新版本，任务快照与版本内�
   const v = detail.versions.find((x) => x.version === task.spec.requirementVersion);
   assert.ok(v, "任务引用的版本应存在");
   assert.equal(v.spec.goal, "授权后返回", "版本快照应与派发内容一致");
+});
+
+test("需求必须归属项目：未命中项目名则以该名新建后归属；缺失项目被拒（A 方案）", async (t) => {
+  const token = sandbox(t);
+  const post = (u, p, b) => dispatch(p, "POST", token[u], b);
+  const get = (u, p) => dispatch(p, "GET", token[u], null);
+
+  // 缺项目：需求创建被拒（不再允许「先记一笔、派发时才暴露缺项目」）
+  assert.throws(() => post("aTl", ["requirements"], { goal: "无项目需求" }), {
+    status: 400,
+  });
+
+  // 命中已有项目：归属该项目，不新建
+  const before = get("aTl", ["projects"]).length;
+  const hit = post("aTl", ["requirements"], {
+    goal: "命中已有项目",
+    project: "移动端",
+  });
+  assert.equal(hit.project.name, "移动端");
+  assert.equal(hit.project.created, false);
+  assert.equal(hit.spec.projectId, "alpha/移动端");
+  assert.equal(get("aTl", ["projects"]).length, before);
+
+  // 未命中：以该名新建项目后归属，项目出现在项目列表
+  const miss = post("aTl", ["requirements"], {
+    goal: "落在新项目",
+    project: "增长实验",
+  });
+  assert.equal(miss.project.name, "增长实验");
+  assert.equal(miss.project.created, true);
+  const projects = get("aTl", ["projects"]);
+  assert.equal(projects.length, before + 1);
+  assert.ok(projects.some((p) => p.name === "增长实验"));
+
+  // 归属在服务端落库：需求详情里的版本快照带 projectId
+  const detail = get("aTl", ["requirements", String(miss.id)]);
+  assert.equal(detail.versions[0].spec.projectId, miss.project.id);
+});
+
+test("初审通过/打回：TL 与独立审核角色均可，交付人本人被拒；权限只在服务端判定", async (t) => {
+  const token = sandbox(t);
+  const post = (u, p, b) => dispatch(p, "POST", token[u], b);
+  const act = (u, id, kind, version, extra = {}) =>
+    post(u, ["tasks", String(id), kind], { version, note: "说明", ...extra });
+
+  // TL 自己做初审：派发 → 领取 → 提交 → TL 通过 → TL 验收
+  const t1 = post("aTl", ["tasks"], taskSpec({ assignee: "a-lin" }));
+  act("aLin", t1.id, "claim", 0);
+  act("aLin", t1.id, "submit", 1, { revision: "v1", tests: "回归通过" });
+  assert.equal(act("aTl", t1.id, "pass", 2).status, 2);
+  assert.equal(act("aTl", t1.id, "accept", 3).stage, "已完成");
+
+  // 独立审核角色仍保留初审权：TL 只验收
+  const t2 = post("aTl", ["tasks"], taskSpec({ title: "第二项", assignee: "a-chen" }));
+  act("aChen", t2.id, "claim", 0);
+  act("aChen", t2.id, "submit", 1, { revision: "v1", tests: "回归通过" });
+  assert.equal(act("aReview", t2.id, "pass", 2).status, 2);
+  assert.equal(act("aTl", t2.id, "accept", 3).stage, "已完成");
+
+  // 普通开发者没有初审权：先检查角色，再检查是否本人交付。
+  // 开发者的可见范围只到本人任务，故用本人任务验证角色拦截（403 而非 404）
+  const t4 = post("aTl", ["tasks"], taskSpec({ title: "开发者越权", assignee: "a-lin" }));
+  act("aLin", t4.id, "claim", 0);
+  act("aLin", t4.id, "submit", 1, { revision: "v1", tests: "回归通过" });
+  assert.throws(() => act("aLin", t4.id, "pass", 2), (e) =>
+    e.status === 403 && e.message.includes("无权执行"));
 });

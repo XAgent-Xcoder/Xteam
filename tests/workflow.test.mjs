@@ -33,7 +33,7 @@ test("定向派发、权限隔离、返工、版本隔离及验收", async (t) =
   const draft = (user, path = [], data) =>
     dispatch(["drafts", ...path], data ? "POST" : "GET", keys[user], data);
   assert.throws(() => draft("lin", [], { goal: "禁止" }), { status: 403 });
-  const d = draft("tl", [], { goal: spec.goal });
+  const d = draft("tl", [], { goal: spec.goal, project: spec.project });
   assert.equal(call("lin").tasks.length, 0);
   assert.equal(draft("tl").length, 1);
   const publish = [String(d.id), "assign"];

@@ -137,7 +137,10 @@ test("无验收或空验收只回提问不产候选，建议调用全程零写�
     return out;
   };
 
-  const req = asTL(keys, ["requirements"], { goal: "只记目标" });
+  const req = asTL(keys, ["requirements"], {
+    goal: "只记目标",
+    project: "移动端",
+  });
 
   // 完全没有验收字段：只回提问
   const plan1 = asTL(keys, ["requirements", String(req.id), "plan"], {});

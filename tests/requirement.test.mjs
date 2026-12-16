@@ -41,11 +41,14 @@ test("goal-only 快速派发、发布冻结版本、编辑生成新版本且旧�
   const call = (user, path = [], body) =>
     dispatch(path, body ? "POST" : "GET", keys[user], body);
 
-  // 仅 TL 可创建需求（与旧草稿一致），goal-only 入口保留
-  assert.throws(() => call("lin", ["requirements"], { goal: "禁止" }), {
+  // 仅 TL 可创建需求（与旧草稿一致）；需求必须写明归属项目
+  assert.throws(() => call("lin", ["requirements"], { goal: "禁止", project: "移动端" }), {
     status: 403,
   });
-  const r = call("tl", ["requirements"], { goal: "登录后返回应用" });
+  const r = call("tl", ["requirements"], {
+    goal: "登录后返回应用",
+    project: "移动端",
+  });
   assert.equal(r.version, 1);
   assert.equal(r.spec.goal, "登录后返回应用");
 
@@ -116,7 +119,10 @@ test("附件私有存储：上传落盘、派发后可下载、越权下载被�
   const call = (user, path = [], body) =>
     dispatch(path, body ? "POST" : "GET", keys[user], body);
 
-  const r = call("tl", ["requirements"], { goal: "带附件的需求" });
+  const r = call("tl", ["requirements"], {
+    goal: "带附件的需求",
+    project: "移动端",
+  });
   const att = call("tl", ["requirements", String(r.id), "attachments"], {
     name: "规格说明.txt",
     data: Buffer.from("机密内容").toString("base64"),
@@ -212,10 +218,11 @@ test("组织模板存取与组织隔离", async (t) => {
   assert.deepEqual(post("bTl", ["templates"]), []);
   assert.throws(() => post("bTl", ["templates", saved.id]), { status: 404 });
 
-  // 从模板创建需求：字段来自模板，可被显式字段覆盖
+  // 从模板创建需求：字段来自模板，可被显式字段覆盖；归属项目必须写明
   const r = post("aTl", ["requirements"], {
     template: saved.id,
     title: "登录改造",
+    project: "移动端",
   });
   assert.equal(r.version, 1);
   assert.equal(r.spec.goal, "登录后返回应用");

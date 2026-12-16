@@ -6,7 +6,7 @@
 |---|---|---|
 | list | GET /tasks | me、users、projects、tasks，按角色过滤 |
 | get ID | GET /tasks/{id} | 任务及 history，history 是字段，没有同名命令 |
-| draft | POST /drafts | stdin JSON 至少 goal，返回 id、spec、task:null |
+| draft | POST /drafts | stdin JSON 至少 goal 与 project，返回 id、spec、task:null |
 | drafts | GET /drafts | TL 本人未派发草稿数组 |
 | show-draft ID | GET /drafts/{id} | 本人草稿，已派发时 task 为任务号 |
 | drafts edit ID [--file PATH] | POST /drafts/{id} | 仅 TL 且仅作者、仅未派发草稿；stdin（或 PATH，`-` 为 stdin）提交要改字段，生成新版本；已派发 409 |
@@ -16,7 +16,7 @@
 | claim ID V NOTE | POST /tasks/{id}/claim | 本人 0 → 1 |
 | progress ID V NOTE | POST /tasks/{id}/progress | 本人 1 → 1 |
 | submit ID V NOTE --revision REV --tests RESULTS | POST /tasks/{id}/submit | 本人 1 → 2，两个参数均必填 |
-| 无客户端写命令 | POST /tasks/{id}/pass 或 /tasks/{id}/fail | 独立 review，2 → 2 或 2 → 1，仅未通过的本轮 |
+| pass ID V NOTE [--submission S] 或 fail ID V NOTE [--submission S] | POST /tasks/{id}/pass 或 /tasks/{id}/fail | 初审 2 → 2 或 2 → 1；权限由服务端判定（独立审核角色与 TL 均可，不能审本人交付） |
 | reject ID V NOTE | POST /tasks/{id}/reject | TL 2 → 1 |
 | accept ID V NOTE | POST /tasks/{id}/accept | TL 2 → 3，要求 approved=1 |
 | schedule apply ID V REASON [--days N] [--due DATE] | POST /tasks/{id}/schedule | 负责人提交工期申请，--days 与 --due 至少一项；只落申请，version 不变，pending 重复 409 |
@@ -28,7 +28,7 @@
 | design approve ID V [NOTE] 或 design reject ID V [NOTE] | POST /tasks/{id}/design/approve 或 /tasks/{id}/design/reject | TL 评审（不能评审本人方案），只改方案状态，version 不变 |
 | design list ID | GET /tasks/{id} | 只输出 id、version 与 design_reviews（stale=true 表示需求版本已变需重提） |
 | report daily [--date DATE] [--tz-offset MIN] [--send] [--recipient ID] | POST /reports/daily | 仅 TL；缺省昨日与 UTC+8。不带 --send 为只读；带 --send 才落一条通知（幂等），--recipient 仅随 --send 使用 |
-| requirements create | POST /requirements | stdin 至少 goal，返回需求编号与当前版本 |
+| requirements create | POST /requirements | stdin 至少 goal 与 project，返回需求编号与当前版本 |
 | requirements version ID | POST /requirements/{id}/versions | stdin 提交要改字段，合并当前版本生成新版本，旧版本只读保留 |
 | requirements publish ID [--deliverable D] [--request-key K] | POST /requirements/{id}/publish | 派发当前版本并冻结版本号进任务快照；deliverable（交付项 ID，字符串）与 request_key 仅在提供时进入请求体 |
 | batches create [--batch-key K] [--request-key K] | POST /batches | 仅 TL；stdin 含 items（1–100 项，每项可含 deliverable）；整批有效才建单；batch_key 与 request_key 语义等同 |
@@ -39,8 +39,9 @@
 - 交付项去重（业务唯一性）：同一需求版本可按 `deliverable` 拆成多个交付项分别派发；同一需求版本 + 同一交付项只对应一个任务，重复派发返回 409，需先编辑需求产生新版本。
 - 请求幂等（与业务唯一性不同）：幂等键由组织 + 操作者 + 操作类型 + 请求键确定。单项派发用 `request_key`，批量沿用 `batch_key`（语义等同）。同键同内容返回原结果（replayed），同键不同内容返回 409；未提供请求键时字段不进入请求体，重试只能靠业务唯一性拦截。
 
-- tl 管草稿与派发，可看全部演示任务。dev 仅可看本人的任务。review 仅可看验收中任务。身份和状态由服务端核验。
-- 派发字段限定为 title（1–120）、goal、acceptance、project（名称）、assignee（开发者 ID，缺省取项目 owner）、priority（P0/P1/P2/P3）、difficulty（简单/中等/复杂/高复杂）、days（整数 0–3）、due（YYYY-MM-DD）、deliverable（交付项 ID，1–120 字符，可选；引用需求时缺省取 title）。其他文本去除首尾空白后 1–5000 字符。草稿除 goal 外均可省略。`request_key` 是派发端点的信封字段，不进入任务 spec；不要添加其他未知字段。
+- tl 管草稿与派发，可看全部演示任务，并可做初审（pass/fail）与最终验收（accept/reject）。dev 仅可看本人的任务。review 仅可看验收中任务，可做初审。身份、角色和状态一律由服务端核验；客户端不传角色参数，也不自行判断谁有权。
+- 需求必须写明归属项目（project）：服务端按名称匹配，命中已有项目即归属，未命中则以该名新建项目后归属。归属判定在服务端，脚本只透传项目名。
+- 派发字段限定为 title（1–120）、goal、acceptance、project（名称）、assignee（开发者 ID，缺省取项目 owner）、priority（P0/P1/P2/P3）、difficulty（简单/中等/复杂/高复杂）、days（整数 0–3）、due（YYYY-MM-DD）、deliverable（交付项 ID，1–120 字符，可选；引用需求时缺省取 title）。其他文本去除首尾空白后 1–5000 字符。草稿除 goal 与 project 外均可省略；project 缺省会被拒绝。`request_key` 是派发端点的信封字段，不进入任务 spec；不要添加其他未知字段。
 - 任务动作请求为 version、note，提交另传 revision、tests。任务返回 id、spec、status、stage、version、returns、approved、history。history 每条含 actor、kind、detail、at。初始版本 0，每次成功动作加 1，失败不追加历史。状态 0 待办、1 开发中、2 验收中、3 已完成。approved 是数字 0/1。
 
 ## 恢复规则

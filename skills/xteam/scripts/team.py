@@ -47,11 +47,13 @@ def build_parser():
     parser = argparse.ArgumentParser(prog='team.py', description='Xteam 命令行客户端')
     commands = parser.add_subparsers(dest='action', required=True)
     for name in ('list', 'get', 'draft', 'show-draft', 'assign', 'create',
-                 'claim', 'progress', 'submit', 'accept', 'reject'):
+                 'claim', 'progress', 'submit', 'pass', 'fail',
+                 'accept', 'reject'):
         cmd = commands.add_parser(name)
         if name not in ('list', 'draft', 'create'):
             cmd.add_argument('id', type=int)
-        if name in ('claim', 'progress', 'submit', 'accept', 'reject'):
+        if name in ('claim', 'progress', 'submit', 'pass', 'fail',
+                    'accept', 'reject'):
             cmd.add_argument('version', type=int)
         if name == 'progress':
             # 结构化进度（XT-204）：note 可缺省，字段名与服务端 progress 一致；
@@ -63,13 +65,13 @@ def build_parser():
             cmd.add_argument('--blocked', help='阻塞说明')
             cmd.add_argument('--eta', help='预期完成日期，格式 YYYY-MM-DD')
             cmd.add_argument('--risk', help='风险说明')
-        elif name in ('claim', 'submit', 'accept', 'reject'):
+        elif name in ('claim', 'submit', 'pass', 'fail', 'accept', 'reject'):
             cmd.add_argument('note')
         if name == 'submit':
             cmd.add_argument('--revision', required=True)
             cmd.add_argument('--tests', required=True)
             cmd.add_argument('--evidence', help='证据说明，可含文本与附件引用')
-        if name in ('accept', 'reject'):
+        if name in ('pass', 'fail', 'accept', 'reject'):
             cmd.add_argument('--submission', type=int,
                              help='审核对象提交编号，缺省取最新一轮')
 
@@ -361,7 +363,9 @@ def main(argv=None):
             body['evidence'] = args.evidence
         emit(write('POST', f'/api/tasks/{ident}/submit', body, f'/api/tasks/{ident}',
                    {'expected_version': args.version + 1}))
-    elif action in ('accept', 'reject'):
+    elif action in ('pass', 'fail', 'accept', 'reject'):
+        # 初审（pass/fail）与最终验收（accept/reject）都由服务端判定权限：
+        # 本客户端不猜测调用者身份，也没有角色参数；无权时服务端直接 403
         ident = str(check_id(args.id))
         body = dict(version=args.version, note=args.note)
         if args.submission is not None:
@@ -506,7 +510,9 @@ def main(argv=None):
                 body = stdin_object()
                 hint = ('请核对回读中的版本历史，确认本次编辑是否已生成新版本，'
                         '确认未生效才可重发')
-            emit(write('POST', f'/api/requirements/{ident}/{args.sub}',
+            emit(write('POST',
+                       f'/api/requirements/{ident}/'
+                       + {'version': 'versions'}.get(args.sub, args.sub),
                        body, f'/api/requirements/{ident}', {'hint': hint}))
     elif action == 'batches':
         body = stdin_object()

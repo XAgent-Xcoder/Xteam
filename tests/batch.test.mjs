@@ -75,7 +75,7 @@ test("两项分两人仅各自可见，同 batch_key 重复请求不重复建单
   const detail = (id) => dispatch(["tasks", String(id)], "GET", token.aTl, null);
 
   // 引用需求版本的项：字段来自版本快照，缺省负责人解析项目默认人
-  const r = post("aTl", ["requirements"], { goal: "登录后返回应用" });
+  const r = post("aTl", ["requirements"], { goal: "登录后返回应用", project: "移动端" });
   const batch = post("aTl", ["batches"], {
     batch_key: "xt-batch-1",
     items: [
@@ -191,7 +191,7 @@ test("跨组织项目、负责人与需求引用均被拒", async (t) => {
   const list = (user) => dispatch(["tasks"], "GET", token[user], null).tasks;
 
   // 组织乙的需求与项目对组织甲不可见
-  const foreign = post("bTl", ["requirements"], { goal: "乙组织的需求" });
+  const foreign = post("bTl", ["requirements"], { goal: "乙组织的需求", project: "平台" });
   assert.throws(
     () =>
       post("aTl", ["batches"], {

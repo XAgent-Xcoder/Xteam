@@ -42,12 +42,18 @@ const create = z
     deliverable: z.string().trim().min(1).max(120).optional(),
   })
   .strict();
-const draftSchema = create.partial().extend({ goal: field }).strict();
+// 需求归属（A 方案）：需求必须写明所属项目，避免「记需求时能存、派发时因缺项目
+// 被拒」的两段式断裂。项目名命中已有项目即归属；未命中则以该名新建项目后归属。
+// 归属由服务端判定与落库，Skill 只传项目名，不做任何权限或归属推断
+const draftSchema = create.partial().extend({ goal: field, project: field }).strict();
 // 需求版本化（XT-201）：创建必填 goal，编辑字段全部可选但至少一项；
 // 模板、评审与附件均属组织，附件内容存 .local/attachments/<org>/<id>
 const reqEdit = create.partial().strict();
-const templateCreate = draftSchema
-  .extend({ name: z.string().trim().min(1).max(120) })
+// 模板是可复用骨架：只要求 name+goal，project 可留空由使用模板时补；
+// 真正创建需求时仍经 draftSchema 校验，项目缺失会被拒绝
+const templateCreate = create
+  .partial()
+  .extend({ name: z.string().trim().min(1).max(120), goal: field })
   .strict();
 const reviewMark = z
   .object({ approved: z.boolean(), note: field.optional() })
@@ -247,6 +253,20 @@ export function dispatch(
           .get(me.org, key)) as Project | undefined;
     const validDev = (id: string) =>
       me.users.some((u) => u.id === id && u.roles.includes("dev"));
+    // 需求归属项目：名称命中即归属已有项目；未命中则以该名新建项目并归属。
+    // 新建项目的默认负责人留空（owner=null），派发时必须显式指定负责人，
+    // 绝不猜测或随机指定；ID 沿用 `<org>/<name>` 约定，与项目治理保持一致
+    const ensureProject = (name: string): { project: Project; created: boolean } => {
+      const existing = projectRow(name);
+      if (existing) return { project: existing, created: false };
+      const id = `${me.org}/${name}`;
+      db.prepare(
+        "INSERT OR IGNORE INTO projects(id,org,name,owner) VALUES(?,?,?,NULL)",
+      ).run(id, me.org, name);
+      const created = projectRow(id);
+      check(created, 500, "项目创建失败");
+      return { project: created!, created: true };
+    };
     const mine = (row: Task) =>
       !me.teamMode ||
       (db.prepare("SELECT org FROM task_orgs WHERE task=?").get(row.id) as
@@ -511,9 +531,12 @@ export function dispatch(
       batch?: { key: string; index: number },
     ) => {
       check(me.roles.includes("tl"));
-      // request_key 只在单项派发构造 publish 时用于幂等，不进入任务 spec
+      // request_key 只在单项派发构造 publish 时用于幂等，不进入任务 spec；
+      // projectId 是需求归属的服务端派生字段（需求 spec 里存有），派发时由
+      // 项目解析重新计算，不能透传给 create 的严格校验，否则派发需求会 400
       const inputNoKey = { ...(input as Record<string, unknown>) };
       delete inputNoKey.request_key;
+      delete inputNoKey.projectId;
       const raw = create.partial().parse(inputNoKey);
       check(raw.project, 400, "请选择有效项目");
       const project = projectRow(raw.project);
@@ -708,7 +731,17 @@ export function dispatch(
         return [...reqs, ...legacy];
       }
       if (method === "POST" && path.length === 1) {
-        const spec = draftSchema.parse(body);
+        // 草稿与正式需求同一套归属规则：必须写明项目，未命中则新建后归属，
+        // 因此「先记一笔、回头派发」不会在派发时才暴露缺项目
+        check(
+          typeof (body as { project?: unknown })?.project === "string" &&
+            String((body as { project?: string }).project).trim(),
+          400,
+          "请提供所属项目：填已有项目名即归属该项目，填新名称则由服务端新建后归属",
+        );
+        const parsed = draftSchema.parse(body);
+        const owned = ensureProject(String(parsed.project));
+        const spec = { ...parsed, projectId: owned.project.id };
         const id = Number(
           db
             .prepare(
@@ -898,8 +931,18 @@ export function dispatch(
           spec = { ...JSON.parse(tpl.spec), ...input };
         }
         delete spec.template;
-        // goal 必填：来自请求体或所选模板
+        // goal 与 project 必填：来自请求体或所选模板。项目归属在本轮落定，
+        // 名称命中已有项目即归属，未命中则新建同名项目，避免派发时才暴露缺项目。
+        // 缺项目先给明确 400（Zod 的通用报错说不清要补什么）
+        check(
+          typeof spec.project === "string" && spec.project.trim(),
+          400,
+          "请提供所属项目：填已有项目名即归属该项目，填新名称则由服务端新建后归属",
+        );
         spec = draftSchema.parse(spec);
+        const owned = ensureProject(String(spec.project));
+        // 归属快照：项目名供人读，projectId 供稳定引用（项目改名后仍可追溯）
+        spec = { ...spec, projectId: owned.project.id };
         const reqId = Number(
           db
             .prepare("INSERT INTO requirements(org,author,current) VALUES(?,?,1)")
@@ -908,7 +951,12 @@ export function dispatch(
         db.prepare(
           "INSERT INTO requirement_versions(requirement,version,spec,author) VALUES(?,?,?,?)",
         ).run(reqId, 1, JSON.stringify(spec), me.id);
-        return { id: reqId, version: 1, spec };
+        return {
+          id: reqId,
+          version: 1,
+          spec,
+          project: { id: owned.project.id, name: owned.project.name, created: owned.created },
+        };
       }
       // 需求标准化（XT-301）：文本或已上传附件经生成适配器产出结构化草稿与待确认项；
       // 结果一律停在待确认状态，绝不自动派发或通知；附件内容仅作为文本来源参与提取，
@@ -974,14 +1022,23 @@ export function dispatch(
               `字段「${fieldLabels[key] ?? key}」无法识别，请人工确认`,
             );
         }
-        if (!draft.goal)
+        if (!draft.goal || !draft.project) {
+          // 归属项目与目标同为创建前提：缺任一即不落库，转提问交人工补齐，
+          // 不在标准化环节猜测项目或静默新建
+          if (!draft.project)
+            questions.push("请确认该需求归属哪个项目（可填已有项目名或新项目名）");
           return {
             created: false,
             questions,
             draft,
             source: { type: sourceType, name: sourceName },
           };
-        const spec = draftSchema.parse(draft);
+        }
+        const owned2 = ensureProject(String(draft.project));
+        const spec = {
+          ...draftSchema.parse(draft),
+          projectId: owned2.project.id,
+        };
         const reqId2 = Number(
           db
             .prepare("INSERT INTO requirements(org,author,current) VALUES(?,?,1)")
@@ -1248,6 +1305,8 @@ export function dispatch(
             const ver = verRow(item.requirement, version);
             check(ver, 400, "需求版本不存在");
             base = JSON.parse(ver!.spec);
+            // projectId 是需求归属的服务端派生字段，不进任务 spec 校验
+            delete base.projectId;
             requirement = { id: item.requirement, version };
           }
           // 显式字段覆盖版本快照；缺省字段不得以 undefined 覆盖原有值
@@ -2148,18 +2207,25 @@ export function dispatch(
         "请提供进度内容：note 或已完成/下一步/阻塞/预期日期/风险至少一项",
       );
     }
-    const allowed: Record<string, [string, number, number]> = {
+    // 初审通过/打回（pass/fail）由独立审核角色与 TL 共同承担：TL 是当前最终把关人，
+// 拥有全部任务权限；独立审核角色保留初审职责（产品承诺「初审独立于 TL」不撤销）。
+// 两者都不能对自己交付的任务做初审，独立性校验见下方 assignee 判断
+    const allowed: Record<string, [string | string[], number, number]> = {
       claim: ["dev", 0, 1],
       progress: ["dev", 1, 1],
       submit: ["dev", 1, 2],
-      pass: ["review", 2, 2],
-      fail: ["review", 2, 1],
+      pass: [["review", "tl"], 2, 2],
+      fail: [["review", "tl"], 2, 1],
       reject: ["tl", 2, 1],
       accept: ["tl", 2, 3],
     };
     check(Object.hasOwn(allowed, kind), 404, "操作不存在");
     const [role, from, to] = allowed[kind];
-    check(me.roles.includes(role));
+    // 权限判定只在服务端：客户端（含 Skill）只需发起操作，不得自行推断谁有权
+    const permitted = Array.isArray(role)
+      ? role.some((r) => me.roles.includes(r))
+      : me.roles.includes(role);
+    check(permitted, 403, "无权执行此操作");
     // 交付人不能对本人交付的任务做独立审核或最终验收，即使兼任审核或 TL
     if (kind !== "claim" && kind !== "progress" && kind !== "submit")
       check(
@@ -2288,12 +2354,8 @@ export function dispatch(
         if (kind === "accept")
           check(target!.status === "passed", 409, "等待独立初审通过后才能验收");
         check(target!.actor !== me.id, 403, "不能审核或验收本人提交的交付");
-        if (kind === "accept")
-          check(
-            !target!.reviewer || target!.reviewer !== me.id,
-            403,
-            "初审与最终验收不能由同一人完成",
-          );
+        // 初审与最终验收可由同一人完成（TL 是当前最终把关人，允许一人走完两关）；
+        // 仍保留的独立性约束只有两条：不能审本人交付、开发者不能初审（见上方角色判定）
       } else target = undefined;
     }
     if (kind === "accept") check(row.approved, 409, "等待本轮独立审核通过");

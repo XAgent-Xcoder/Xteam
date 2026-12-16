@@ -30,13 +30,13 @@ test("看板聚合与可见列表一致，越权读取与操作在服务端被�
     due: "2027-01-01",
   };
   assert.throws(() => call("invalid"), { status: 401 });
-  assert.throws(() => draft("chen", [], { goal: "越权草稿" }), { status: 403 });
+  assert.throws(() => draft("chen", [], { goal: "越权草稿", project: "移动端" }), { status: 403 });
   assert.throws(() => call("review", [], { ...spec, assignee: "lin" }), {
     status: 403,
   });
   // TL 派发 3 项：两项走项目默认负责人，一项显式指派 chen
   const publish = async (extra = {}) => {
-    const d = draft("tl", [], { goal: spec.goal });
+    const d = draft("tl", [], { goal: spec.goal, project: spec.project });
     return draft("tl", [String(d.id), "assign"], { ...spec, ...extra });
   };
   const first = await publish();
