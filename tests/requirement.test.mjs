@@ -57,25 +57,31 @@ test("goal-only 快速派发、发布冻结版本、编辑生成新版本且旧�
     status: 404,
   });
 
-  // 补全字段后发布：任务快照固化需求编号与版本号
+  // 补全字段后发布：需求内容随派发一起固化，生成新版本 v2，任务快照引用 v2（P1-02）
   const task = call("tl", ["requirements", String(r.id), "publish"], spec);
   assert.equal(task.spec.requirement, r.id);
-  assert.equal(task.spec.requirementVersion, 1);
+  assert.equal(task.spec.requirementVersion, 2);
   assert.equal(task.spec.assignee, "lin");
+  // v2 记录的就是派发时实际内容，与任务快照一致（不再出现“任务内容 ≠ 版本内容”）
+  const v2rec = call("tl", ["requirements", String(r.id)]).versions.find(
+    (v) => v.version === 2,
+  );
+  assert.equal(v2rec.spec.goal, task.spec.goal);
+  assert.equal(v2rec.spec.acceptance, task.spec.acceptance);
 
   // 发布后编辑产生新版本：旧版本只读保留，任务引用与字段快照不变
-  const v2 = call("tl", ["requirements", String(r.id), "versions"], {
+  const v3 = call("tl", ["requirements", String(r.id), "versions"], {
     goal: "修订后的目标",
   });
-  assert.equal(v2.version, 2);
+  assert.equal(v3.version, 3);
   const detail = call("tl", ["requirements", String(r.id)]);
-  assert.equal(detail.current, 2);
-  assert.equal(detail.versions.length, 2);
+  assert.equal(detail.current, 3);
+  assert.equal(detail.versions.length, 3);
   assert.equal(detail.versions[0].spec.goal, "登录后返回应用");
   assert.equal(detail.versions[0].review, null);
-  assert.equal(detail.versions[1].spec.goal, "修订后的目标");
+  assert.equal(detail.versions[2].spec.goal, "修订后的目标");
   const taskDetail = call("tl", ["tasks", String(task.id)]);
-  assert.equal(taskDetail.spec.requirementVersion, 1);
+  assert.equal(taskDetail.spec.requirementVersion, 2);
   assert.equal(taskDetail.spec.goal, "登录后返回应用");
 
   // 空编辑被拒
@@ -89,7 +95,7 @@ test("goal-only 快速派发、发布冻结版本、编辑生成新版本且旧�
     note: "评审通过",
   });
   assert.equal(marked.review, "approved");
-  assert.equal(marked.version, 2);
+  assert.equal(marked.version, 3);
   assert.throws(
     () => call("lin", ["requirements", String(r.id), "review"], { approved: false }),
     { status: 403 },

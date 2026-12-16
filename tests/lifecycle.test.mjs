@@ -161,10 +161,17 @@ test("需求生命周期：草稿可编辑生成新版本、可删除；派发�
   assert.deepEqual(del("aTl", ["drafts", String(d2.id)]), { ok: true, id: d2.id });
   assert.equal(get("aTl", ["drafts"]).filter((x) => x.id === d2.id).length, 0);
 
-  // 派发草稿：写入需求冻结版本快照，并把需求置为 dispatched
+  // 派发草稿：写入需求冻结版本快照，并把需求置为 dispatched。
+  // 派发时补齐了标题/验收等字段（相对草稿 v2 属内容变化），故生成 v3 并冻结进任务快照
   const task = post("aTl", ["drafts", draftId, "assign"], taskSpec());
   assert.equal(task.spec.requirement, d.id);
-  assert.equal(task.spec.requirementVersion, 2);
+  assert.equal(task.spec.requirementVersion, 3);
+  // 快照内容与任务一致（不是草稿的占位内容）
+  const frozen = get("aTl", ["requirements", String(d.id)]).versions.find(
+    (v) => v.version === 3,
+  );
+  assert.equal(frozen.spec.title, task.spec.title);
+  assert.equal(frozen.spec.acceptance, task.spec.acceptance);
   const reqs = get("aTl", ["requirements"]);
   const req = reqs.find((r) => r.id === d.id);
   assert.equal(req.stage, "dispatched");
@@ -212,4 +219,54 @@ test("历史日报按报告日重建状态：任务在报告日尚未完成，�
   const overdueAfter = after.overdue.find((o) => o.task === task.id);
   assert.ok(overdueAfter, "历史日报应按报告日状态重建，不因之后完成而消失");
   assert.equal(overdueAfter.days_overdue, overdueBefore.days_overdue);
+});
+test("直接创建任务（POST /tasks）带同 request_key：同内容返回原任务，不重复建单（P0-02）", async (t) => {
+  const token = sandbox(t);
+  const post = (u, p, b) => dispatch(p, "POST", token[u], b);
+  const list = (u) => dispatch(["tasks"], "GET", token[u], null).tasks;
+
+  const body = { ...taskSpec(), request_key: "direct-1" };
+  const first = post("aTl", ["tasks"], body);
+  const replay = post("aTl", ["tasks"], body);
+  assert.equal(replay.id, first.id, "同键同内容应返回同一任务");
+  assert.equal(list("aTl").length, 1, "不应重复建单");
+
+  // 同键不同内容：409
+  assert.throws(
+    () => post("aTl", ["tasks"], { ...taskSpec({ title: "另建" }), request_key: "direct-1" }),
+    (e) => e.status === 409 && e.message.includes("请求幂等键"),
+  );
+
+  // 不同键：允许再建一单
+  const other = post("aTl", ["tasks"], { ...taskSpec({ title: "另建" }), request_key: "direct-2" });
+  assert.notEqual(other.id, first.id);
+  assert.equal(list("aTl").length, 2);
+
+  // request_key 不应残留在任务 spec
+  const saved = JSON.parse(
+    new DatabaseSync(".local/workflow.db")
+      .prepare("SELECT spec FROM tasks WHERE id=?")
+      .get(first.id).spec,
+  );
+  assert.equal("request_key" in saved, false);
+});
+
+test("派发时改写需求内容会生成新版本，任务快照与版本内容一致（P1-02）", async (t) => {
+  const token = sandbox(t);
+  const post = (u, p, b) => dispatch(p, "POST", token[u], b);
+  const get = (u, p) => dispatch(p, "GET", token[u], null);
+
+  // 草稿目标为“临时目标”
+  const d = post("aTl", ["drafts"], { goal: "临时目标" });
+  // 派发时把目标改为“授权后返回”，并补全任务必填字段
+  const task = post("aTl", ["drafts", String(d.id), "assign"], {
+    ...taskSpec(),
+    goal: "授权后返回",
+  });
+  assert.equal(task.spec.goal, "授权后返回");
+  // 关联需求版本内容与任务一致（不是旧的“临时目标”）
+  const detail = get("aTl", ["requirements", String(task.spec.requirement)]);
+  const v = detail.versions.find((x) => x.version === task.spec.requirementVersion);
+  assert.ok(v, "任务引用的版本应存在");
+  assert.equal(v.spec.goal, "授权后返回", "版本快照应与派发内容一致");
 });

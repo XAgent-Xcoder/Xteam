@@ -120,7 +120,8 @@ type Requirement = {
   created: string;
   stage?: string;
   review?: string | null;
-  spec: Partial<Spec>;
+  // 列表接口返回 spec；详情接口只返回 versions，故 spec 可选，消费处需回退到当前版本
+  spec?: Partial<Spec>;
   versions?: ReqVersion[];
   source?: { type: string; name?: string | null; questions?: string[]; created?: string } | null;
   tasks?: { id: number; status: string; assignee: string }[];
@@ -248,6 +249,7 @@ type Dialog =
   | { kind: "shortlist"; title: string; ids: number[] }
   | { kind: "denied"; type: string; id: number; message: string }
   | { kind: "req"; id: number }
+  | { kind: "reqdiff"; req: Requirement }
   | { kind: "reqedit"; req: Requirement; version: ReqVersion }
   | { kind: "reqreview"; req: Requirement }
   | { kind: "reqpublish"; req: Requirement }
@@ -743,6 +745,13 @@ export default function Page() {
     projects.find((p) => p.id === t.spec.projectId || p.name === t.spec.project)
       ?.name ??
     t.spec.project;
+  // 把 spec 里的项目标识（可能是 ID 或名称）解析为稳定的项目 ID，供下拉框选中
+  const projectIdOf = (key?: string, projectId?: string) =>
+    projectId && projects.some((p) => p.id === projectId)
+      ? projectId
+      : projects.find((p) => p.id === key)?.id ??
+        projects.find((p) => p.name === key)?.id ??
+        projects[0]?.id;
   const rows = (() => {
     let a = visible.filter((t) => project < 0 || projectIndex(t) === project);
     if (person) a = a.filter((t) => t.spec.assignee === person);
@@ -808,10 +817,16 @@ export default function Page() {
   }, []);
 
   /* ---------- 请求：401 时用 supabase refreshSession 续期重试一次 ---------- */
-  async function request(url: string, payload?: object, override?: string) {
+  async function request(
+    url: string,
+    payload?: object,
+    override?: string,
+    method?: "GET" | "POST" | "DELETE",
+  ) {
+    const verb = method ?? (payload ? "POST" : "GET");
     const send = (token: string) =>
       fetch(url, {
-        method: payload ? "POST" : "GET",
+        method: verb,
         headers: {
           Authorization: "Bearer " + token,
           "Content-Type": "application/json",
@@ -1146,6 +1161,43 @@ export default function Page() {
   }
 
   /* ---------- 新增能力的请求助手：成功即刷新并提示；版本冲突/越权给出服务端原因 ---------- */
+  // 保存对已有草稿的修改：POST /api/drafts/{id} 生成新版本（草稿阶段）
+  function saveDraftEdit(draftId: number, form: HTMLFormElement | null) {
+    if (!form) return;
+    const f = Object.fromEntries(new FormData(form)) as Record<string, string>;
+    const payload: Record<string, unknown> = {};
+    if (f.title?.trim()) payload.title = f.title.trim();
+    if (f.goal?.trim()) payload.goal = f.goal.trim();
+    if (f.acceptance?.trim()) payload.acceptance = f.acceptance.trim();
+    if (f.project) payload.project = f.project;
+    if (f.assignee) payload.assignee = f.assignee;
+    if (f.priority) payload.priority = f.priority;
+    if (f.difficulty) payload.difficulty = f.difficulty;
+    if (f.days !== undefined && f.days !== "" && !isNaN(Number(f.days)))
+      payload.days = Number(f.days);
+    if (f.due) payload.due = f.due;
+    if (!Object.keys(payload).length) {
+      setFormError("请至少修改一项内容");
+      return;
+    }
+    void runReq(
+      `/api/drafts/${draftId}`,
+      payload,
+      `已保存草稿修改 · #${draftId}`,
+      () => close(),
+    );
+  }
+  function deleteDraft(draftId: number) {
+    void guarded(
+      async () => {
+        await request(`/api/drafts/${draftId}`, undefined, undefined, "DELETE");
+        await refresh();
+        close();
+        toast(`已删除草稿 #${draftId}`);
+      },
+      (e) => setFormError(message(e)),
+    );
+  }
   function runReq(
     url: string,
     payload: object,
@@ -1554,6 +1606,15 @@ export default function Page() {
   }
 
   /* ---------- 视图与弹窗 ---------- */
+  // 需求 spec 解析：列表接口给 spec，详情接口只给 versions；统一从当前版本补齐
+  function reqSpecOf(r: Requirement): Partial<Spec> {
+    return (
+      r.spec ??
+      r.versions?.find((v) => v.version === r.current)?.spec ??
+      r.versions?.at(-1)?.spec ??
+      {}
+    );
+  }
   function detailReqOpen(id: number) {
     const r = reqs.find((x) => x.id === id);
     if (!r) return;
@@ -2344,7 +2405,7 @@ export default function Page() {
             所属项目
             <select
               name="project"
-              defaultValue={s.projectId ?? s.project ?? projects[0]?.id}
+              defaultValue={projectIdOf(s.project, s.projectId)}
               onChange={(e) =>
                 setOwner(
                   projects[e.target.selectedIndex]?.owner ??
@@ -2800,6 +2861,84 @@ export default function Page() {
       </>
     );
   }
+  // 需求历史版本字段差异对比（PRD：任意两个版本字段差异）
+  function ReqDiffBody({ req }: { req: Requirement }) {
+    const versions = req.versions ?? [];
+    const [a, setA] = useState(versions[0]?.version ?? 1);
+    const [b, setB] = useState(versions.at(-1)?.version ?? 1);
+    const va = versions.find((v) => v.version === a);
+    const vb = versions.find((v) => v.version === b);
+    const labels: [keyof Spec, string][] = [
+      ["title", "标题"],
+      ["goal", "需求描述"],
+      ["acceptance", "验收标准"],
+      ["priority", "优先级"],
+      ["difficulty", "难度"],
+      ["days", "工期"],
+      ["due", "截止日期"],
+      ["assignee", "负责人"],
+      ["deliverable", "交付项"],
+    ];
+    return (
+      <>
+        <div className="grid">
+          <label>
+            版本 A
+            <select value={a} onChange={(e) => setA(Number(e.target.value))}>
+              {versions.map((v) => (
+                <option key={v.version} value={v.version}>
+                  v{v.version}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            版本 B
+            <select value={b} onChange={(e) => setB(Number(e.target.value))}>
+              {versions.map((v) => (
+                <option key={v.version} value={v.version}>
+                  v{v.version}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {va && vb ? (
+          <div className="list" style={{ marginTop: 12 }}>
+            {labels.map(([k, label]) => {
+              const x = va.spec[k],
+                y = vb.spec[k];
+              const same = JSON.stringify(x ?? "") === JSON.stringify(y ?? "");
+              return (
+                <div
+                  className="option"
+                  key={String(k)}
+                  style={same ? undefined : { borderColor: "var(--c)" }}
+                >
+                  <span className="txt" style={{ width: "100%" }}>
+                    <b>
+                      {label}
+                      {same ? "" : " · 有变更"}
+                    </b>
+                    <small>
+                      v{va.version}：{x === undefined || x === "" ? "（空）" : String(x)}
+                    </small>
+                    {!same && (
+                      <small className="danger">
+                        v{vb.version}：{y === undefined || y === "" ? "（空）" : String(y)}
+                      </small>
+                    )}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="empty">版本记录缺失</p>
+        )}
+      </>
+    );
+  }
   function SearchBody() {
     const [q, setQ] = useState("");
     const query = q.trim().toLowerCase();
@@ -2987,6 +3126,31 @@ export default function Page() {
               <button className="btn" onClick={close}>
                 取消
               </button>
+              {isDraft && d.draft && (
+                <>
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      saveDraftEdit(
+                        d.draft!.id,
+                        document.getElementById("editform") as HTMLFormElement | null,
+                      )
+                    }
+                  >
+                    保存修改
+                  </button>
+                  <button
+                    className="btn danger"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => deleteDraft(d.draft!.id)}
+                  >
+                    删除草稿
+                  </button>
+                </>
+              )}
               {!isDraft && (
                 <button
                   className="btn"
@@ -3838,7 +4002,7 @@ export default function Page() {
                       </label>
                       <label>
                         所属项目
-                        <select name={`b_project_${i}`} defaultValue={d.reqs?.[i]?.spec.projectId ?? d.reqs?.[i]?.spec.project ?? projects[0]?.id}>
+                        <select name={`b_project_${i}`} defaultValue={projectIdOf(d.reqs?.[i]?.spec.project, d.reqs?.[i]?.spec.projectId)}>
                           {projects.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name}
@@ -3930,14 +4094,15 @@ export default function Page() {
       }
       case "req": {
         const listR = reqs.find((x) => x.id === d.id);
-        // 列表项缺 versions/tasks/source，优先用拉取的详情（失败回退列表项）
+        // 列表项缺 versions/tasks/source，优先用拉取的详情（失败回退列表项）。
+        // 详情接口返回 versions 但不含顶层 spec，取当前版本补出 spec，避免读取 undefined
         const r =
           reqDetail && reqDetail.id === d.id
             ? reqDetail
             : listR;
         if (!r)
           return { label: "需求", title: "需求", body: <p>需求不存在或不可见</p> };
-        const spec = r.spec;
+        const spec = reqSpecOf(r);
         const canEdit = isTl;
         return {
           label: `需求 #${r.id}`,
@@ -3988,6 +4153,39 @@ export default function Page() {
                 <>
                   <h3>验收标准</h3>
                   <p>{spec.acceptance}</p>
+                </>
+              )}
+              {r.versions && r.versions.length > 0 && (
+                <>
+                  <h3>历史版本 · {r.versions.length}</h3>
+                  <div className="list">
+                    {r.versions.map((v) => (
+                      <div className="option" key={v.version}>
+                        <span className="id">v{v.version}</span>
+                        <span className="txt">
+                          <b>{v.spec.title || "（无标题）"}</b>
+                          <small>
+                            {nameOf(v.author)} · {fmtTime(v.created)}
+                            {v.version === r.current ? " · 当前" : ""}
+                            {v.review === "approved"
+                              ? " · 评审通过"
+                              : v.review === "rejected"
+                                ? " · 评审未过"
+                                : ""}
+                          </small>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  {r.versions.length > 1 && (
+                    <button
+                      className="tiny"
+                      style={{ marginTop: 8 }}
+                      onClick={() => setDialog({ kind: "reqdiff", req: r })}
+                    >
+                      <Icon name="board" /> 对比两个版本
+                    </button>
+                  )}
                 </>
               )}
               {r.tasks === undefined ? (
@@ -4160,6 +4358,19 @@ export default function Page() {
           ),
         };
       }
+      case "reqdiff": {
+        return {
+          label: `版本对比 · 需求 #${d.req.id}`,
+          title: `版本对比 · 需求 #${d.req.id}`,
+          side: true,
+          body: <ReqDiffBody req={d.req} />,
+          footer: (
+            <button className="btn" onClick={() => detailReqOpen(d.req.id)}>
+              返回需求
+            </button>
+          ),
+        };
+      }
       case "reqedit": {
         const spec = d.version.spec;
         const canEdit = isTl;
@@ -4193,7 +4404,7 @@ export default function Page() {
                     所属项目
                     <select
                       name="project"
-                      defaultValue={spec.projectId ?? spec.project ?? projects[0]?.id}
+                      defaultValue={projectIdOf(spec.project, spec.projectId)}
                     >
                       {projects.map((p) => (
                         <option key={p.id} value={p.id}>
@@ -4334,6 +4545,7 @@ export default function Page() {
       }
       case "reqpublish": {
         const r = d.req;
+        const rspec = reqSpecOf(r);
         return {
           label: `派发需求 #${r.id}`,
           title: `派发为任务 · #${r.id}（v${r.current}）`,
@@ -4349,7 +4561,7 @@ export default function Page() {
                     交付项（同一版本内唯一，缺省取标题）
                     <input
                       name="deliverable"
-                      defaultValue={r.spec.deliverable ?? r.spec.title ?? ""}
+                      defaultValue={rspec.deliverable ?? rspec.title ?? ""}
                       placeholder="如 Android 登录回跳"
                     />
                   </label>
@@ -4357,7 +4569,7 @@ export default function Page() {
                     所属项目（缺省取需求快照）
                     <select
                       name="project"
-                      defaultValue={r.spec.projectId ?? r.spec.project ?? projects[0]?.id}
+                      defaultValue={projectIdOf(rspec.project, rspec.projectId)}
                     >
                       {projects.map((p) => (
                         <option key={p.id} value={p.id}>
@@ -4368,7 +4580,7 @@ export default function Page() {
                   </label>
                   <label>
                     负责人（可省略取默认）
-                    <select name="assignee" defaultValue={r.spec.assignee ?? ""}>
+                    <select name="assignee" defaultValue={rspec.assignee ?? ""}>
                       <option value="">项目默认负责人</option>
                       {users
                         .filter((u) => u.roles.includes("dev"))

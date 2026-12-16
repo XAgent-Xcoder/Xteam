@@ -110,12 +110,12 @@ test("同一交付项重复派发：第二次 409 且任务数不变，报错指
   assert.equal(second.spec.deliverable, "iOS 登录回跳");
   assert.equal(list("aTl").length, 2);
 
-  // 不指定交付项时默认取标题：与既有任务同标题即视为同一交付项，仍 409
+  // 同一交付项（显式同名、无内容变化）再派发：仍 409
   assert.throws(
     () =>
       post("aTl", ["requirements", String(req.id), "publish"], {
         assignee: "a-lin",
-        title: "Android 登录回跳",
+        deliverable: "Android 登录回跳",
       }),
     (error) => error.status === 409 && error.message.includes("请勿重复派发"),
   );

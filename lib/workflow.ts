@@ -488,17 +488,18 @@ export function dispatch(
       requirement?: { id: number; version: number },
       batch?: { key: string; index: number },
     ) => {
-      // 单项派发的请求幂等：引用需求时由 request_key 去重（同键同内容返回原任务）
+      // 单项派发的请求幂等：携带 request_key 即按（组织+操作者+publish+键）去重，
+// 同键同内容返回原结果、不同内容 409。直接 POST /tasks 与引用需求派发都适用
       const requestKey =
         !batch && input && typeof input === "object"
           ? (input as { request_key?: string }).request_key
           : undefined;
       const requestRun = () => publishRun(input, draftId, requirement, batch);
-      if (requestKey && requirement)
+      if (requestKey)
         return idempotent(
           "publish",
           requestKey,
-          { input, requirement, version: requirement.version },
+          { input, requirement: requirement ?? null },
           requestRun,
         );
       return requestRun();
@@ -611,6 +612,61 @@ export function dispatch(
       });
       return view(get(id)!);
     };
+    // 按需求派发的统一入口（草稿 assign 与 requirements/{id}/publish 共用）：
+    // 若请求体覆盖了“需求内容”字段且与当前版本不一致，先落一个新版本再派发，
+    // 保证任务快照的 requirementVersion 与内容一致（P1-02）。交付归属字段
+    // （负责人/项目/交付项）不生成新版本
+    const publishRequirement = (
+      reqId: number,
+      currentVersion: number,
+      rawBody: Record<string, unknown>,
+    ) => {
+      const { request_key: reqKey, ...restBody } = rawBody;
+      const overrides = create.partial().parse(restBody);
+      const curSpec = JSON.parse(
+        (
+          db
+            .prepare(
+              "SELECT spec FROM requirement_versions WHERE requirement=? AND version=?",
+            )
+            .get(reqId, currentVersion) as { spec: string }
+        ).spec,
+      ) as Record<string, unknown>;
+      const CONTENT = [
+        "title",
+        "goal",
+        "acceptance",
+        "priority",
+        "difficulty",
+        "days",
+        "due",
+      ] as const;
+      const changedContent = CONTENT.some(
+        (k) =>
+          k in overrides &&
+          JSON.stringify(overrides[k]) !== JSON.stringify(curSpec[k]),
+      );
+      let version = currentVersion;
+      const merged = { ...curSpec, ...overrides };
+      if (changedContent) {
+        version = currentVersion + 1;
+        db.prepare(
+          "INSERT INTO requirement_versions(requirement,version,spec,author) VALUES(?,?,?,?)",
+        ).run(reqId, version, JSON.stringify(merged), me.id);
+        db.prepare("UPDATE requirements SET current=? WHERE id=?").run(
+          version,
+          reqId,
+        );
+      }
+      return publish(
+        {
+          ...merged,
+          ...(reqKey !== undefined ? { request_key: String(reqKey) } : {}),
+        },
+        undefined,
+        { id: reqId, version },
+      );
+    };
     if (path[0] === "drafts") {
       // 草稿统一到 requirements(stage='draft')（第二阶段：草稿作为需求生命周期的一个阶段）。
       // 对外保持旧的草稿接口形状：GET 返回本人草稿、POST 新建、/{id}/assign 派发、
@@ -722,23 +778,10 @@ export function dispatch(
           check(false, 409, "此需求已派发，任务编号 " + (t?.id ?? "未知"));
         }
         if (reqRowD) {
-          const cur = (
-            db
-              .prepare(
-                "SELECT spec FROM requirement_versions WHERE requirement=? AND version=?",
-              )
-              .get(id, reqRowD.current) as { spec: string }
-          ).spec;
-          const rawBody = (body ?? {}) as Record<string, unknown>;
-          const { request_key: reqKey, ...restBody } = rawBody;
-          return publish(
-            {
-              ...JSON.parse(cur),
-              ...create.partial().parse(restBody),
-              ...(reqKey !== undefined ? { request_key: String(reqKey) } : {}),
-            },
-            undefined,
-            { id, version: reqRowD.current },
+          return publishRequirement(
+            id,
+            reqRowD.current,
+            (body ?? {}) as Record<string, unknown>,
           );
         }
         const row = dbyTask(id);
@@ -1091,17 +1134,10 @@ export function dispatch(
       }
       if (path[2] === "publish") {
         check(me.roles.includes("tl"), 403, "仅 TL 可派发需求");
-        const cur = verRow(reqId, row.current)!;
-        const rawBody = (body ?? {}) as Record<string, unknown>;
-        const { request_key: reqKey, ...restBody } = rawBody;
-        return publish(
-          {
-            ...JSON.parse(cur.spec),
-            ...create.partial().parse(restBody),
-            ...(reqKey !== undefined ? { request_key: String(reqKey) } : {}),
-          },
-          undefined,
-          { id: reqId, version: row.current },
+        return publishRequirement(
+          reqId,
+          row.current,
+          (body ?? {}) as Record<string, unknown>,
         );
       }
       if (path[2] === "review") {

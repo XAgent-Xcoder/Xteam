@@ -330,3 +330,27 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 - 浏览器逐项点击与窄屏真机走查（本机无 Playwright，窄屏溢出仅做了隐藏顶栏按钮的缓解，未实测 390px）。
 - completed 阶段暂无业务入口（仅枚举与默认值）；邮件适配器、request_keys 并入批量、真实模型适配器、真实 Supabase 登录、跨设备联调仍待做。
 - 下一步：TL 复验本轮改动后按交接规范移动索引；第二轮验收报告中的 P0/P1 已逐项处理（批量表单、交付项去重、历史日报、架构图约束留待方案评审启用时定义）。
+
+## 第三轮验收修复（2026-12-15）
+
+**修复第三轮验收报告的 6 项（3 个 P0 / 3 个 P1）**　未 commit/push。
+
+- 2026-12-15　负责人：主会话（Joseph 授权）　基线 0.1（f0dd4eb）
+
+**P0-01 点击需求详情崩溃**　根因：页面读 `r.spec`，但 `GET /api/requirements/{id}` 只返回 versions、无顶层 spec。修复 app/page.tsx：新增 `reqSpecOf()` 从当前版本补齐 spec 并加 `?? {}` 兜底，`req` 与 `reqpublish` 弹窗统一使用；`Requirement.spec` 改为可选。实测详情接口顶层字段为 id/author/current/stage/created/versions/source/tasks，前端已可安全渲染。
+
+**P0-02 直接创建任务可重复派发**　根因：publish 仅“引用需求 + 有 request_key”时才走幂等。修复 lib/workflow.ts：只要携带 request_key 即按（组织+操作者+publish+键）落入 request_keys 去重（不再要求引用需求）。实测直接 POST /tasks 同 request_key 两次返回同一任务。
+
+**P0-03 批量派发选错项目**　根因：项目下拉 `value` 是项目 ID，而 spec.project 可能是项目名，二者不匹配导致回退到首个项目（服务端）。修复 app/page.tsx：新增 `projectIdOf()` 把名称/ID 统一解析为稳定项目 ID，批量、草稿编辑、需求编辑、需求派发四处下拉统一使用。实测项目 ID 形如 `demo/移动端`，按名称可正确匹配。
+
+**P1-01 Web 草稿缺保存/删除入口**　修复：草稿编辑弹窗新增「保存修改」（POST /api/drafts/{id} 生成新版本）与「删除草稿」（DELETE /api/drafts/{id}）；request 助手扩展 DELETE 方法。
+
+**P1-02 派发改写内容与版本快照不一致**　根因：publish 用请求体字段覆盖快照但不生成新版本。修复：抽出 `publishRequirement()`，当覆盖了需求内容字段（title/goal/acceptance/priority/difficulty/days/due）且与当前版本不一致时先落新版本再派发，任务快照的 requirementVersion 与内容一致；负责人/项目/交付项等交付归属字段不生成版本。草稿 assign 与 requirements/publish 共用该入口。实测：草稿 goal「临时目标」派发时改「授权后返回」→ 生成 v2，任务引用 v2，版本内容与任务一致。
+
+**P1-03 版本差异对比未实现**　修复 app/page.tsx：需求详情新增「历史版本」列表与「对比两个版本」入口，`ReqDiffBody` 支持任选两版本，逐字段（标题/描述/验收/优先级/难度/工期/截止/负责人/交付项）高亮差异。
+
+**关于浏览器 E2E**　本轮新增/改写的单测覆盖了上述后端契约（P0-02 直接派发幂等、P1-02 版本一致），并修订 acceptance-fixes/requirement 的相关断言为交付项级与内容版本语义。浏览器端到端自动化仍未接入（本机无 Playwright 且网络受限），前端崩溃类问题通过“详情接口结构 + reqSpecOf 兜底”契约测试与实测接口复核降低回归风险；建议后续在 CI 引入 Playwright。
+
+**验证**　pnpm build 通过；后端集成 57/57（新增 lifecycle 中 P0-02、P1-02 两例，改写 requirement/acceptance-fixes 语义断言）；端口型 node 测试 30/30；cli-smoke 与 skill-contract 通过；以上 P0-01/P0-02/P0-03/P1-02 均以运行中的服务做 HTTP 复核确认。
+
+**未验收项**　浏览器逐项点击与窄屏真机走查、Playwright E2E、真实邮件渠道、真实 Supabase 与跨设备联调。下一步：TL 复验后移索引。
