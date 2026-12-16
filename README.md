@@ -1,0 +1,146 @@
+# Xteam
+
+面向使用不同 AI 开发工具的小团队，验证从需求派发到交付验收的最短路径。任务归人，Agent 代表本人操作。TL 管目标、责任人、期限和验收，开发者掌握工程方案与实现方式。
+
+[产品需求与长期路线](docs/PRD.md) · [技术设计与 API](docs/ARCHITECTURE.md) · [待开发](docs/TODO.md) · [已完成与验证](docs/DONE.md) · [共享 Skill](skills/xteam/SKILL.md)
+
+[开发入口](AGENTS.md) · [任务详情](docs/TASKS.md) · [技术决策](docs/adr/README.md) · [试点验收](docs/PILOT.md)
+
+## 当前版本 0.1
+
+单机原型，支持手动派发、项目默认负责人、个人任务、四列看板、进度记录、版本化提交、初审、TL 验收和打回。独立审核使用单独演示身份手动操作，未调用模型。无需 Supabase 或模型密钥。
+
+## 启动
+
+使用 Node.js 24.2+ 或 26、pnpm 和 Python 3。已有依赖可直接执行 pnpm dev。pnpm 版本由 package.json 的 packageManager 固定为 10.33.2,依赖以 pnpm-lock.yaml 为准。以下命令适用于全新副本。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm run init
+pnpm dev
+```
+
+打开 http://127.0.0.1:3100 。初始化只执行一次，已有凭据时会拒绝覆盖。使用本机终端复制指定演示身份的凭据，在网页粘贴登录。以下命令适用于 macOS，将 tl 替换为 lin、chen 或 review 可切换身份。
+
+```sh
+node -p "require('./.local/keys.json').tl" | tr -d '\n' | pbcopy
+```
+
+| 身份 | 演示操作 |
+|---|---|
+| tl | 派发需求，指定人和交付日期，初审通过后确认或打回 |
+| lin | 移动端默认负责人，领取、同步和交付自己的任务 |
+| chen | 服务端默认负责人，用于验证看不到其他人的任务 |
+| review | 查看验收中的交付证据，给出独立初审意见 |
+
+用不同浏览器标签页分别登录，操作后点刷新。登录凭据只在当前页面内存中保存。演示密钥和 SQLite 数据存放于 .local，勿提交、共享或部署到公网。拥有本机目录读取权限的人能够获取所有演示角色。
+
+## 在开发者终端使用 Skill
+
+仅在本机演示环境，使用以下命令给当前终端配置林青的身份。只向开发 Agent 提供自己的 XTEAM_TOKEN。将 skills/xteam 作为完整目录交给支持该格式的 Agent，或直接调用脚本。
+
+```sh
+export XTEAM_TOKEN="$(node -p "require('./.local/keys.json').lin")"
+python3 skills/xteam/scripts/team.py list
+```
+
+例如新派发的任务编号为 2、版本为 0 时，运行下列命令。每次写入后按返回的 version 操作。
+
+```sh
+python3 skills/xteam/scripts/team.py get 2
+python3 skills/xteam/scripts/team.py claim 2 0 "确认领取"
+python3 skills/xteam/scripts/team.py progress 2 1 "已验证成功路径，待验证取消"
+python3 skills/xteam/scripts/team.py submit 2 2 "两项已覆盖" --revision demo-2 --tests "模拟回归通过"
+unset XTEAM_TOKEN
+```
+
+### 远程接入
+
+脚本地址由环境变量 `XTEAM_BASE_URL` 配置，缺省为本机演示 `http://127.0.0.1:3100`。远程团队接入时指向可信 HTTPS 地址（`export XTEAM_BASE_URL="https://xteam.example.com"`），脚本直接使用；明文 http 的远程地址会被拒绝发送凭据（本机 127.0.0.1、localhost、::1 豁免）。凭据只经环境变量传递，脚本不写明文令牌示例，连接不走系统或环境代理，凭据只发送给所配置的服务端。
+
+写操作超时或连接中断时脚本不假定失败：先 GET 回读确认是否已生效，再输出含 `unconfirmed: true` 的结果（退出码 3）；核对回读中的 version 与 history 前，不要盲目重试。幂等保障：任务动作携带 version 乐观锁，批量派发携带 batch_key（重试复用同一键即可，服务端不会重复建单）；需求创建与直接派发无幂等键，重发前必须先回读比对。`XTEAM_TIMEOUT` 可调整超时秒数（默认 20）。
+
+新命令对齐服务端能力：`tokens issue/list/revoke`（签发需已登录成员凭据，明文只在签发响应出现一次）、`requirements create/version/publish`、`batches create --batch-key`（items 1–100 项）；逐轮交付沿用 submit/accept/reject（`submit --evidence`、`accept --submission`），pass/fail 仍保留为无客户端命令以维持独立审核边界。安全注意事项与恢复规则详见 [Skill 文档](skills/xteam/SKILL.md)。
+
+## 验证和迁移
+
+pnpm test 使用临时数据库。pnpm build 执行类型检查和生产构建，pnpm start 运行构建产物。开发和生产服务使用同一端口，请勿同时启动。
+
+从 /tmp 迁移时先停止服务。保留源码、当前锁文件、.gitignore 和文档。新副本推荐排除 node_modules、.next、.local，按全新副本步骤启动。需要保留个人演示数据时单独保管 .local。
+
+### Supabase 登录（可选）
+
+设置 SUPABASE_URL、SUPABASE_ANON_KEY 和 SUPABASE_JWT_SECRET 后，网页改用 Supabase Auth 的 Google 登录：服务端自行验签访问令牌（HS256，即 Supabase 项目的 legacy JWT secret），按 .local/team.json 成员邮箱取人，未加入组织的账号得到明确提示；未配置这些环境变量时保持本地演示身份不变。Google 回跳地址需加入 Supabase 的 Redirect URLs 允许列表。
+
+### 团队模式（多组织）
+
+在 .local/team.json 提供组织、成员（含个人凭据）和项目配置后，服务端按组织校验访问：成员只读本组织的项目与任务，两个组织的同名项目互不可读，跨组织派发或操作被拒，缺少身份配置时拒绝访问。删除 team.json 即回退到单机演示模式，.local/workflow.db 中的旧演示数据原样保留；团队任务归属记录在新增的 task_orgs 表，回退后可整体删除该表。团队凭据与演示凭据互不通用。
+
+### 组织与成员管理
+
+成员、角色与邀请保存在本地组织库（.local/workflow.db 的 organizations、memberships、invitations 表），team.json 仅作首次引导：存在时校验并把组织与成员导入组织库（只补缺，不覆盖库内的移除与角色变更），TL 同时承担成员管理（admin），可经角色变更分离；删除 team.json 的回退语义不变。角色为 admin、tl、dev、review 的组合，同一人可兼任多角色。接口权限校验全在服务端：POST /api/orgs 建组织（创建者成为管理员）、POST /api/invitations 生成带过期时间的邀请、POST /api/invitations/accept 接受邀请（本地模式凭邀请令牌返回一次性个人凭据，Supabase 模式须已验证会话且邮箱与邀请一致）、POST /api/members/remove 与 /api/members/roles 管理成员（仅组织 admin）。每次请求重查成员状态：已移除成员的现有凭据立即失效，过期或已使用的邀请被拒，跨组织读写与成员管理被拒。兼任 TL 或审核的交付人不能对本人交付的任务自审（pass/fail）或最终验收（accept/reject）。演示模式把 tl、lin、chen、review 映射到组织库的 demo 组织，可用成员管理接口调整角色（如给开发者追加 TL 与审核）演示多角色边界。
+
+### 个人令牌
+
+脚本与 Agent 需要长期凭据时，成员可签发个人令牌：携带本人现有凭据（演示凭据、邀请凭据或 Supabase 会话）调用 POST /api/tokens，可选 purpose 用途标记（如 cli、agent）与 expires_in（60 秒至 30 天，默认 30 天）。
+
+```sh
+curl -X POST http://127.0.0.1:3100/api/tokens \
+  -H "Authorization: Bearer $XTEAM_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"purpose":"agent"}'
+```
+
+明文只在签发响应出现一次，保存到本机环境变量后即可作为 XTEAM_TOKEN 使用。GET /api/tokens 只返回掩码前缀、用途标记与过期状态；POST /api/tokens/revoke 提供 id 撤销。服务端只存 SHA-256 摘要，日志、错误与列表均不含明文。令牌权限等同本人，且每次调用重查组织角色与成员状态：撤销、过期、角色变更或移出组织立即生效；令牌不含角色声明，不能用于提权或指定任何人的角色。
+
+### 项目与默认负责人
+
+项目以稳定 ID 落库在本地组织库（.local/workflow.db 的 projects 表，属组织，名称组织内唯一）。演示模式的"移动端/服务端"与团队配置中的项目在打开数据库时自动迁移入库（只补缺），派发时按项目名称或稳定 ID 解析。TL 派发时可省略负责人，服务端解析项目当前有效默认负责人；默认人已离职或被移除时派发被拒并提示重新选择，绝不随机换人，TL 也可显式指定负责人覆盖。每次派发在任务 spec 中固化负责人与项目 ID 快照：之后修改默认负责人或项目改名（POST /api/projects，TL 或 admin）都不重写历史任务，改名后项目 ID 不变、按新名称派发仍归属同一项目。
+
+### 需求版本、模板与附件
+
+需求支持版本化演进：POST /api/requirements 只需 goal 即可先记一条需求（与旧草稿入口一致），TL 之后用 POST /api/requirements/{id}/versions 编辑生成新版本，旧版本只读保留；POST /api/requirements/{id}/publish 派发时把当前版本号固化进任务快照，之后的编辑产生新版本但不影响已派发任务引用的旧版本。POST /api/requirements/{id}/review（TL 或审核者）可标记评审通过与否，不影响派发校验。组织模板（POST /api/templates 存、GET /api/templates 取）属组织，跨组织不可读；需求创建时可传 template 编号套用模板。附件（POST /api/requirements/{id}/attachments，TL 上传 base64）内容只存本机 .local/attachments/<组织>/，仅 TL 与被派发到该需求的成员可见，下载接口每次重新校验访问权。旧 /api/drafts 接口行为不变；Web 端需求编辑入口由后续任务接线，当前经 Skill/API 使用。
+
+### 批量派发
+
+TL 可一次派发多项：POST /api/batches，body 含 batch_key（客户端生成的幂等键，按组织隔离）与 items（1–100 项）。每项要么引用需求（requirement 编号必填，version 缺省取当前版本，字段来自版本快照、可被显式字段覆盖），要么给全量任务字段（title、goal、acceptance、project、priority、difficulty、days、due）；project 必填，assignee 可省略以解析项目默认负责人。服务端先逐项校验（项目归属本组织、负责人为本组织有效 dev、需求与版本存在），任一无效即整批拒绝（400）并在错误消息中列出出错项编号与原因，无半批写入；全部有效才在同一事务内建单，每项记录 kind=batch_assign 创建事件（detail 含 batch_key 与项序号）。成功批次落 batches 表：同组织重复同 batch_key 请求返回既有任务映射（200，replayed=true），不重复建单，客户端可安全重试。可见性与单项派发一致，两项分给两人仅各自可见。Web 端批量派发界面由后续任务接线。
+
+```sh
+curl -X POST http://127.0.0.1:3100/api/batches \
+  -H "Authorization: Bearer $XTEAM_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"batch_key":"2026-12-15-login","items":[{"requirement":1,"title":"登录","acceptance":"成功回跳","project":"移动端","priority":"P1","difficulty":"中等","days":1,"due":"2027-01-01"},{"title":"接口加固","goal":"服务端接口加签","acceptance":"签名校验通过","project":"服务端","assignee":"chen","priority":"P1","difficulty":"中等","days":1,"due":"2027-01-01"}]}'
+```
+
+### 逐轮提交与验收
+
+每次提交独立留档（XT-206）：开发者 POST /{id}/submit 提供 revision、tests，可选 evidence 证据说明（可含文本与附件引用），服务端为任务生成新轮提交记录（round 递增），旧轮未决提交自动标记失效。独立审核与 TL 的 pass/fail/reject/accept 都绑定提交 ID：可用 submission 字段指定审核对象（缺省取最新一轮），对旧轮或已处理提交的迟到、重复审核返回 409，同一次审核只计一次。初审 fail 与 TL reject 各使打回次数 returns+1，打回后 approved 归零，重提必须重新初审。禁止自审做双重校验：交付人不能审核或验收本人任务，初审人不能担任同一提交的最终验收人。GET /{id} 返回 submissions 逐轮记录（提交人、代码版本、测试、证据、状态、初审人与最终验收人及时间）。XT-206 之前的旧任务无提交记录，旧事件照旧只读展示，验收行为不变；旧任务重新提交起进入逐轮模型。
+
+### 工期申请
+
+任务工期（days、due）在派发时固化进 spec，开发者可申请调整（XT-203）：任务负责人 POST /{id}/schedule，提供 reason 理由与新估时 days 或新截止日 due（至少其一；days 上限为演示默认常量 3，与派发校验一致）。同一任务同时只允许一个待审批申请，重复提交返回 409；申请人可 POST /{id}/schedule/cancel 撤回，撤回或被驳回后可重新申请。TL 用 POST /{id}/schedule/approve 审批或 /{id}/schedule/reject 驳回：只有审批通过才改写任务 spec 的 days/due 并 version+1（事件 kind=schedule），未审批、驳回、撤回一律保留原日期。审批记录含变更前后值快照，GET /{id} 的 schedule_requests 数组与 history 事件均可追溯；已处理的申请不能再次审批，携带旧版本号的审批请求按数据库最新状态返回 409。所有动作都需携带与任务当前一致的 version。days 上限与 PRD 中 T+0–T+3"尚未强制"表述的关系（XT-004 矛盾点④）留待 TL 裁决。Web 端申请/审批界面由后续任务接线。
+
+### 结构化进度
+
+进度上报扩展为结构化记录（XT-204）：开发者 POST /{id}/progress（开发中）除 note 外可选提供 done（已完成）、next（下一步）、blocked（阻塞说明，省略即为未阻塞）、eta（预期日期，YYYY-MM-DD）与 risk（风险），可选 submission 关联某轮提交（如打回后关联被驳回轮次）。note 仍可单独使用，兼容旧客户端与 Skill；每条上报至少提供一项内容。每条上报落 progress_reports 表只追加不改写，GET /{id} 返回 progress_reports 完整历史、latest_progress 最新一条与 progress_updated 未更新标记：「未更新」指无任何进度记录，或最近一条早于 3 天前（按本地日期计算，单机演示默认；组织时区与天数配置留作扩展点，供 TL 日报使用）。解除阻塞是重新上报一条 blocked 为空的记录，历史记录不删除。progress 不接受 days/due/status 字段：携带即返回 400 并提示调整工期走 schedule 接口、推进状态走对应动作接口，任务工期与主状态只能经工期审批与既有动作流转修改。
+
+### 技术方案评审
+
+方案按需求版本审查（XT-205）：开发者在任务开发中阶段 POST /{id}/design 提交技术方案（content 必填，可选 attachment 附件引用），方案缺省关联任务快照引用的需求版本，可用 requirement_version 显式指定（须为已存在的版本）；未关联需求的任务方案不绑定版本。同一任务同时只允许一个待评审方案（重复提交 409），退回或批准后可重提。TL 用 POST /{id}/design/approve 批准或 /{id}/design/reject 退回：方案退回只改方案状态，任务保持在开发中，version 与 returns 均不变（方案退回 ≠ 交付打回）；TL 不能评审本人提交的方案。GET /{id} 返回 design_reviews 评审记录（含 stale 标记）：任务快照引用的需求版本变更后，旧版本的方案标注过期，需按新版本重提并通过评审。
+
+组织规则开关（T+N）：design_review_days 存 org_settings 表，默认 0=关闭——方案功能可用但不拦截交付。PRD 契约中 T 指任务预计工期（T+2 建议要求方案，T+3 要求提交方案、架构图并完成评审），语义已按 TL 验收确认，决策依据见 [ADR-004](docs/adr/README.md#adr-004-方案评审门槛按预计工期判断)。TL 或 admin 用 GET /api/settings 查询、POST /api/settings `{design_review_days}` 启用（0–30 天）。启用 N>0 后，任务快照预计工期 days≥N 的任务提交交付（submit）前必须有与任务快照需求版本一致的 approved 方案，否则返回 400 提示先提交方案并通过评审；工期未填写同样保守拦截并在报错注明；days<N 不拦截。同一需求同一版本仅可派发一项任务（重复派发 409），多项拆分须各自独立任务（决策依据同 ADR-004）。派发（单项与批量）不新增必填技术字段。
+
+### TL 日报
+
+TL 可生成昨日（或指定日期）的团队日报（XT-305）：POST /api/reports/daily（仅 TL），可选 date（YYYY-MM-DD，缺省为组织时区昨日）、tz_offset（分钟偏移，默认 UTC+8）、send（是否落发送记录）与 recipient（接收人，缺省 TL 本人）。日报按组织时区的自然日汇总：状态变化（events 按 kind 分类计数与明细）、阻塞（最新进度 blocked 非空的任务）、临期（距截止 ≤1 天）与延期、未更新（沿用进度「未更新」定义，无进度记录的如实标注「无记录」不推测）与待审事项（待初审/待验收提交、待审批工期申请、待评审方案）。跨午夜事件按组织时区归属到正确报告日；汇总范围与 TL 可见任务一致，跨组织数据不出现。日报本体为纯数据实时计算，服务端不缓存；带 send=true 时经通知通道落一条 pending 发送记录（幂等键 report:{org}:{date}:{recipient}，重跑不重复落行），实际投递仍由 POST /api/notifications/send 完成。Web/CLI 入口由后续任务接线。
+
+## TL 也可以只用 Agent
+
+将同一份 skills/xteam 提供给 TL 的 Agent，独立配置 XTEAM_TOKEN。初次本机演示时在项目根目录运行以下命令，仅把 TL 凭据传给 TL 的会话。
+
+```sh
+export XTEAM_TOKEN="$(node -p "require('./.local/keys.json').tl")"
+python3 skills/xteam/scripts/team.py list
+```
+
+可以说“记个移动端需求，Google 登录完回原页面，先别派”。之后说“把刚刚那条按 P1、中等、T+2 派给移动端默认负责人，本周五交付，成功回跳且取消后能重试就算通过”。也可以一次给齐信息直接派发。TL 可在对话里查询进度、查看证据、打回和最终验收。自然语言由使用该 Skill 的本地 Agent 理解，服务端执行确定的操作。草稿目前仅通过 Skill/API 管理，派发后进入 Web 看板。

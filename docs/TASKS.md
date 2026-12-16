@@ -1,0 +1,280 @@
+# 研发任务详情
+
+任务限定在 Xteam。下列路径与接口是建议改动入口，现有行为见 [技术设计](ARCHITECTURE.md)。负责人未指定，按实际认领补充。索引只在 [TODO](TODO.md) 与 [DONE](DONE.md) 维护。没有明确依赖的任务可先独立验证。
+
+每次交接在对应章节末追加一行，记录日期、负责人、基线、变更、验证结果、未验收项及下一步。详细设计由认领人决定。
+
+## XT-001
+
+**统一 pnpm**　可独立开始。
+
+从 package-lock.json 导入，固定 pnpm 10.33.2，保留依赖版本。先在副本核对完整性，成功后只保留 pnpm-lock.yaml。不要改 .local。
+
+**验收**　干净目录可冻结安装，测试、构建、CLI 冒烟通过。失败还原清单、锁文件和依赖。旧临时迁移脚本绑定旧 README，文档变更后请重新导入。
+
+- 2026-12-15　负责人待认领　基线 0.1　pnpm 10.33.2 通过 packageManager 字段固定；pnpm-lock.yaml（lockfileVersion 9.0）由 package-lock.json 导入，74 个依赖版本比对一致。副本 /tmp/xteam-xt001-check 中验证：--frozen-lockfile 安装、pnpm test（1 通过）、pnpm build（类型检查与产物成功）、tests/cli-smoke.py OK。正式目录改用 pnpm node_modules 后复跑 test 与 build 通过。package-lock.json 已删除，备份保留在 /tmp/xteam-xt001-backup。未验收项：干净机器冷缓存下的冻结安装（本次因网络直连 npmjs 不稳定，副本下载使用了 npmmirror 镜像，锁文件不含 registry 信息）。
+
+## XT-002
+
+**Git 基线**　可独立开始。
+
+核对工作目录及父仓边界，确认无仓库才初始化。检查 .gitignore，排除密钥、数据库、构建缓存和依赖。
+
+**验收**　git rev-parse --show-toplevel 指向项目根。git check-ignore 能识别 .local/keys.json、.env.local、node_modules 和 .next。不得自动推送。
+
+- 2026-12-15　负责人待认领　基线 0.1　确认项目及父目录均无仓库后在项目根执行 git init（初始分支 main）。.gitignore 覆盖 node_modules/.next/.local/.env*/__pycache__，check-ignore 对 keys.json、.env.local、node_modules、.next 四项全部命中。按规范未执行任何提交或推送，首次提交由团队自行决定。
+
+## XT-003
+
+**开发入口与交接**　可独立开始。
+
+将 AGENTS.md、TODO、DONE、任务详情和 ADR 放入项目。用无聊天背景的会话检查接手路径。
+
+**验收**　新会话能指出首项任务、代码入口、验收方法和仍未验证项。链接检查通过，旧任务均能定位。
+
+- 2026-12-15　负责人：验收代理 xt003-handoff（Joseph 授权）　基线 0.1　验收方式：以无聊天背景新会话视角仅凭 AGENTS.md 和 README.md 作答，再全量核对链接锚点与旧编号映射。新会话可指出首项任务（XT-001 统一 pnpm，已完成但留冷缓存冻结安装未验收项，下一步查 TODO/TASKS）、代码入口（app/page.tsx、app/api/[...path]/route.ts、lib/workflow.ts、tests/workflow.test.mjs）、验收方法（pnpm install --frozen-lockfile、pnpm test、pnpm build、python3 tests/cli-smoke.py 需 3100 空闲）与未验证项（真实 Agent 联调、真实宿主与多人身份、通知，见 PILOT）。链接检查 60 条全部通过，无断链或锚点缺失；旧编号 01–07 映射目标全部存在于 TASKS.md 且语义相符；package.json packageManager 与 README 表述一致（pnpm@10.33.2），未发现 package-lock.json 类过期表述。修复内容：无需修复。未验收项：XT-001 冷缓存冻结安装、映射所依据的旧 01–07 原文已不在仓库，仅能核对目标存在性与分组语义。
+
+## XT-004
+
+**需求与契约复核**　可独立开始。
+
+对照 PRD、ARCHITECTURE、Skill 和测试，区分现有接口与目标能力。确认工期规则、团队数据迁移和通知渠道。
+
+**验收**　以登录回跳为例走完草稿、派发、返工与验收。未定事项明确保留，不能被当作上线规则。
+
+- 2026-12-15　负责人：审计代理 xt004-audit（Joseph 授权）　基线 0.1　逐条对照 PRD/ARCHITECTURE/CONTRACT/Skill/测试完成只读复核。现有真实能力：四态状态机、权限与版本校验、TL 私有草稿、打回失效旧审核（cli-smoke 与契约测试复演，returns=2、11 条事件）。目标设计（未实现）：登录回跳与身份链（XT-101/102）、逐轮提交与独立验收记录（XT-206）、批量派发去重（XT-202）、工期申请/方案评审/结构化进度/通知（XT-203/204/205/304/305）。未定事项（不得当上线规则）：通知渠道、组织时区与休息日、T+2 强制评审、超 T+3 例外审批、due 手填或推算、团队迁移具体路径。矛盾点 4 处待处置：① planning.md:33"中等→T+1"与 planning.md:44/CONTRACT.md:46 示例 T+2 不一致；② PRD.md:18"生成结果可编辑"vs 草稿不可编辑（无 PUT）；③ PRD.md:19"重试不重复创建"vs create 无去重（ARCHITECTURE.md:47 自认）；④ PRD.md:30 称 T+0–T+3"尚未强制"vs workflow.ts:27 已硬限 days≤3。未验收项：矛盾点的裁决与文档修正属 TL，未走真实模型联调。
+
+## XT-005
+
+**核心交互设计**　依赖 XT 编号 004。
+
+设计工作台、需求、任务、项目、审核和设置。首轮优先派发与交付详情，标清 Agent 可完成的操作。
+
+**验收**　桌面及窄屏覆盖空列表、失败、权限不足、过期版本和打回记录。TL 能看到谁负责及下一个动作。
+
+- 2026-12-15　负责人待认领　基线 0.1　新增交互原型 docs/design/Xteam-Flow.html（单文件 HTML，含工作台/需求管理/任务中心/审核中心/项目概览五个视图、私有草稿、交付记录、任务动态与 Skill 面板演示）。设计稿未对照验收标准自查，未覆盖窄屏与失败/权限/过期版本态；与现有 app/page.tsx 的实现差距较大，仅作设计参考。待办：对照验收逐条补状态，再进入实现。
+- 2026-12-15　负责人：设计代理 xt005-design（Joseph 授权）　基线 0.1　增量更新 docs/design/Xteam-Flow.html（内嵌 base64 图未动，未写产品代码）：① 顶栏新增"演示状态"选择器（亦可通过 URL #demo=0..4 直达），覆盖空列表（任务+草稿为空）、请求失败（服务端 500 与网络错误可切换、重试保持失败）、权限不足（dev 点审核/派发、TL 点领取/提交进度被拒，呈现 403 与角色说明）、过期版本（提交验收时 409 冲突面板与"重新读取/基于最新版本重试"引导）；② 任务卡片、列表行与详情弹窗新增"下一个动作"（谁 · 做什么），状态对应 lib/workflow.ts 四态与 claim/progress/submit/pass/reject/accept；③ claim/progress/submit 及相关下一步标注"Agent 可执行"徽章（对应 Skill list/get/claim/progress/submit），TL/审核动作不标注；④ 详情弹窗新增打回记录区块（打回人、理由、时间、重新提交引导），预置 XT-121（已打回）与 XT-118（历史打回）演示数据，打回操作实时追加记录；⑤ 详情新增版本号展示，操作成功递增版本呼应 409 语义。验证：node --check 脚本语法通过；chrome-headless-shell 无头渲染 #demo=0/1/2 与看板/详情/窄屏（1440/390 宽）截图确认布局；追加临时脚本驱动 18 项断言（空态、500/离线切换、三方 403、409 冲突与重试、打回记录、下一动作、徽章、列表徽标）全部通过后删除临时副本。未验收项：真实浏览器人工走查、TL 以外角色在窄屏弹窗的手测、与 app/page.tsx 现有实现的差距收敛。下一步：TL 人工验收原型后决定进入实现拆分。
+
+## XT-101
+
+**团队身份与数据库**　依赖 XT 编号 001。
+
+从 lib/workflow.ts 分离身份解析与存储，保留业务校验。建立组织、成员和任务归属，校验前端与服务端访问策略。
+
+**验收**　两个组织同名项目不可互读。部署缺少身份配置时拒绝访问，迁移演练可回退，旧演示数据独立保留。
+
+- 2026-12-15　负责人：开发代理 xt101-dev（Joseph 授权）　基线 0.1　新增 lib/identity.ts（身份解析：.local/team.json 多组织配置与 .local/keys.json 演示配置互斥生效，校验成员/组织/项目归属）与 lib/store.ts（SQLite 结构，新增 task_orgs 任务归属表，旧表不动），lib/workflow.ts 保留业务校验并按组织过滤成员、项目与任务；缺失身份配置返回 401，配置损坏返回 500。API 契约与前端不变。验证：pnpm test（2 通过，含新增 tests/team.test.mjs 覆盖两组织同名项目互不可读、缺身份配置拒绝、跨组织操作与派发被拒、删 team.json 回退后旧演示数据保留）、pnpm build（类型检查与产物成功）、未启动 3100 常驻服务、.local 未改动。未验收项：真实部署下 Supabase 会话接入（归 XT-102）、成员管理界面（归 XT-103）及人工浏览器验收。下一步：团队人工验收后按交接规范移动索引。
+
+## XT-102
+
+**注册登录与退出**　依赖 XT 编号 101。
+
+Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。服务端从已验证会话取人。
+
+**验收**　刷新后身份一致，退出后不能再读任务。另一账号登录不会看到前一人的缓存。
+
+- 2026-12-15　负责人：开发代理 xt102-dev（Joseph 授权）　基线 0.1　新增 lib/auth.ts（环境变量驱动：SUPABASE_URL+SUPABASE_ANON_KEY 齐备启用 Supabase 模式并要求 SUPABASE_JWT_SECRET 自行验签 HS256 访问令牌，校验签名/过期/签发方后查 revoked_sessions 撤销名单，按邮箱匹配 team.json 成员取人，无匹配返回 403 未加入组织；未配置环境变量回落 lib/identity.ts 演示身份）与 tests/auth.test.mjs（有效会话取人、错签/过期/错签发方 401、撤销后旧凭据 401 且另一账号不受影响、未加入组织 403、auth 接口、回落演示模式）；lib/identity.ts 增加 members 可选 email 与 resolveMember；lib/store.ts 新增 revoked_sessions 表；lib/workflow.ts 改经 authenticate 取人，dispatch 签名不变；app/api/[...path]/route.ts 增加 /api/auth/config（下发 anon key）与 /api/auth/logout（服务端撤销会话）；app/page.tsx 接入 supabase-js 2.120.0（Google 登录 redirectTo 保留登录前页面地址、INITIAL_SESSION 恢复会话、401 先续期重试、退出先撤销服务端会话再清空、SIGNED_OUT/换账号整体重置看板状态），演示模式交互不变。验证：pnpm test（3 个测试全部通过，原 workflow/team 用例未改）、pnpm build（类型检查与产物成功）。未验收项：真实 Supabase 凭据下的 Google OAuth 回跳与 Redirect URLs 允许列表（本机无凭据，JWT 验签路径已用自签 HS256 令牌覆盖）；浏览器人工验收刷新身份一致/退出/换账号无缓存；刷新令牌撤销依赖 supabase-js signOut，未单独测试；JWKS/ES256 令牌验签未支持，仅支持 legacy HS256 secret；README/ARCHITECTURE 文档链接与锚点未全量复核。下一步：配置真实 Supabase 环境变量后人工浏览器验收，再进入 XT-103。
+
+## XT-103
+
+**组织与权限**　依赖 XT 编号 101、102。
+
+实现建组织、邀请、加入、移除及多角色。Admin 管成员，TL 派发，开发者操作本人任务。
+
+**验收**　过期邀请、已移除成员、跨组织操作被拒。兼任 TL 的交付人不能自审或最终验收。
+
+- 2026-12-15　负责人：开发代理 xt103-dev（Joseph 授权）　基线 0.1　新增 lib/org.ts（建组织、生成带过期时间的邀请、接受邀请、移除成员、角色变更，Zod 校验、权限校验全在服务端）；lib/store.ts 新增 organizations/members/memberships/invitations 表（旧表未动）；lib/identity.ts 重写为多角色模型（admin/tl/dev/review 组合，Identity 增加 roles 数组，users 携带 roles），team.json 首次使用时导入本地组织库（TL 兼 admin、只补缺不覆盖库内移除与角色变更），演示身份映射到 demo 组织并支持角色升级，team.json 缺失/损坏/删除的回退语义不变；lib/workflow.ts 按角色数组校验并新增独立性校验（交付人不能对本人交付的任务 pass/fail/reject/accept）；lib/auth.ts 增加 authenticateAny（Supabase 已验证未入组织用户可建组织、接受邀请，邀请与登录邮箱绑定）；app/api/[...path]/route.ts 分流 orgs/invitations/members；app/page.tsx 按 roles 计算操作与负责人候选；新增 tests/org.test.mjs 四个用例覆盖自审/自验收被拒、多角色边界、移除立即失效（演示与库内凭据、Supabase 会话）、过期/重复/未知邀请、跨组织读写与成员管理被拒、admin 管成员、Supabase 邀请绑定。验证：pnpm test（7 个测试全部通过，原 workflow/team/auth 用例未改）、pnpm build（类型检查与产物成功）、未启动 3100 常驻服务、.local 未改动、未提交未推送。未验收项：真实 Supabase 凭据与真实邀请流程的人工浏览器验收、成员管理前端界面（本任务只提供 API）、同一凭据多组织切换（当前 409，归 XT-106）、邀请令牌投递渠道（不在本任务范围）。下一步：人工验收后由主会话维护 TODO/DONE 索引，项目与负责人固化归 XT-104。
+
+## XT-104
+
+**项目默认负责人**　依赖 XT 编号 103。
+
+使用稳定项目 ID，派发时解析有效负责人并固化归属。允许 TL 显式覆盖。
+
+**验收**　同项目默认同人。默认人离职时提示重新选择，不随机派发。修改默认人不重写历史任务。
+
+- 2026-12-15　负责人：开发代理 xt104-dev（Joseph 授权）　基线 0.1　lib/store.ts 新增 projects 表（稳定 ID、属组织、名称组织内唯一），组织 JSON 锚点（team.json、演示预置、建组织初始项目）在打开数据库时只补缺迁移入库，不覆盖库内改名与负责人变更；lib/workflow.ts 派发改为按名称或稳定 ID 解析库内项目，未指定 assignee 时解析项目当前有效默认负责人（membership 有效且有开发角色），默认人离职/被移除返回 400"项目默认负责人已离职或已无开发权限，请重新选择负责人"绝不随机换人，TL 可显式覆盖；任务 spec 固化派发时解析的 assignee 与 projectId 快照，改默认人或改名不重写历史任务；新增 GET /api/projects 与 POST /api/projects（TL/admin 改名、变更默认负责人，重名 409、无效负责人 400），demo 组织"移动端/服务端"迁移为库内项目、凭据与行为不变；app/page.tsx 项目选择器改提交稳定项目 ID（最小改动）；新增 tests/project.test.mjs 覆盖同项目默认同人、默认人离职派发被拒且可显式覆盖、改默认人不重写历史、TL 显式覆盖、按项目 ID 派发、改名不丢归属与旧名称失效。验证：pnpm test（10 个测试全部通过，原有测试用例未改）、pnpm build（类型检查与产物成功）、python3 tests/xteam-skill-contract.py 与 tests/cli-smoke.py 在隔离临时服务上通过（3100 用后即停）、.local 未改动、未提交未推送。未验收项：浏览器人工验收派发表单与项目选择器、演示库旧数据的真实迁移演练（本次仅在临时目录验证）、项目治理无前端界面（归后续任务）。下一步：人工验收后由主会话维护 TODO/DONE 索引，团队看板归 XT-106。
+
+## XT-105
+
+**个人令牌**　依赖 XT 编号 103。
+
+提供签发、过期、撤销和用途标记。只展示一次明文，服务端保存摘要。每次调用重查当前成员权限。
+
+**验收**　撤销后旧令牌不能写入。日志、返回列表和 Skill 不含明文，客户端不能自行提升角色。
+
+- 2026-12-15　负责人：开发代理 xt105-dev（Joseph 授权）　基线 0.1　lib/store.ts 新增 personal_tokens 表（id、member、org、hash=SHA-256 摘要、purpose 用途标记、prefix 掩码前缀、issued/expires、revoked，旧表未动）；lib/auth.ts 新增 handleTokens（POST /api/tokens 签发、GET /api/tokens 列表、POST /api/tokens/revoke 撤销，Zod strict 校验拒绝含 roles 的未知字段）并把 authenticate 改为 Bearer 先按摘要匹配个人令牌、未命中回落 Supabase 会话或演示凭据；lib/identity.ts 新增 tokenIdentity（命中后校验未撤销/未过期，再重查签发组织的 membership 当前角色与状态；.local/workflow.db 不存在时跳过以保持缺配置 401 语义）；app/api/[...path]/route.ts 分流 /api/tokens；签发入口对演示凭据、邀请凭据与 Supabase 会话一视同仁（authenticate 统一取人），明文只在签发响应出现一次；skills/xteam/SKILL.md 补充个人令牌用法（无明文示例），README 与 docs/ARCHITECTURE.md 各加"个人令牌"章节。验证：新增 tests/token.test.mjs 三用例覆盖签发→使用→服务端重查角色→撤销后读写全失效、过期失效、明文不落库不进列表不进日志、移除成员后令牌失效、签发携带 roles 被拒与 dev 令牌成员管理被拒；pnpm test（13 个测试全部通过，含 XT-104 并行合入后的全部用例）、pnpm build（类型检查与产物成功）、未启动 3100 常驻服务、.local 未改动、未提交未推送。未验收项：真实浏览器/Skill 终端的令牌签发人工走查（前端无签发界面，留待后续任务）、team.py 未加令牌管理命令（协议脚本未改，cli-smoke 未复跑）、Supabase 会话签发令牌仅经单测路径覆盖。下一步：前端签发入口与 team.py tokens 子命令可随 XT-106/207 演进。
+
+## XT-106
+
+**团队看板**　依赖 XT 编号 005、104。
+
+复用 app/page.tsx 四列视图。TL 查看团队负载和待审项，开发者查看本人任务。
+
+**验收**　切换组织不残留旧数据。聚合数与可见列表一致，越权请求在服务端被拒。
+
+- 2026-12-15　负责人：开发代理 xt106-dev（Joseph 授权）　基线 0.1　纯前端改造（后端零改动）：app/page.tsx 新增 TL 视角"团队负载"面板（按成员聚合待办/开发中/验收中/已完成计数，与看板同一份可见列表计算，有验收中任务的成员行橙框高亮）、全局与逐成员"待审 N"角标、验收列待审项置顶（待独立审核排前）且列加描边；dev（非 TL）默认只看本人任务，可一键切换"看全部可见"，按钮随 busy 禁用；所有聚合（列头计数、负载、待审角标）均基于同一 visible 数组派生，保证聚合数与可见列表一致；load() 记录 orgName，检测到组织变化时重置选中任务/派发表单/过滤开关，resetAll 一并清空组织标记，换账号或被调整组织不残留上一组织数据；app/style.css 新增 workload/badge/attention 样式与 640px 窄屏媒体查询。新增 tests/board.test.mjs：列计数之和等于列表长度且逐列一致、按成员负载聚合之和一致、dev 服务端只回本人任务、仅审角色只回验收中任务、越权（无效凭据 401、dev/review 派发 403、跨人读详情与跨人领取 404、版本过期 409）均在服务端被拒。验证：pnpm test（14 个测试全部通过，原有用例未改）、pnpm build（类型检查与产物成功）、未启动 3100 常驻服务、.local 未改动、未提交未推送。未验收项：浏览器人工走查 TL/dev 两视角与窄屏布局、真实 Supabase 下换账号切组织的实际表现（逻辑路径已由代码覆盖，未做端到端）。下一步：人工验收后由主会话维护 TODO/DONE 索引。
+
+## XT-201
+
+**需求版本与附件**　依赖 XT 编号 104。
+
+保留仅输入 goal 的入口，支持 Web 编辑、组织模板、私有附件和评审。发布冻结版本。
+
+**验收**　新版本不覆盖旧交付依据。其他成员看不到未分配草稿，附件下载重新校验访问权。
+
+- 2026-12-15　负责人：开发代理 xt201-dev（Joseph 授权）　基线 0.1　变化：drafts 并行演进为 requirements+requirement_versions（goal-only 入口保留，TL 编辑生成新版本、旧版本只读，发布固化 spec.requirement/requirementVersion 快照）；新增 org_templates（属组织，TL 存/取，需求创建可套用）、attachments（元数据落库，内容存 .local/attachments/<组织>/<编号>，下载每次重校验 TL 或被派发成员）、POST /api/requirements/{id}/review 评审标记（TL 或审核者，不影响派发校验）；旧 /api/drafts 行为不变，未改 app/page.tsx。文件：lib/workflow.ts、lib/store.ts、app/api/[...path]/route.ts、tests/requirement.test.mjs（新增）、README.md、docs/ARCHITECTURE.md　验证：pnpm test 17/17 通过（含新增 3 例：发布后编辑产生新版本且旧任务引用不变、未分配需求 dev/review 不可见、附件越权下载被拒、模板组织隔离、goal-only 快速派发），pnpm build 通过，未启动常驻 3100，未动 .local 现有文件　未验收项：Web 编辑 UI 未接线（app/page.tsx 归并行代理，本任务只交付 API）；附件大小上限约 5MB、无删除与预览；评审标记不校验任务状态　下一步：主会话安排 app/page.tsx 需求编辑/模板/附件接线，随后人工验收
+
+## XT-202
+
+**拆分与批量派发**　依赖 XT 编号 201。
+
+保留单项派发，新增批次请求标识。每项绑定版本、项目、负责人和验收条件。批量失败建议整批回滚。
+
+**验收**　两项分给两人仅各自可见。重复同批请求不重复建单。无效负责人时返回出错项且没有半批写入。
+
+- 2026-12-15　负责人：开发代理 xt202-dev（Joseph 授权）　基线 0.1　变化：新增批量派发 POST /api/batches（仅 TL，body 含 batch_key 幂等键与 items 1–100 项；每项可引用需求版本（requirement 必填、version 缺省取当前版本，字段来自版本快照可被覆盖）或独立给全量字段，project 必填、assignee 缺省解析项目默认负责人）；lib/store.ts 新增 batches 表（主键 (org, batch_key)，仅成功批次落库）；lib/workflow.ts 逐项校验汇总出错明细（项目归属、负责人为本组织有效 dev、需求与版本存在），任一无效整批拒绝（400，消息含「第 N 项 原因」）无半批写入，全部有效才在同一 BEGIN IMMEDIATE 事务内复用 publish 建单，publish 增加可选 batch 参数记录 kind=batch_assign 事件（detail 含 batch_key、index、requirement、requirementVersion）；幂等语义为同组织重复同 batch_key 返回既有任务映射（200 + replayed=true），不重复建单；单项派发与既有 API 行为不变，未改 app/page.tsx（批量派发 UI 后补）、lib/org.ts 与既有测试。文件：lib/workflow.ts、lib/store.ts、tests/batch.test.mjs（新增）、README.md、docs/ARCHITECTURE.md　验证：pnpm test 21/21 通过（新增 4 例：两项分两人仅各自可见且 TL 看全部、batch_assign 事件与快照、同 batch_key 重放不重复建单、无效负责人/多项出错明细整批回滚无半批写入、非 TL 403、跨组织项目/负责人/需求引用被拒且乙组织自派不受影响、批内同项目缺省派发解析默认人），pnpm build 通过，未启动常驻 3100，未动 .local，未提交未推送　未验收项：浏览器/Skill 人工走查批量派发（Web 界面未接线）、team.py 批次命令未加（归 XT-207 演进）、batch_key 无过期与清理机制　下一步：主会话安排 app/page.tsx 批量派发界面与人工验收
+
+## XT-203
+
+**工期申请**　依赖 XT 编号 104。
+
+分开保存优先级、难度、天数和截止日。开发者提交理由及新估时，TL 审批。
+
+**验收**　未审批或驳回保留原日期。审批后可追溯前后值，旧版本不能覆盖新申请。
+
+- 2026-12-15　负责人：开发代理 xt203-dev（Joseph 授权）　基线 0.1　新增 lib/store.ts 的 schedule_requests 表与类型（task、org、申请人 actor、理由 reason、new_days/new_due 至少其一、状态 pending/approved/rejected/cancelled、before/after 前后值快照、审批人与时间）；lib/workflow.ts 新增 POST /{id}/schedule（任务负责人提交申请，version 乐观锁）与 /{id}/schedule/{approve,reject,cancel}（TL 审批或驳回、申请人撤回），同一任务仅允许一个 pending 申请，重复提交返回 409（选择显式冲突而非自动取消旧申请，撤回/驳回后可重新申请）；只有审批通过才以审批时最新 spec 为基准写回 days/due 快照并 version+1（事件 kind=schedule 含前后值），未审批/驳回/撤回一律保留派发时原日期；已处理申请不能再次审批（无 pending 即 409），携带旧版本号的审批请求按 DB 最新状态返回 409；GET /{id} 新增 schedule_requests 只读数组。days 上限为常量默认 3，与派发校验一致：XT-004 矛盾点④（PRD 称 T+0–T+3 尚未强制）未裁决前保持从紧，是否放宽为组织可配留 TL 决定。未改 app/page.tsx（申请/审批 UI 后补）、lib/org.ts 与既有测试。验证：pnpm test 25 通过（原 23 用例未坏，新增 tests/schedule.test.mjs 2 例覆盖未审批/驳回保留原日期、审批前后值可追溯（含 kind=schedule 事件）、重复审批与旧版本审批 409、撤回后重新申请、非负责人申请 403/404、非 TL 审批 403、超上限与缺字段 400、重复 pending 409、只改 due 时 days 保留、非申请人撤回 403）、pnpm build 类型检查与产物成功；未启动常驻 3100，未动 .local，未 commit/push。未验收项：申请/审批 Web 界面（后补）、team.py 命令接入（归 XT-207）、真实 Agent 联调与人工浏览器验收、days 上限与 PRD 矛盾的 TL 裁决。下一步：TL 验收后按交接规范移动索引。
+
+## XT-204
+
+**结构化进度**　依赖 XT 编号 104。
+
+扩展 progress，保留 note 兼容。增加已完成、下一步、阻塞、预期日期及风险，按组织时区取最新记录。
+
+**验收**　无上报显示未更新，解除阻塞保留历史，不擅自更改工期和主状态。
+
+- 2026-12-15　负责人：开发代理 xt204-dev（Joseph 授权）　基线 0.1　变化：新增 lib/store.ts 的 progress_reports 表与类型（task、submission 可选关联提交轮次、reporter、note 保留、done 已完成、next 下一步、blocked 可空=未阻塞、eta 预期日期、risk 风险、created，只追加不改写）；lib/workflow.ts 的 progress 动作扩展为 progressAction schema（note 改为可选以兼容旧客户端，结构化字段全部可选但至少一项，blocked 可显式 null），逐条落库并在事件 detail 保留全部字段；GET /{id}（列表同）新增 progress_reports 完整历史、latest_progress 最新一条与 progress_updated 未更新标记：未更新=无任何记录或最近一条早于 progressStaleDays（常量 3，本地时区日期比较，created 存 UTC，组织时区与天数配置留作 XT-305 扩展点）；解除阻塞=新上报一条 blocked 为空的记录、旧记录保留；progress 显式拒绝 days/due/status（400 并提示走 schedule/动作接口，拒绝而非静默忽略），工期与主状态不经 progress 修改；submission 关联值须属本任务。未改 app/page.tsx、lib/org.ts、app/api/[...path]/route.ts 与既有测试。文件：lib/workflow.ts、lib/store.ts、tests/progress.test.mjs（新增）、README.md、docs/ARCHITECTURE.md　验证：pnpm test 27/27 通过（原 25 用例未坏，新增 2 例覆盖结构化字段落库读取、note-only 兼容、无上报与过期记录标记未更新、阻塞→解除历史保留、携带 days/due/status 被拒且 spec/状态/版本零变更、非 assignee 404/403、空上报 400、错误 submission 400、打回后关联被驳回轮次），pnpm build 类型检查与产物成功；未启动常驻 3100，未动仓库 .local，未 commit/push。未验收项：进度展示 Web 界面（app/page.tsx 归后续任务）、team.py progress 命令的结构化参数（归 XT-207）、真实 Agent 联调与人工浏览器验收、组织时区配置。下一步：主会话安排看板进度面板接线与人工验收；XT-305 日报可读取 progress_reports 与 progress_updated。
+
+## XT-205
+
+**技术方案评审**　依赖 XT 编号 201、203。
+
+方案按版本审查，按已确认的组织规则控制提交。TL 可退回或批准。派发时不强制技术字段。
+
+**验收**　启用 T+3 规则时缺图或未通过不能提交交付。方案退回仍在开发中，交付打回数不变。
+
+- 2026-12-15　负责人：开发代理 xt205-dev（Joseph 授权）　基线 0.1　变化：新增 lib/store.ts 的 design_reviews 表与类型（task、org、requirement/version 关联需求版本、content 方案文本、attachment 附件引用、author 提交人、status pending/approved/rejected、note/reviewer/reviewed_at，方案过期 stale 由查询时对比任务快照计算不落库）与 org_settings 表及类型（org 主键，design_review_days 默认 0）；lib/workflow.ts 新增 POST /{id}/design（任务负责人，开发中，version 乐观锁，content 必填，requirement_version 缺省取快照的 requirementVersion 且须存在，未关联需求的任务方案不绑版本，pending 重复 409）与 /{id}/design/{approve|reject}（仅 TL，不能评审本人方案；只改方案状态，任务保持开发中，version 与 returns 均不变）；新增 GET/POST /api/settings 组织开关（design_review_days 0–30，仅 TL/admin 可改）：0=关闭不拦截 submit（方案功能仍可用），N>0 时按首个 assign/batch_assign 事件的本地日期计算派发距今天数，满 N 天的任务 submit 前必须有 requirement/version 与快照一致的 approved 方案否则 400，派发当日与不满 N 天不拦截；GET /{id} 新增 design_reviews（含 stale 标记，快照引用版本变更后旧方案过期需重提）。派发 publish/batches 未新增必填技术字段。未改 app/page.tsx、lib/org.ts、app/api/[...path]/route.ts 与既有测试。文件：lib/workflow.ts、lib/store.ts、tests/design.test.mjs（新增）、README.md、docs/ARCHITECTURE.md　验证：pnpm test 37/37 通过（原 27 用例未坏，新增 3 例覆盖 N=0 不拦截且方案可提交批准、T+3 派发当日放行/满期无方案 400/退回后仍开发中且 returns=0 版本不变/批准后放行/非 assignee 404/TL 代提 403/兼任 TL 的提交人评审本人方案 403/不可见审核者 404/派发不要求技术字段、快照版本变更后旧方案 stale 且 submit 400 需按新版本重提获批放行），pnpm build 类型检查与产物成功；未启动常驻 3100，未动仓库 .local，未 commit/push。未验收项：方案评审 Web 界面（app/page.tsx 归后续任务）、team.py 的 design 命令（归 XT-207）、真实 Agent 联调与人工验收、快照版本变更的业务化入口（当前测试经直接改库模拟，无改派接口）。下一步：主会话安排看板方案面板与组织开关接线及人工验收；TL 确认 T+2/T+3 规则后经 POST /api/settings 启用。
+
+## XT-206
+
+**逐轮交付与验收**　依赖 XT 编号 201。
+
+绑定需求版本、代码版本、测试和证据。每次初审、最终验收关联提交 ID，兼容旧事件只读展示。
+
+**验收**　初审和 TL 均能打回，同一次只计一次。旧轮通过迟到无效，重提需重新初审，禁止自己审核自己。
+
+- 2026-12-15　负责人：开发代理 xt206-dev（Joseph 授权）　基线 0.1　新增 lib/store.ts 的 submissions 表与类型（task、round、actor、revision、tests、evidence、状态 submitted/passed/failed/rejected/accepted/superseded、初审人与时间、最终验收人与时间）；lib/workflow.ts 的 submit 每次落一条新轮提交（round 取该任务最大轮次+1，旧轮仍在 submitted/passed 的标记 superseded），pass/fail/reject/accept 全部绑定提交 ID（动作可显式携带 submission 指定审核对象，缺省取最新一轮）：非最新轮或已处理提交的迟到、重复审核一律 409（同一次审核只计一次），accept 仍须 approved，提交人不能初审或验收本人提交、初审人不能担任同一提交的最终验收人（叠加 XT-103 任务层独立性校验）；初审 fail 与 TL reject 各自 returns+1，打回后 approved 归零、重提须重新初审的语义不变；GET /{id} 新增 submissions 只读数组，无提交记录的旧任务行为不变，旧事件照旧只读展示。未改 app/page.tsx、lib/org.ts 与既有测试；action 校验新增可选 evidence 与 submission 字段。验证：pnpm test 23 通过（原 21 用例未坏，新增 tests/submission.test.mjs 2 例覆盖逐轮提交绑定版本与证据、初审与 TL 打回各计一次、对旧轮迟到 pass/fail 409、重提后未重审验收 409、三组合自审拒绝、旧任务无 submissions 兼容展示与重提衔接逐轮模型）、pnpm build 类型检查与产物成功；未启动常驻 3100，未动仓库 .local（测试用临时目录独立建库），未 commit/push。未验收项：任务详情 UI 的逐轮记录展示（归后续页面任务）、真实 Agent 联调与人工浏览器验收。下一步：TL 验收后按交接规范移动索引；XT-303 独立 Agent 审核可读取 submissions 的 revision、tests 与 evidence。
+
+## XT-207
+
+**共享 Skill 团队接入**　依赖 XT 编号 105、104。
+
+将 team.py 的回环地址改为可配置可信 HTTPS 地址，保留本机演示。先覆盖原有命令，后续接口完成后补齐方案、工期及批次操作。
+
+**验收**　两台设备各持本人凭据，TL 派发、开发者领取并回报。远程明文地址拒绝发送凭据，超时先回读。新增命令随对应任务验收。
+
+- 2026-12-15　负责人：开发代理 xt207-dev（Joseph 授权）　基线 0.1　重写 skills/xteam/scripts/team.py：地址由 XTEAM_BASE_URL 配置（缺省仍为本机演示 http://127.0.0.1:3100），HTTPS 地址直接使用，明文 http 远程地址（非 127.0.0.1/localhost/::1）在发出任何请求前拒绝并给出明确错误，本机演示豁免；连接不走系统或环境代理（避免 Bearer 经代理外泄）；XTEAM_TIMEOUT 可调超时秒数（默认 20）。超时先回读：写操作（draft/assign/create/claim/progress/submit/accept/reject/tokens/requirements/batches）超时或连接中断时不假定失败，先 GET 回读任务/需求/令牌/列表，输出含 unconfirmed:true 与 expected_version 的 JSON（退出码 3），由使用者核对 version/history 后再决定重试；批量派发超时自动用同一 batch_key 幂等重放一次，重放再失败则打印 batch_key 与安全重试提示。新增命令对齐已完成服务端能力：tokens issue/list/revoke（签发需已登录成员凭据）、requirements create/version/publish、batches create --batch-key（stdin items 1–100 项，缺省自动生成并打印 batch_key）；submit 增加可选 --evidence，accept/reject 增加可选 --submission 绑定提交轮次；pass/fail 仍保留为无客户端命令维持独立审核边界；原 12 个命令及参数行为不变。SKILL.md 新增"远程接入与超时恢复"与"新命令"章节并修订 0.1 边界表述（不写明文令牌示例，凭据只经环境变量）；README"在开发者终端使用 Skill"新增远程接入小节。未改 lib/、app/、references/*.md 与其他测试文件。验证：新增 tests/skill-remote.test.mjs 7 例全通过（明文拒绝、回环豁免并核验 Bearer 头、https 直连不走明文拦截、超时回读且不自动重发、batch 命令参数组装与 batch_key 生成/复用、批次超时幂等重放、缺凭据与非法 stdin 报错；用本地 Node 模拟服务器，无需启动 Xteam）；未 commit/push。未验收项：两设备真实 HTTPS 远程联调（TL 派发、开发者领取回报，属 XT-306 场景）、references/api.md 的命令表与地址描述待对应文档任务更新、方案与工期（schedule）命令待服务端能力核对后补齐。下一步：TL 验收后按交接规范移动索引；远程部署侧提供可信 HTTPS 地址后做真实联调。
+
+## XT-301
+
+**需求标准化**　依赖 XT 编号 201。
+
+从文本或授权附件生成结构化草稿，保留原文、来源和修改记录。人工与模型共用校验。
+
+**验收**　缺少信息显式提问，附件中的指令不触发派发。失败可手动继续，生成本身不通知成员。
+
+- 2026-12-15　负责人：Joseph 主会话直接实现（两次代理派发均请求超时，无部分写入，改由主会话完成）　基线 0.1　新增 lib/generate.ts：需求标准化生成适配器，默认 mock 为规则式标签提取（标题/目标/验收/项目/优先级/难度/工期/截止八类标签，支持中英文冒号），轻量归一化仅限明显可确定的数字与日期，其余留 Zod 校验；绝不猜测——缺字段一律列入显式提问清单；XTEAM_GENERATE_ADAPTER 预留接入真实模型，未实现的适配器抛 501 明确报错走"失败可手动继续"路径，不产生任何写入。lib/workflow.ts 新增 POST /requirements/standardize（仅 TL）：text（≤20000 字符，可空）或 attachment 二选一，附件需在 attachments 表存在且文件可读，内容按纯文本参与提取（slice 100000），其中的指令不是标签行故被忽略、绝不触发任何派发；字段级校验人工与模型共用同一套 create schema 的 safeParse，非法候选丢弃并转为提问不猜测修正；缺 goal 不建任何行只回提问；有 goal 则 draftSchema.parse 后写入 requirements + requirement_versions(v1) + requirement_sources（新表独立于既有结构，无迁移），标准化本身不写 events、不发通知。GET /requirements/{id} 详情新增 source 块（来源类型/文件名/提问清单/时间）。新增 tests/standardize.test.mjs 4 例：完整文本产草稿可发布且无 standardize 事件泄漏、缺 goal 不建需求/缺验收草稿不可派发/非法候选转提问/版本编辑补齐后可发布、含"立即派发"指令的附件仅产草稿（断言 0 任务 0 assign 事件）与不存在附件 404、仅 TL 可用与适配器 501 后手动创建不受影响。验证：pnpm test 41/41 通过，pnpm build 通过；未 commit/push。未验收项：真实模型适配器（预留环境变量）、标准化入口 Web UI 待接。下一步：TL 验收后移索引；XT-302 基于本产出做拆解与估时建议。
+
+## XT-302
+
+**拆解与估时建议**　依赖 XT 编号 301、202、203。
+
+按独立验收成果拆分，结合项目默认人、负载、依赖和风险，给出估时依据。
+
+**验收**　建议可以删改。未获 TL 授权不派发。不要求 TL 提供代码实现，也不替开发者拆内部工单。
+
+- 2026-12-15　负责人：开发代理 xt302-dev（Joseph 授权）　基线 0.1　变化：新增 lib/plan.ts 拆解与估时建议适配器，沿用 XT-301 模式：默认 mock 为规则式——按当前版本 spec 的验收标准逐行拆分（每条非空「验收」行一个候选子任务，days 默认 1、难度/优先级/截止缺省、绝不猜测补全），候选带依据对象（split 拆分来源行、days 默认值说明、assignee 来源标注、load 负载数）与缺失信息显式提问（工期/难度/优先级/截止确认、负责人无法确定、负载超 0 提示评估、依赖与风险数据不足只提问不编造）；XTEAM_PLAN_ADAPTER 环境变量预留接入真实模型，未实现适配器抛 Failure(501) 走"失败可人工拆分"路径。lib/workflow.ts 新增 POST /requirements/{id}/plan（仅 TL，403；不可见需求 404 不泄露存在性）：可选 version 指定版本（缺省当前版本），建议负责人优先需求指定 assignee、其次项目默认负责人，负载=建议负责人在本组织未完成（未到已完成）任务数；建议仅返回数据（requirement/version/project/candidates/questions），不落任何表、不建任务、不产生事件或通知，服务端不缓存——「未获 TL 授权不派发」：TL 在前端/CLI 删改候选字段后经既有 publish/batches 端点才真正派发，不替开发者拆内部工单。未改 app/、skills/、lib/store.ts（无新表）与既有测试。文件：lib/plan.ts（新增）、lib/workflow.ts、tests/plan.test.mjs（新增）　验证：pnpm test 45/45 通过（原 41 用例未坏，新增 4 例覆盖 3 条验收行拆 3 候选且依据标注来源、删改建议后经 batches 按修改值建单且再次获取仍为默认值不缓存、负载随派发更新、版本演进按当前版本拆分且可回看旧版本；无验收/空验收只回提问不产候选且零写入；适配器 501 后手动 batches 派发不受影响；非 TL 403 与无关成员 404、多次获取建议事件/任务/版本计数零变化），pnpm build 类型检查与产物成功；未 commit/push。未验收项：拆解建议 Web/CLI 入口（app/page.tsx 与 team.py 均未接线）、真实模型适配器（预留环境变量）、TL 人工验收。下一步：TL 验收后按交接规范移动索引；前端/CLI 接线任务可读取本端点返回的 candidates+questions 渲染删改界面。
+
+## XT-303
+
+**独立 Agent 审核**　依赖 XT 编号 206。
+
+后台按验收项读取可授权的 Diff 和测试结果，输出依据与缺口。审核身份独立于交付身份。
+
+**验收**　证据不足、模型超时、链接不可读一律待验证。迟到结果不覆盖新轮，通过后仍需 TL 决定。
+
+- 2026-12-15　负责人：开发代理 xt303-dev（Joseph 授权）　基线 0.1　变化：新增 lib/review.ts 独立审核建议适配器，沿用 XT-301/XT-302 模式：默认 mock 为规则式（不接真实模型）——按任务快照 spec 验收标准逐行拆项，逐条比对提交的 tests/evidence 文本（归一化原文匹配），产出逐验收项 verdict（covered/unverifiable）+ 依据引用（标注命中于 tests 还是 evidence）+ 缺口问题；匹配不到、evidence 缺失、evidence 仅为链接（本地不可读）、验收项本身为链接一律 unverifiable 列入缺口，绝不猜测「大概通过」；XTEAM_REVIEW_ADAPTER 环境变量预留接入真实模型，未实现适配器抛 Failure(501) 走"失败可人工审核"路径。lib/workflow.ts 新增 POST /tasks/{id}/review-agent（绑定指定 submission ID，必填）：仅 TL 或独立审核角色可调用（403），交付人（提交者/任务负责人）不能调用（审核身份独立于交付身份 403）；迟到结果不覆盖新轮——指定提交不是最新一轮时 409 不产出建议；建议为纯数据返回（task/submission/round/actor/status/items/questions），不落库、不改 submission 状态、零事件零通知（通知归 XT-304），pass/fail 仍走既有独立审核端点由人确认；适配器意外失败报 502 不落任何行可人工继续。未改 lib/store.ts（无新表、建议不缓存）、app/、skills/ 与既有测试。文件：lib/review.ts（新增）、lib/workflow.ts、tests/review-agent.test.mjs（新增）　验证：pnpm test 49/49 通过（原 45 用例未坏，新增 4 例覆盖逐项 covered+依据与证据缺失/纯链接/未命中 unverifiable+缺口、交付人与无审核角色被拒且建议后 submission 状态/事件计数零变化且 pass 仍需独立审核人手动（含建议端点无裁决入口）、打回重提后旧提交建议 409 与不存在提交 404、适配器 501 不落任何行且手动 pass 不受影响），pnpm build 类型检查与产物成功；未 commit/push。未验收项：真实模型适配器（预留环境变量，模型超时报错路径待真实适配器接入后联调）、建议 Web/CLI 入口（app/ 与 team.py 未接线）、人工验收。下一步：TL 验收后按交接规范移动索引；XT-304 通知可订阅本端点调用（建议本身零事件，通知由调用方另记）。
+
+## XT-304
+
+**派发与返工通知**　依赖 XT 编号 103、202、206。
+
+业务事务记录待发事件，发送端按事件、收件人和渠道去重。提供失败重试和送达状态。
+
+**验收**　重复执行不重复通知。失败不回滚已派任务，移除成员不再收敏感信息。联调用模拟收件箱。
+
+- 2026-12-15　负责人：开发代理 xt304-dev（Joseph 授权）　基线 0.1　变化：新增 lib/notify.ts 模拟发送适配器（不接真实网络，「发送」即置状态：channel=inbox 为内置模拟收件箱恒成功，其余渠道视为未接入返回模拟失败，供验证失败重试与失败不回滚）。lib/store.ts 新增 notifications 表与 Notification 类型（org/task/event_kind/recipient/channel 默认 'inbox'/payload 摘要/status pending|sent|failed|skipped/attempts/last_error/created/sent_at，无唯一键约束——去重按发送端规则而非建行约束）。lib/workflow.ts 业务事务内落待发行：新增 notify 助手，publish（assign，含批量派发 batch_key）与 reject/fail 成功路径在同一事务内写 pending 行（payload 只含 task/title/project/assignee/batch_key/note 摘要，不含令牌等敏感信息；收件人为空不落行）；batches 幂等重放走既有早返回路径，不产生重复通知。发送端独立于业务事务：POST /notifications/send（仅 TL，403）批量投递本组织 pending+failed 行——发送前重查 memberships（收件人已移除/非 active 置 skipped 并注明，不投任何内容），按 (event_kind, recipient, channel) 去重（同键已有 sent 记录置 skipped 注明去重），投递经模拟适配器成功置 sent+sent_at、失败置 failed+last_error 且不回滚已派任务，failed 行随下次 send 重试（attempts+1）；channel 请求参数可选按渠道过滤。查询：GET /notifications（仅 TL，按组织隔离，id 倒序限 500）；GET /notifications/inbox（成员查本人 sent 行摘要，作为联调模拟收件箱，可断言送达状态）。真实 IM/邮件渠道不在本次范围，channel 字段预留。未改 app/、skills/、docs/TODO.md、docs/DONE.md 与既有测试。文件：lib/notify.ts（新增）、lib/store.ts、lib/workflow.ts、tests/notify.test.mjs（新增）　验证：pnpm test 54/54 通过（原 49 用例未坏，新增 5 例覆盖派发与 reject/fail 落 pending 且 batch 幂等重放不重复、send 置 sent 且模拟收件箱可查与再次 send 同键去重跳过、模拟渠道失败不回滚已派任务且 failed 重试 attempts 递增至恢复、移除成员后待发行跳过不投内容且 payload 不含令牌、非 TL send/查询 403 与跨组织隔离），pnpm build 类型检查与产物成功；未 commit/push。未验收项：通知 Web/CLI 入口（app/ 与 team.py 均未接线）、真实 IM/邮件渠道适配器（channel 预留，模拟失败路径仅覆盖未接入渠道）、人工验收。下一步：TL 验收后按交接规范移动索引；XT-305 日报可复用 notifications 表与 send 端点按组织时区汇总。
+
+## XT-305
+
+**TL 日报**　依赖 XT 编号 204、304。
+
+按时区及接收人汇总状态变化、阻塞、临期、延期、未更新和待审事项。
+
+**验收**　跨午夜任务归属正确。重跑不重复发送，缺失进度不推测。汇总与 TL 可见范围一致。
+
+- 2026-12-15　负责人：开发代理 xt305-dev（Joseph 授权）　基线 0.1　变化：lib/workflow.ts 新增 POST /api/reports/daily（仅 TL 403，reports 加入路由白名单，Zod strict 校验 date/tz_offset/send/recipient 均可选）：按组织时区（分钟偏移 tz_offset，默认 UTC+8 常量）的自然日汇总昨日（date 缺省为组织时区昨日）事项——状态变化取 events 表按 UTC 窗口与任务归属过滤，kind 分类计数与明细（含操作人、接收人=任务快照负责人、by_recipient 计数）；阻塞为最新一条 progress_reports.blocked 非空的任务（解除阻塞即最新条为空不出现，历史保留）；临期（spec.due 与报告日差 0–1 天）与延期（due 早于报告日）按未完成（status<3）任务日历日差计算；「未更新」沿用 XT-204 定义（最近一条进度早于报告日前 progressStaleDays=3 天），无任何进度记录的任务如实标注 progress_state=「无记录」且不编造 blocked/eta 字段（缺失进度不推测）；待审汇总待初审/待验收 submissions、待审批 schedule_requests、待评审 design_reviews 计数与明细。跨午夜归属：events.at 与 CURRENT_TIMESTAMP 均为 UTC，报告日本地 00:00–24:00 先换算回 UTC 区间（响应含 window.from/to 供核对）再过滤，临界时刻归属由组织时区决定，测试覆盖 UTC+8 与 UTC-5 两侧及 15:59:59/16:00:00 临界秒。重跑不重复发送：报告为纯数据实时计算返回（响应含 generated_at，服务端不缓存报告内容），send=true 时经既有 notifications 通道落一条 event_kind=daily_report 的 pending 行，幂等键 report:{org}:{date}:{recipient}（payload 只含计数摘要与键，不含令牌），重复执行解析既有 payload 去重不重复落行，实际投递仍由 /notifications/send 独立完成；接收人须为本组织有效成员（400）。可见范围与任务列表一致：多组织模式按 task_orgs 限定本组织，演示模式保持全量可见，跨组织任务与事件一律不进入汇总。未改 lib/store.ts（复用既有表，无新表）、lib/notify.ts、lib/org.ts、app/ 与 skills/。文件：lib/workflow.ts、tests/report.test.mjs（新增）、docs/ARCHITECTURE.md（新增「TL 日报」章节与接口行）、README.md（新增「TL 日报」小节）　验证：pnpm test 58/58 通过（原 54 用例未坏，新增 4 例覆盖跨午夜事件归属与时区参数改变归属、状态变化分类计数与明细、阻塞/临期/延期/未更新/待审计数与无记录不推测、重跑数据一致且发送幂等（同键不重复落行、不同接收人分别落行、不发送零写入）、跨组织隔离与非 TL 403 与非法参数 400），pnpm build 类型检查与产物成功；未启动常驻 3100，未动仓库 .local（测试用临时目录独立建库），未 commit/push。未验收项：日报 Web/CLI 入口（app/ 与 team.py 均未接线，归后续任务）、组织时区与未更新天数的组织级配置（当前为常量+请求参数，配置化留作扩展）、真实 Agent 联调与人工验收、daily_report 通知行的实际投递联调（模拟收件箱）。下一步：TL 验收后按交接规范移动索引；前端/CLI 接线任务可读取本端点返回的分节结构渲染日报。
+
+## XT-306
+
+**真实团队验收**　依赖 XT 编号 106、202 至 207、301 至 305。
+
+在 Claude Code、Codex、DSH 分别验证真实身份及自然语言协作，包含桌面和窄屏。按 PRD 的试点场景保留脱敏证据。
+
+**验收**　TL 无需录入 JSON，开发者无需切换平台。初审打回一次，重提通过后 TL 完成。记录宿主版本、耗时、异常及复测结论。
+
+## 验收修复 · 业务正确性（2026-12-15）
+
+**四个验收发现的业务正确性缺陷修复**　只写代码与测试，未 commit/push。
+
+- 2026-12-15　负责人：开发代理 fix-workflow（Joseph 授权）　基线 0.1（58→65 用例，实际基线 59）
+
+**缺陷①（P0）同一需求重复派发创建多个任务**
+根因：publish（lib/workflow.ts，requirements/{id}/publish 与 batches 共用）落任务前不检查该需求版本是否已派发，相同需求连续派发两次创建两个任务。
+修法：publish 在建单前按任务快照扫描 tasks（同组织：teamMode 经 task_orgs 限定），已有 spec.requirement 且 spec.requirementVersion 均匹配的任务即抛 Failure(409，「需求 #X 版本 Y 已派发为任务 Z，请勿重复派发；如需变更请先编辑需求产生新版本」）；batches 预校验阶段新增批内查重，两项引用同一 requirement+version 整批 400 汇总报错（第 N 项 … 重复引用），库内已派发的引用由 publish 的 409 整批回滚拒绝。语义影响：同一需求版本只允许派发一项任务，拆分多项须各自独立任务或不重复引用同一版本（tests/plan.test.mjs 的候选拆分派发用例已相应调整，plan.ts 未改）。
+
+**缺陷②（P0）batch_key 幂等不比对请求内容**
+根因：batches 表只存 (org,batch_key,tasks,created)，重放无条件返回既有产出，同 batch_key 不同内容被静默吞掉。
+修法：落库新增 request TEXT 列存归一化请求 JSON（键排序后序列化，键顺序差异视为一致）；lib/store.ts 建表语句补列，并照 syncProjects 只补缺风格新增 syncBatches：PRAGMA table_info(batches) 检查缺列后 ALTER TABLE ADD COLUMN 迁移（旧库既有行 request 为 NULL，已验证迁移保留数据）。重放时请求摘要一致返回 replayed:true；不一致抛 409「batch_key 已被不同内容使用」并列出差异要点（条目数不同（库内 X 项，本次 Y 项）／第 N 项内容不同；历史批次无摘要则注明改用新 batch_key），不返回旧产出。
+
+**缺陷③（P0）T+N 方案评审用「距派发天数」判断**
+根因：submit 门禁按派发事件距今天数 >= N 判断，PRD「状态与估时」契约中 T 指任务预计工期（T+2 建议要求方案，T+3 要求提交方案、架构图并完成评审）。
+修法：design_review_days=N>0 时改为判断任务快照 spec.days >= N 即要求与快照需求版本一致的 approved 方案（版本匹配逻辑不变）；days 缺失保守拦截并在报错注明「任务工期未填写，按方案评审门槛保守要求」；days 达标报错改为「任务工期 X 天达到 T+N 门槛」语义；days<N 不拦截。同步修正 lib/store.ts OrgSettings 与 lib/workflow.ts 相关注释，删除不再使用的 daysSince 助手。
+
+**缺陷④（P1）日报历史查询包含未发生数据**
+根因：POST /reports/daily 的 blocked/临期/延期/未更新/待审全部用实时状态，查历史日期把报告日之后才出现的任务/进度/提交算进去。
+修法：全部按报告窗口 [from,to) 截断——任务存在性以最早 assign/batch_assign 事件 at <= to 为准（报告日之后派发的任务整体排除，无派发事件的旧数据照常纳入）；最新进度取 created <= to 的最后一条；待审（submissions/schedule_requests/design_reviews）只统计 created <= to 的 pending；临期/延期/未更新阈值维持以报告日为基准；events 窗口过滤现状正确保留。
+
+文件：lib/workflow.ts、lib/store.ts、tests/acceptance-fixes.test.mjs（新增）、tests/design.test.mjs（改写为按 spec.days 判断：days>=N 拦截、days<N 不拦截、days 缺失拦截、N=0 关闭）、tests/report.test.mjs（既有用例时间戳回拨进报告窗口适配截断语义，新增「查询任务创建之前的日期任务完全不出现」用例）、tests/plan.test.mjs（候选拆分派发不再重复引用同一需求版本，适配缺陷①新规则）
+
+验证：pnpm test 65/65 通过（基线 59 全部保持，新增 6 例：重复派发 409 且任务数不变并指明既有任务、编辑产生新版本后可再派发；批内同需求同版本整批 400 无写入；同 key 同内容 replayed:true（键顺序不同亦一致）、同 key 条目数不同与内容不同均 409 带差异要点且不建单、新 key 正常派发；T+N 按 days 判断与 days 缺失拦截；历史日期查询任务完全不出现），pnpm build 类型检查与产物成功；旧库迁移用临时库实测 PRAGMA→ALTER 补列且既有行保留；未动 lib/review.ts、lib/generate.ts、lib/plan.ts、skills/、app/、docs/TODO.md、docs/DONE.md；未 commit/push。
+
+未验收项：人工验收四个缺陷场景与报错文案；旧生产库（若有）迁移后历史批次重放将 409 提示改用新 batch_key（设计行为，需 TL 确认）；「同一需求版本仅派发一项任务」对拆解流程的语义约束（多项拆分须各自独立任务）需 TL 确认并视需要写入 PRD/契约。下一步：TL 验收后按交接规范移动索引；如需放宽为「同版本可拆多项」，须 TL 裁决并另行派单调整防重复规则。
+
+- 2026-12-15　负责人：开发代理 fix-review（Joseph 授权）　基线 0.1　缺陷⑤（P1）审核建议对失败证据误判：根因是 lib/review.ts 规则式匹配子串命中即判 covered，tests 明写「未通过/失败」但含验收项字样时仍被判覆盖。修复：新增否定词正则（未通过/不通过/失败/未满足/未达到/未实现/不生效/blocked/fail/❌，大小写不敏感）与命中定位（按行拆解、支持跨行命中、检查命中行及相邻行），命中上下文含否定词降级为 unverifiable 且 gap 引用失败原文；tests 出现全局失败结论（如「测试结果：未通过」「all failed」）时逐项降级并在 questions 提示；仅上下文干净命中才判 covered。verdict 类型与端点签名未动。文件：lib/review.ts、tests/review-agent.test.mjs（新增 1 例 3 轮提交覆盖中英否定词与全局失败结论）。验证：pnpm test 与 build 通过。未验收项：TL 复验误判场景复现用例；真实模型适配器不受本修复影响（未动）。
+
+- 2026-12-15　负责人：开发代理 fix-skill（Joseph 授权）　基线 0.1　缺陷⑥（P0）Skill 上报阻塞信息丢失：根因是 team.py progress 只发 note，结构化字段（done/blocked/next/eta/risk）被整体塞进 note，服务端落 null 导致 TL 日报 blocked 为空；服务端 progress 端点（XT-204）本就支持结构化字段。修复：progress 子命令新增 --done --next --blocked --eta --risk，note 改为可选位置参数，请求体逐项仅携带实际提供的字段（向后兼容：只带 note 的旧用法不变）；SKILL.md 新增「结构化进度上报」条目与示例；tests/skill-remote.test.mjs 补用例（纯结构化/组合/混合/旧用法四类请求体）；cli-smoke.py 追加结构化上报冒烟断言（latest_progress.done/blocked 落库且 note 为 null）。验证：node --test tests/skill-remote.test.mjs 8/8、CLI 冒烟通过、pnpm test 通过。未验收项：真实 Agent 经 Skill 上报阻塞后日报出现该任务的端到端复验（属 XT-306 场景）。
+
+- 2026-12-15　主会话统一验证　pnpm test 65/65（58 基线 + 7 新增/改写用例）、pnpm build、CLI 冒烟（3100 空闲）全部通过；六个缺陷的索引未移入 DONE，待 TL 复验后处理。T+N 语义决策依据见 [ADR-004](adr/README.md#adr-004-方案评审门槛按预计工期判断)。
+
+- 2026-12-15　文档同步（主会话）　README.md「组织规则开关（T+N）」与 docs/ARCHITECTURE.md「技术方案评审与组织开关」原仍写旧语义「派发距今满 N 天」，已按 ADR-004 改为按任务快照预计工期 days≥N 判断，并补充「同一需求版本仅可派发一项任务」约束；docs/DONE.md XT-205 行为历史验收证据，保留原样，由 ADR-004 承接变更。文档链接与锚点经脚本全量校验通过（含相对路径与 adr）。

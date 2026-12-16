@@ -1,0 +1,300 @@
+import { DatabaseSync } from "node:sqlite";
+
+export type Task = {
+  id: number;
+  spec: string;
+  status: number;
+  version: number;
+  returns: number;
+  approved: number;
+};
+
+export type Project = {
+  id: string;
+  org: string;
+  name: string;
+  owner: string | null;
+};
+
+export type Requirement = {
+  created: string;
+  id: number;
+  org: string;
+  author: string;
+  current: number;
+};
+
+export type RequirementVersion = {
+  created: string;
+  id: number;
+  requirement: number;
+  version: number;
+  spec: string;
+  author: string;
+  review: string | null;
+};
+
+export type OrgTemplate = {
+  created: string;
+  id: string;
+  org: string;
+  name: string;
+  spec: string;
+  author: string;
+};
+
+// 批量派发（XT-202）：batch_key 为客户端生成的幂等键，按组织隔离；
+// tasks 记录该批次产出的任务摘要 JSON（成功批次才落库）；
+// request 记录归一化请求内容 JSON（验收修复），重放时先比对内容一致
+// 才返回旧产出，不一致返回 409；旧库缺该列由 syncBatches 只补缺迁移
+export type Batch = {
+  created: string;
+  org: string;
+  batch_key: string;
+  tasks: string;
+  request: string | null;
+};
+
+// 逐轮交付与验收（XT-206）：每次 submit 落一行，轮次与最新提交由表推导；
+// 初审与最终验收动作绑定提交 ID，同一次审核只计一次
+export type Submission = {
+  id: number;
+  task: number;
+  round: number;
+  actor: string;
+  revision: string;
+  tests: string;
+  evidence: string | null;
+  status: string;
+  reviewer: string | null;
+  reviewed_at: string | null;
+  acceptor: string | null;
+  accepted_at: string | null;
+  created: string;
+};
+
+// 工期申请（XT-203）：任务负责人对派发固化的 days/due 提交调整申请，TL 审批；
+// before 为申请时的工期快照，after 仅审批通过时落库；状态
+// pending/approved/rejected/cancelled，同一任务同时只允许一个 pending
+export type ScheduleRequest = {
+  id: number;
+  task: number;
+  org: string;
+  actor: string;
+  reason: string;
+  new_days: number | null;
+  new_due: string | null;
+  status: string;
+  before: string;
+  after: string | null;
+  reviewer: string | null;
+  reviewed_at: string | null;
+  created: string;
+};
+
+// 结构化进度（XT-204）：progress 动作逐条追加，blocked 为 NULL 即未阻塞；
+// 解除阻塞是新增一条 blocked 为空的记录，旧记录不删，最新一条由表推导
+export type ProgressReport = {
+  id: number;
+  task: number;
+  submission: number | null;
+  reporter: string;
+  note: string | null;
+  done: string | null;
+  next: string | null;
+  blocked: string | null;
+  eta: string | null;
+  risk: string | null;
+  created: string;
+};
+
+// 技术方案评审（XT-205）：开发者在开发中阶段按需求版本提交方案，TL 审批。
+// 方案退回（rejected）不改变任务状态与打回数；任务快照引用的需求版本变更后，
+// 旧版本的方案视为过期（stale 由查询时对比任务 spec 计算，不落库）
+export type DesignReview = {
+  id: number;
+  task: number;
+  org: string;
+  requirement: number | null;
+  version: number | null;
+  content: string;
+  attachment: string | null;
+  status: string;
+  author: string;
+  note: string | null;
+  reviewer: string | null;
+  reviewed_at: string | null;
+  created: string;
+};
+
+// 组织规则开关（XT-205）：design_review_days 为 T+N 方案评审天数，
+// 0=关闭（默认，方案功能可用但不拦截 submit），N>0 时任务工期 T+N 达到
+// 门槛（T 指任务快照的预计工期 spec.days，>= N 即拦截；工期未填写保守
+// 拦截）的任务提交交付前必须有与任务快照需求版本一致的 approved 方案
+export type OrgSettings = {
+  org: string;
+  design_review_days: number;
+};
+
+export type Attachment = {
+  created: string;
+  id: string;
+  org: string;
+  requirement: number;
+  name: string;
+  size: number;
+  author: string;
+};
+
+// 需求标准化来源（XT-301）：保留标准化时的原文、来源类型与待确认项；
+// 独立成表避免迁移已有 requirements 结构，生成失败不落任何行
+export type RequirementSource = {
+  requirement: number;
+  source_type: string;
+  source_name: string | null;
+  source_text: string;
+  questions: string;
+  created: string;
+};
+
+// 通知队列（XT-304）：业务事务内落 pending 待发行，发送端独立投递；
+// 去重键为 (event_kind, recipient, channel)，同键已有 sent 记录不重复投；
+// status 取值 pending/sent/failed/skipped（skipped 覆盖收件人已移除与
+// 去重跳过两种情况，原因记入 last_error）；payload 只存摘要，不存令牌
+export type Notification = {
+  id: number;
+  org: string;
+  task: number | null;
+  event_kind: string;
+  recipient: string;
+  channel: string;
+  payload: string;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  created: string;
+  sent_at: string | null;
+};
+
+export function store() {
+  const db = new DatabaseSync(".local/workflow.db");
+  db.exec(`PRAGMA busy_timeout=3000;
+    CREATE TABLE IF NOT EXISTS drafts(
+      id INTEGER PRIMARY KEY, author TEXT NOT NULL, spec TEXT NOT NULL,
+      task INTEGER UNIQUE, created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS tasks(
+      id INTEGER PRIMARY KEY, spec TEXT NOT NULL, status INTEGER DEFAULT 0,
+      version INTEGER DEFAULT 0, returns INTEGER DEFAULT 0, approved INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS events(
+      id INTEGER PRIMARY KEY, task INTEGER, actor TEXT, kind TEXT, detail TEXT,
+      at TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS task_orgs(
+      task INTEGER PRIMARY KEY, org TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS revoked_sessions(
+      jti TEXT PRIMARY KEY, exp INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS organizations(
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, projects TEXT NOT NULL DEFAULT '[]',
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS members(
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT, token TEXT);
+    CREATE TABLE IF NOT EXISTS memberships(
+      member TEXT NOT NULL, org TEXT NOT NULL, roles TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      PRIMARY KEY(member, org));
+    CREATE TABLE IF NOT EXISTS invitations(
+      token TEXT PRIMARY KEY, org TEXT NOT NULL, email TEXT NOT NULL,
+      name TEXT NOT NULL, roles TEXT NOT NULL, expires INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS projects(
+      id TEXT PRIMARY KEY, org TEXT NOT NULL, name TEXT NOT NULL,
+      owner TEXT, UNIQUE(org, name));
+    CREATE TABLE IF NOT EXISTS personal_tokens(
+      id TEXT PRIMARY KEY, member TEXT NOT NULL, org TEXT NOT NULL,
+      hash TEXT NOT NULL UNIQUE, purpose TEXT NOT NULL DEFAULT 'cli',
+      prefix TEXT NOT NULL, issued INTEGER NOT NULL, expires INTEGER NOT NULL,
+      revoked INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS requirements(
+      id INTEGER PRIMARY KEY, org TEXT NOT NULL, author TEXT NOT NULL,
+      current INTEGER NOT NULL DEFAULT 1, created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS requirement_versions(
+      id INTEGER PRIMARY KEY, requirement INTEGER NOT NULL, version INTEGER NOT NULL,
+      spec TEXT NOT NULL, author TEXT NOT NULL, review TEXT,
+      created TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(requirement, version));
+    CREATE TABLE IF NOT EXISTS org_templates(
+      id TEXT PRIMARY KEY, org TEXT NOT NULL, name TEXT NOT NULL,
+      spec TEXT NOT NULL, author TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS batches(
+      org TEXT NOT NULL, batch_key TEXT NOT NULL, tasks TEXT NOT NULL,
+      request TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(org, batch_key));
+    CREATE TABLE IF NOT EXISTS submissions(
+      id INTEGER PRIMARY KEY, task INTEGER NOT NULL, round INTEGER NOT NULL,
+      actor TEXT NOT NULL, revision TEXT NOT NULL, tests TEXT NOT NULL, evidence TEXT,
+      status TEXT NOT NULL DEFAULT 'submitted',
+      reviewer TEXT, reviewed_at TEXT, acceptor TEXT, accepted_at TEXT,
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS schedule_requests(
+      id INTEGER PRIMARY KEY, task INTEGER NOT NULL, org TEXT NOT NULL,
+      actor TEXT NOT NULL, reason TEXT NOT NULL,
+      new_days INTEGER, new_due TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      before TEXT NOT NULL, after TEXT,
+      reviewer TEXT, reviewed_at TEXT,
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS progress_reports(
+      id INTEGER PRIMARY KEY, task INTEGER NOT NULL, submission INTEGER,
+      reporter TEXT NOT NULL, note TEXT, done TEXT, next TEXT, blocked TEXT,
+      eta TEXT, risk TEXT,
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS attachments(
+      id TEXT PRIMARY KEY, org TEXT NOT NULL, requirement INTEGER NOT NULL,
+      name TEXT NOT NULL, size INTEGER NOT NULL, author TEXT NOT NULL,
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS design_reviews(
+      id INTEGER PRIMARY KEY, task INTEGER NOT NULL, org TEXT NOT NULL,
+      requirement INTEGER, version INTEGER,
+      content TEXT NOT NULL, attachment TEXT,
+      status TEXT NOT NULL DEFAULT 'pending', author TEXT NOT NULL,
+      note TEXT, reviewer TEXT, reviewed_at TEXT,
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS org_settings(
+      org TEXT PRIMARY KEY, design_review_days INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS requirement_sources(
+      requirement INTEGER PRIMARY KEY, source_type TEXT NOT NULL,
+      source_name TEXT, source_text TEXT NOT NULL,
+      questions TEXT NOT NULL DEFAULT '[]',
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS notifications(
+      id INTEGER PRIMARY KEY, org TEXT NOT NULL, task INTEGER,
+      event_kind TEXT NOT NULL, recipient TEXT NOT NULL,
+      channel TEXT NOT NULL DEFAULT 'inbox', payload TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP, sent_at TEXT);`);
+  syncProjects(db);
+  syncBatches(db);
+  return db;
+}
+
+// 批量派发幂等修复（request 列存请求内容摘要）：建表语句是
+// CREATE TABLE IF NOT EXISTS，旧库没有该列，照 syncProjects 只补缺的
+// 风格检查后 ALTER TABLE 补加，不改动既有行
+function syncBatches(db: DatabaseSync) {
+  const cols = db.prepare("PRAGMA table_info(batches)").all() as {
+    name: string;
+  }[];
+  if (!cols.some((c) => c.name === "request"))
+    db.exec("ALTER TABLE batches ADD COLUMN request TEXT");
+}
+
+// 组织 JSON 锚点中的项目迁移到稳定 ID 的 projects 表：只补缺，
+// 不覆盖库内的改名与负责人变更（项目治理见 XT-104）。
+function syncProjects(db: DatabaseSync) {
+  const insert = db.prepare(
+    "INSERT OR IGNORE INTO projects(id,org,name,owner) VALUES(?,?,?,?)",
+  );
+  for (const row of db.prepare("SELECT id,projects FROM organizations").all() as {
+    id: string;
+    projects: string;
+  }[])
+    for (const p of JSON.parse(row.projects) as { name: string; owner: string }[])
+      insert.run(`${row.id}/${p.name}`, row.id, p.name, p.owner);
+}

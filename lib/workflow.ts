@@ -1,0 +1,2009 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import { check, Failure, membership } from "./identity.ts";
+import { authenticate } from "./auth.ts";
+import { generateDraft } from "./generate.ts";
+import { planBreakdown } from "./plan.ts";
+import { reviewSuggestion } from "./review.ts";
+import { deliver } from "./notify.ts";
+import {
+  store,
+  type Attachment,
+  type DesignReview,
+  type Notification,
+  type OrgTemplate,
+  type ProgressReport,
+  type Project,
+  type Requirement,
+  type RequirementSource,
+  type RequirementVersion,
+  type ScheduleRequest,
+  type Submission,
+  type Task,
+} from "./store.ts";
+
+const stages = ["待办", "开发中", "验收中", "已完成"];
+const field = z.string().trim().min(1).max(5000);
+const create = z
+  .object({
+    title: field.max(120),
+    goal: field,
+    acceptance: field,
+    project: field,
+    assignee: field,
+    priority: z.enum(["P0", "P1", "P2", "P3"]),
+    difficulty: z.enum(["简单", "中等", "复杂", "高复杂"]),
+    days: z.number().int().min(0).max(3),
+    due: z.iso.date(),
+  })
+  .strict();
+const draftSchema = create.partial().extend({ goal: field }).strict();
+// 需求版本化（XT-201）：创建必填 goal，编辑字段全部可选但至少一项；
+// 模板、评审与附件均属组织，附件内容存 .local/attachments/<org>/<id>
+const reqEdit = create.partial().strict();
+const templateCreate = draftSchema
+  .extend({ name: z.string().trim().min(1).max(120) })
+  .strict();
+const reviewMark = z
+  .object({ approved: z.boolean(), note: field.optional() })
+  .strict();
+const attachmentCreate = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    data: z.string().base64().max(7_000_000),
+  })
+  .strict();
+// 项目治理（XT-104）：稳定 ID 落库，TL/admin 可改名与变更默认负责人
+const projectUpdate = z
+  .object({
+    id: field.max(200),
+    name: z.string().trim().min(1).max(120).optional(),
+    owner: field.max(64).optional(),
+  })
+  .strict();
+const action = z
+  .object({
+    version: z.number().int().nonnegative(),
+    note: field,
+    revision: field.optional(),
+    tests: field.optional(),
+    // 逐轮交付（XT-206）：evidence 为证据说明，可含文本与附件引用；
+    // submission 指定审核对象，缺省取最新一轮提交
+    evidence: field.optional(),
+    submission: z.number().int().positive().optional(),
+  })
+  .strict();
+// 批量派发（XT-202）：每项可引用需求版本（requirement 必填、version 缺省取当前版本）
+// 或独立给全量任务字段；project 必填，assignee 缺省解析项目默认负责人
+const batchItem = z
+  .object({
+    requirement: z.number().int().positive().optional(),
+    version: z.number().int().positive().optional(),
+    project: field,
+    assignee: field.max(64).optional(),
+    title: field.max(120).optional(),
+    goal: field.optional(),
+    acceptance: field.optional(),
+    priority: z.enum(["P0", "P1", "P2", "P3"]).optional(),
+    difficulty: z.enum(["简单", "中等", "复杂", "高复杂"]).optional(),
+    days: z.number().int().min(0).max(3).optional(),
+    due: z.iso.date().optional(),
+  })
+  .strict();
+const batchSchema = z
+  .object({
+    batch_key: z.string().trim().min(1).max(200),
+    items: z.array(batchItem).min(1).max(100),
+  })
+  .strict();
+// 工期申请（XT-203）：开发者对派发固化的 days/due 提交调整申请，TL 审批。
+// 天数上限为常量（演示默认 3），与派发时的 days 校验一致；PRD 中 T+0–T+3
+// "尚未强制"与该硬限的矛盾（XT-004 矛盾点④）未由 TL 裁决前保持从紧校验，
+// 是否放宽（改为组织可配）留待 TL 决定，见 docs/TASKS.md XT-203 交接行
+const scheduleMaxDays = 3;
+const scheduleApply = z
+  .object({
+    version: z.number().int().nonnegative(),
+    reason: field,
+    days: z.number().int().optional(),
+    due: z.iso.date().optional(),
+  })
+  .strict();
+const scheduleVerdict = z
+  .object({ version: z.number().int().nonnegative(), note: field.optional() })
+  .strict();
+// 技术方案评审（XT-205）：开发者在开发中阶段提交方案（内容必填，可附附件引用），
+// 关联需求版本（缺省取任务快照引用的版本）；TL 审批通过或退回。
+// 组织规则开关 design_review_days 存 org_settings 表：0=关闭（默认），
+// N>0 时任务工期 T+N 达到门槛（T 即任务快照的预计工期 spec.days，>= N 即拦截；
+// 工期未填写保守拦截）的任务提交交付前必须有匹配快照版本的 approved 方案
+const designCreate = z
+  .object({
+    version: z.number().int().nonnegative(),
+    content: field,
+    requirement_version: z.number().int().positive().optional(),
+    attachment: z.string().trim().max(200).optional(),
+  })
+  .strict();
+const designVerdict = z
+  .object({ version: z.number().int().nonnegative(), note: field.optional() })
+  .strict();
+const settingsUpdate = z
+  .object({ design_review_days: z.number().int().min(0).max(30) })
+  .strict();
+// 拆解与估时建议（XT-302）：仅 TL 的只读建议端点，可指定版本（缺省当前版本）；
+// 建议本身零写入，TL 删改候选后经既有 publish/batches 端点才真正派发
+const planInput = z
+  .object({ version: z.number().int().positive().optional() })
+  .strict();
+// 独立 Agent 审核建议（XT-303）：绑定指定提交 ID（必须为该任务最新一轮）；
+// 仅 TL 与独立审核角色可调用，建议是纯数据：不落库、不改 submission 状态、
+// 零事件零通知，pass/fail 仍走既有端点由独立审核人人工确认
+const reviewAgentInput = z
+  .object({ submission: z.number().int().positive() })
+  .strict();
+// 派发与返工通知（XT-304）：channel 仅作渠道过滤（真实 IM/邮件未接入，
+// 字段预留）；发送端独立于业务事务，由 send 端点批量投递
+const notifySend = z
+  .object({ channel: z.string().trim().min(1).max(32).optional() })
+  .strict();
+// TL 日报（XT-305）：date 缺省为组织时区的昨日，tz_offset 为分钟偏移
+// （默认 UTC+8 常量，可按请求覆盖）；send=true 时经既有 notifications 通道
+// 落一条 pending 发送记录（幂等键 report:{org}:{date}:{recipient}），
+// 报告本体始终为纯数据实时计算返回，服务端不缓存
+const reportInput = z
+  .object({
+    date: z.iso.date().optional(),
+    tz_offset: z.number().int().min(-720).max(840).optional(),
+    send: z.boolean().optional(),
+    recipient: field.max(64).optional(),
+  })
+  .strict();
+// 结构化进度（XT-204）：在通用动作字段上扩展可选结构化字段；note 改为可选以兼容
+// 旧客户端（仅 note 仍可用），但至少提供一项内容；blocked 可显式传 null 表示未阻塞。
+// days/due/status 不在 schema 层静默忽略，由 progress 分支显式拒绝并提示对应接口
+const progressAction = action
+  .extend({
+    note: field.optional(),
+    done: field.optional(),
+    next: field.optional(),
+    blocked: field.nullish(),
+    eta: z.iso.date().optional(),
+    risk: field.optional(),
+  })
+  .strict();
+type ProgressInput = z.infer<typeof progressAction>;
+// 未更新判定窗口：最近一条进度早于该天数即视为未更新（单机演示按本地时区日期
+// 计算，组织时区与天数可配置留作扩展点，XT-305 日报将按组织时区汇总）
+const progressStaleDays = 3;
+const localDay = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+    d.getDate(),
+  ).padStart(2, "0")}`;
+// TL 日报（XT-305）：events.at 与 CURRENT_TIMESTAMP 均为 UTC，日报按组织时区
+// 的自然日切分——报告日 D 的本地 00:00–24:00 先换算回 UTC 区间再过滤，
+// 跨午夜事件归属由时区偏移决定（临界时刻属于哪一天以本地日历日为准）。
+// 时区缺省 UTC+8（分钟偏移 480），可按请求参数覆盖
+const reportTzDefault = 480;
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const zonedDay = (ms: number, tz: number) => {
+  const d = new Date(ms + tz * 60000);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(
+    d.getUTCDate(),
+  )}`;
+};
+const dayWindow = (date: string, tz: number): [string, string] => {
+  const start = Date.parse(`${date}T00:00:00Z`) - tz * 60000;
+  const fmt = (ms: number) =>
+    new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+  return [fmt(start), fmt(start + 86400000)];
+};
+const addDays = (date: string, days: number) =>
+  new Date(Date.parse(`${date}T00:00:00Z`) + days * 86400000)
+    .toISOString()
+    .slice(0, 10);
+export function dispatch(
+  path: string[],
+  method: string,
+  token: string,
+  body: unknown,
+) {
+  const me = authenticate(token);
+  check(
+    ["tasks", "drafts", "projects", "requirements", "templates", "attachments", "batches", "settings", "notifications", "reports"].includes(
+      path[0],
+    ),
+    404,
+    "接口不存在",
+  );
+  if (path[0] === "drafts") check(me.roles.includes("tl"));
+  const db = store();
+  try {
+    db.exec(method === "POST" ? "BEGIN IMMEDIATE" : "BEGIN");
+    const get = (id: number) =>
+      db.prepare("SELECT * FROM tasks WHERE id=?").get(id) as Task | undefined;
+    const projectsOf = () =>
+      db
+        .prepare("SELECT id,name,owner FROM projects WHERE org=? ORDER BY id")
+        .all(me.org);
+    // 项目解析：先按名称（兼容旧 API），再按稳定 ID
+    const projectRow = (key: string) =>
+      (db
+        .prepare("SELECT * FROM projects WHERE org=? AND name=?")
+        .get(me.org, key) ??
+        db
+          .prepare("SELECT * FROM projects WHERE org=? AND id=?")
+          .get(me.org, key)) as Project | undefined;
+    const validDev = (id: string) =>
+      me.users.some((u) => u.id === id && u.roles.includes("dev"));
+    const mine = (row: Task) =>
+      !me.teamMode ||
+      (db.prepare("SELECT org FROM task_orgs WHERE task=?").get(row.id) as
+        | { org: string }
+        | undefined)?.org === me.org;
+    const visible = (row: Task) =>
+      mine(row) &&
+      (me.roles.includes("tl") ||
+        (me.roles.includes("dev")
+          ? JSON.parse(row.spec).assignee === me.id
+          : me.roles.includes("review") && row.status === 2));
+    // 结构化进度（XT-204）：完整历史 + 最新一条 + 未更新判定。
+    // 「未更新」=无任何进度记录，或最近一条早于 progressStaleDays 天前；
+    // created 存 UTC（SQLite CURRENT_TIMESTAMP），按本地时区日期比较，
+    // 组织时区配置留作扩展点
+    const progressView = (taskId: number) => {
+      const reports = db
+        .prepare(
+          "SELECT id,task,submission,reporter,note,done,next,blocked,eta,risk,created FROM progress_reports WHERE task=? ORDER BY id",
+        )
+        .all(taskId) as ProgressReport[];
+      const latest = reports.length ? reports[reports.length - 1] : null;
+      const cutoff = localDay(
+        new Date(Date.now() - progressStaleDays * 86400000),
+      );
+      const latestDay = latest
+        ? localDay(new Date(latest.created.replace(" ", "T") + "Z"))
+        : null;
+      return {
+        reports,
+        latest,
+        updated: !!latest && latestDay! >= cutoff,
+      };
+    };
+    const view = (row: Task) => {
+      const progress = progressView(row.id);
+      const specSnapshot = JSON.parse(row.spec) as {
+        requirement?: number;
+        requirementVersion?: number;
+      };
+      return {
+        ...row,
+        spec: JSON.parse(row.spec),
+        stage: stages[row.status],
+        // 结构化进度（XT-204）：progress_reports 为完整历史（只追加不改写），
+        // latest_progress 为最新一条，progress_updated=false 表示未更新
+        progress_reports: progress.reports,
+        latest_progress: progress.latest,
+        progress_updated: progress.updated,
+      // 逐轮提交记录（XT-206）：无 submissions 的旧任务返回空数组，旧事件照旧只读展示
+      submissions: db
+        .prepare(
+          "SELECT id,round,actor,revision,tests,evidence,status,reviewer,reviewed_at,acceptor,accepted_at,created FROM submissions WHERE task=? ORDER BY round,id",
+        )
+        .all(row.id) as Submission[],
+      // 工期申请记录（XT-203）：含前后值快照，只读展示
+      schedule_requests: (
+        db
+          .prepare(
+            "SELECT id,task,actor,reason,new_days,new_due,status,before,after,reviewer,reviewed_at,created FROM schedule_requests WHERE task=? ORDER BY id",
+          )
+          .all(row.id) as ScheduleRequest[]
+      ).map((r) => ({
+        ...r,
+        before: JSON.parse(r.before),
+        after: r.after ? JSON.parse(r.after) : null,
+      })),
+      // 技术方案记录（XT-205）：方案按需求版本审查；任务快照引用的需求版本
+      // 变更后，旧版本的方案标注 stale=true，新提交交付需按新版本重提方案
+      design_reviews: (
+        db
+          .prepare(
+            "SELECT id,requirement,version,content,attachment,status,author,note,reviewer,reviewed_at,created FROM design_reviews WHERE task=? ORDER BY id",
+          )
+          .all(row.id) as DesignReview[]
+      ).map((r) => ({
+        ...r,
+        stale:
+          specSnapshot.requirement != null &&
+          r.version != null &&
+          r.version !== specSnapshot.requirementVersion,
+      })),
+      history: db
+        .prepare(
+          "SELECT actor,kind,detail,at FROM events WHERE task=? ORDER BY id",
+        )
+        .all(row.id)
+        .map((e) => ({ ...e, detail: JSON.parse(String(e.detail)) })),
+      };
+    };
+    const event = (id: number, kind: string, data: unknown) =>
+      db
+        .prepare("INSERT INTO events(task,actor,kind,detail) VALUES(?,?,?,?)")
+        .run(id, me.id, kind, JSON.stringify(data));
+    // 通知队列（XT-304）：派发与返工的成功路径在同一业务事务内落 pending
+    // 待发行，发送端（/notifications/send）独立投递；收件人缺失不落行，
+    // payload 只含任务摘要，不含令牌等敏感信息
+    const notify = (
+      task: number,
+      kind: string,
+      recipient: string,
+      payload: Record<string, unknown>,
+    ) => {
+      if (!recipient) return;
+      db.prepare(
+        "INSERT INTO notifications(org,task,event_kind,recipient,channel,payload) VALUES(?,?,?,?,?,?)",
+      ).run(me.org, task, kind, recipient, "inbox", JSON.stringify(payload));
+    };
+    if (path[0] === "tasks" && method === "GET" && path.length === 1) {
+      const rows = db
+        .prepare("SELECT * FROM tasks ORDER BY id DESC")
+        .all() as Task[];
+      return {
+        me: {
+          id: me.id,
+          name: me.name,
+          role: me.role,
+          roles: me.roles,
+          orgName: me.orgName,
+        },
+        projects: projectsOf(),
+        users: me.users,
+        tasks: rows.filter(visible).map(view),
+      };
+    }
+    // 项目治理：全部成员可读项目列表，TL/admin 可改名与变更默认负责人（不影响历史任务）
+    if (path[0] === "projects") {
+      if (method === "GET" && path.length === 1) return projectsOf();
+      check(
+        method === "POST" && path.length === 1,
+        404,
+        "接口不存在",
+      );
+      check(
+        me.roles.includes("tl") || me.roles.includes("admin"),
+        403,
+        "仅 TL 或管理员可修改项目",
+      );
+      const input = projectUpdate.parse(body);
+      const row = db
+        .prepare("SELECT * FROM projects WHERE org=? AND id=?")
+        .get(me.org, input.id) as Project | undefined;
+      check(row, 404, "项目不存在");
+      if (input.owner !== undefined)
+        check(validDev(input.owner), 400, "负责人无效");
+      if (input.name !== undefined)
+        check(
+          !db
+            .prepare("SELECT id FROM projects WHERE org=? AND name=? AND id<>?")
+            .get(me.org, input.name, input.id),
+          409,
+          "项目名称已存在",
+        );
+      db.prepare("UPDATE projects SET name=?, owner=? WHERE id=?").run(
+        input.name ?? row.name,
+        input.owner ?? row.owner,
+        input.id,
+      );
+      return {
+        ok: true,
+        project: {
+          id: row.id,
+          name: input.name ?? row.name,
+          owner: input.owner ?? row.owner,
+        },
+      };
+    }
+    // 组织规则开关（XT-205）：T+N 方案评审天数，0=关闭（默认，不拦截 submit）。
+    // 设置与校验均在服务端，Web 端展示由后续任务接线
+    if (path[0] === "settings") {
+      if (method === "GET" && path.length === 1) {
+        const row = db
+          .prepare("SELECT design_review_days FROM org_settings WHERE org=?")
+          .get(me.org) as { design_review_days: number } | undefined;
+        return { design_review_days: row?.design_review_days ?? 0 };
+      }
+      check(
+        method === "POST" && path.length === 1,
+        404,
+        "接口不存在",
+      );
+      check(
+        me.roles.includes("tl") || me.roles.includes("admin"),
+        403,
+        "仅 TL 或管理员可修改组织设置",
+      );
+      const input = settingsUpdate.parse(body);
+      db.prepare(
+        "INSERT INTO org_settings(org,design_review_days) VALUES(?,?) ON CONFLICT(org) DO UPDATE SET design_review_days=excluded.design_review_days",
+      ).run(me.org, input.design_review_days);
+      return { ok: true, design_review_days: input.design_review_days };
+    }
+    const publish = (
+      input: unknown,
+      draftId?: number,
+      requirement?: { id: number; version: number },
+      batch?: { key: string; index: number },
+    ) => {
+      check(me.roles.includes("tl"));
+      const raw = create.partial().parse(input);
+      check(raw.project, 400, "请选择有效项目");
+      const project = projectRow(raw.project);
+      check(project, 400, "请选择有效项目");
+      // 未显式指定负责人时解析项目默认负责人：必须是在册且仍有开发角色的有效成员，
+      // 默认人已离职或被移除时明确报错要求重新选择，绝不随机或静默换人（XT-104）
+      if (raw.assignee === undefined)
+        check(
+          project.owner && validDev(project.owner),
+          400,
+          "项目默认负责人已离职或已无开发权限，请重新选择负责人",
+        );
+      const data = create.parse({
+        ...raw,
+        assignee: raw.assignee ?? project.owner,
+      });
+      check(validDev(data.assignee), 400, "负责人无效");
+      // 固化归属：spec 记录派发时解析的负责人与项目 ID 快照（及需求版本引用），
+      // 之后变更项目默认负责人、改名或编辑需求生成新版本，都不重写历史任务
+      const spec = {
+        ...data,
+        projectId: project.id,
+        ...(requirement
+          ? { requirement: requirement.id, requirementVersion: requirement.version }
+          : {}),
+      };
+      // 防重复派发：同组织内已有引用相同需求版本的任务即拒绝（验收修复）。
+      // 连续派发两次不得创建多个任务；TL 需变更时先编辑需求产生新版本再派发
+      if (requirement) {
+        const dup = (db.prepare("SELECT id,spec FROM tasks").all() as Task[]).find(
+          (t) => {
+            const s = JSON.parse(t.spec) as {
+              requirement?: number;
+              requirementVersion?: number;
+            };
+            return (
+              s.requirement === requirement.id &&
+              s.requirementVersion === requirement.version &&
+              (!me.teamMode ||
+                !!db
+                  .prepare("SELECT org FROM task_orgs WHERE task=? AND org=?")
+                  .get(t.id, me.org))
+            );
+          },
+        );
+        check(
+          !dup,
+          409,
+          `需求 #${requirement.id} 版本 ${requirement.version} 已派发为任务 ${dup?.id}，请勿重复派发；如需变更请先编辑需求产生新版本`,
+        );
+      }
+      const id = Number(
+        db.prepare("INSERT INTO tasks(spec) VALUES(?)").run(JSON.stringify(spec))
+          .lastInsertRowid,
+      );
+      if (me.teamMode)
+        db.prepare("INSERT INTO task_orgs(task,org) VALUES(?,?)").run(
+          id,
+          me.org,
+        );
+      event(
+        id,
+        batch ? "batch_assign" : "assign",
+        batch
+          ? {
+              note: "批量派发",
+              batch_key: batch.key,
+              index: batch.index,
+              requirement: requirement?.id,
+              requirementVersion: requirement?.version,
+            }
+          : {
+              note: "派发需求",
+              draftId,
+              requirement: requirement?.id,
+              requirementVersion: requirement?.version,
+            },
+      );
+      if (draftId)
+        db.prepare("UPDATE drafts SET task=? WHERE id=?").run(id, draftId);
+      // 派发通知（XT-304）：assign 待发事件随派发同事务落库
+      notify(id, "assign", data.assignee, {
+        task: id,
+        title: data.title,
+        project: data.project,
+        assignee: data.assignee,
+        ...(batch ? { batch_key: batch.key } : {}),
+      });
+      return view(get(id)!);
+    };
+    if (path[0] === "drafts") {
+      if (method === "GET" && path.length === 1) {
+        return db
+          .prepare(
+            "SELECT * FROM drafts WHERE author=? AND task IS NULL ORDER BY id DESC",
+          )
+          .all(me.id)
+          .map((row) => ({ ...row, spec: JSON.parse(String(row.spec)) }));
+      }
+      if (method === "POST" && path.length === 1) {
+        const spec = draftSchema.parse(body);
+        const id = Number(
+          db
+            .prepare("INSERT INTO drafts(author,spec) VALUES(?,?)")
+            .run(me.id, JSON.stringify(spec)).lastInsertRowid,
+        );
+        return { id, spec, task: null };
+      }
+      const id = Number(path[1]);
+      check(Number.isSafeInteger(id) && id > 0, 404, "草稿编号错误");
+      const row = db
+        .prepare("SELECT * FROM drafts WHERE id=? AND author=?")
+        .get(id, me.id);
+      check(row, 404, "草稿不存在");
+      const spec = JSON.parse(String(row.spec));
+      if (method === "GET" && path.length === 2) return { ...row, spec };
+      check(
+        method === "POST" && path.length === 3 && path[2] === "assign",
+        404,
+        "操作不存在",
+      );
+      check(row.task === null, 409, "此需求已派发，任务编号 " + row.task);
+      return publish({ ...spec, ...create.partial().parse(body) }, id);
+    }
+    // 需求版本化（XT-201）：goal-only 快速入口、TL 编辑生成新版本（旧版本只读保留）、
+    // 发布时冻结当前版本号写入任务快照、评审标记、组织模板与私有附件。
+    // 旧 drafts API 行为保持不变。附件内容存 .local/attachments/<org>/<id>。
+    const attDir = (org: string) =>
+      join(".local", "attachments", org.replace(/[^a-zA-Z0-9._-]/g, "_"));
+    const reqRow = (id: number) =>
+      db
+        .prepare("SELECT * FROM requirements WHERE id=? AND org=?")
+        .get(id, me.org) as Requirement | undefined;
+    const verRow = (id: number, version: number) =>
+      db
+        .prepare(
+          "SELECT * FROM requirement_versions WHERE requirement=? AND version=?",
+        )
+        .get(id, version) as RequirementVersion | undefined;
+    const refsMe = (reqId: number) =>
+      (db.prepare("SELECT id,spec,status FROM tasks").all() as Task[]).some(
+        (t) => {
+          const s = JSON.parse(t.spec);
+          return (
+            s.requirement === reqId &&
+            (s.assignee === me.id ||
+              (me.roles.includes("review") && t.status === 2))
+          );
+        },
+      );
+    const reqVisible = (row: Requirement) =>
+      row.org === me.org && (me.roles.includes("tl") || refsMe(row.id));
+    if (path[0] === "requirements") {
+      if (method === "GET" && path.length === 1) {
+        const rows = db
+          .prepare("SELECT * FROM requirements WHERE org=? ORDER BY id DESC")
+          .all(me.org) as Requirement[];
+        return rows.filter(reqVisible).map((row) => {
+          const ver = verRow(row.id, row.current)!;
+          return {
+            id: row.id,
+            author: row.author,
+            current: row.current,
+            review: ver.review,
+            spec: JSON.parse(ver.spec),
+            created: row.created,
+          };
+        });
+      }
+      if (method === "POST" && path.length === 1) {
+        check(me.roles.includes("tl"), 403, "仅 TL 可创建需求");
+        const input = create
+          .partial()
+          .extend({ template: z.string().trim().min(1).max(64).optional() })
+          .parse(body);
+        let spec: Record<string, unknown> = { ...input };
+        if (input.template) {
+          const tpl = db
+            .prepare("SELECT * FROM org_templates WHERE id=? AND org=?")
+            .get(input.template, me.org) as OrgTemplate | undefined;
+          check(tpl, 404, "模板不存在");
+          spec = { ...JSON.parse(tpl.spec), ...input };
+        }
+        delete spec.template;
+        // goal 必填：来自请求体或所选模板
+        spec = draftSchema.parse(spec);
+        const reqId = Number(
+          db
+            .prepare("INSERT INTO requirements(org,author,current) VALUES(?,?,1)")
+            .run(me.org, me.id).lastInsertRowid,
+        );
+        db.prepare(
+          "INSERT INTO requirement_versions(requirement,version,spec,author) VALUES(?,?,?,?)",
+        ).run(reqId, 1, JSON.stringify(spec), me.id);
+        return { id: reqId, version: 1, spec };
+      }
+      // 需求标准化（XT-301）：文本或已上传附件经生成适配器产出结构化草稿与待确认项；
+      // 结果一律停在待确认状态，绝不自动派发或通知；附件内容仅作为文本来源参与提取，
+      // 不被解释为任何指令；人工与模型共用 create 的 Zod 校验，非法候选字段丢弃并列入提问
+      if (path.length === 2 && path[1] === "standardize") {
+        check(method === "POST", 404, "操作不存在");
+        check(me.roles.includes("tl"), 403, "仅 TL 可标准化需求");
+        const input = z
+          .object({
+            text: z.string().max(20000).optional(),
+            attachment: z.string().trim().regex(/^[\w.-]{1,64}$/).optional(),
+          })
+          .strict()
+          .parse(body);
+        const text = (input.text ?? "").trim();
+        check(text.length > 0 || !!input.attachment, 400, "请提供原文或附件");
+        let sourceType = "text";
+        let sourceName: string | null = null;
+        const parts: string[] = [];
+        if (text) parts.push(text);
+        if (input.attachment) {
+          const att = db
+            .prepare("SELECT * FROM attachments WHERE id=? AND org=?")
+            .get(input.attachment, me.org) as Attachment | undefined;
+          check(att, 404, "附件不存在");
+          const file = join(attDir(me.org), input.attachment);
+          check(existsSync(file), 404, "附件文件不可读");
+          sourceType = "attachment";
+          sourceName = att.name;
+          // 附件按纯文本参与提取，限长防超大输入
+          parts.push(readFileSync(file, "utf8").slice(0, 100000));
+        }
+        const sourceText = parts.join("\n");
+        let result;
+        try {
+          result = generateDraft({ text: sourceText });
+        } catch (error) {
+          // 失败可手动继续：明确报错，本次不产生任何写入
+          if (error instanceof Failure) throw error;
+          console.error(error);
+          throw new Failure(502, "标准化生成失败，请手动创建或编辑需求继续");
+        }
+        // 字段级共用校验：非法候选丢弃并转为待确认项，不猜测修正
+        const fieldLabels: Record<string, string> = {
+          title: "标题",
+          goal: "目标",
+          acceptance: "验收标准",
+          project: "项目",
+          assignee: "负责人",
+          priority: "优先级",
+          difficulty: "难度",
+          days: "工期",
+          due: "截止日期",
+        };
+        const draft: Record<string, unknown> = {};
+        const questions = [...result.open_questions];
+        for (const [key, value] of Object.entries(result.draft)) {
+          const shape = create.shape[key as keyof typeof create.shape];
+          const single = shape?.safeParse(value);
+          if (single?.success) draft[key] = single.data;
+          else
+            questions.push(
+              `字段「${fieldLabels[key] ?? key}」无法识别，请人工确认`,
+            );
+        }
+        if (!draft.goal)
+          return {
+            created: false,
+            questions,
+            draft,
+            source: { type: sourceType, name: sourceName },
+          };
+        const spec = draftSchema.parse(draft);
+        const reqId2 = Number(
+          db
+            .prepare("INSERT INTO requirements(org,author,current) VALUES(?,?,1)")
+            .run(me.org, me.id).lastInsertRowid,
+        );
+        db.prepare(
+          "INSERT INTO requirement_versions(requirement,version,spec,author) VALUES(?,?,?,?)",
+        ).run(reqId2, 1, JSON.stringify(spec), me.id);
+        db.prepare(
+          "INSERT INTO requirement_sources(requirement,source_type,source_name,source_text,questions) VALUES(?,?,?,?,?)",
+        ).run(
+          reqId2,
+          sourceType,
+          sourceName,
+          sourceText,
+          JSON.stringify(questions),
+        );
+        // 不记事件、不发通知：标准化本身对其他成员不可见
+        return {
+          created: true,
+          id: reqId2,
+          version: 1,
+          spec,
+          questions,
+          source: { type: sourceType, name: sourceName },
+        };
+      }
+      const reqId = Number(path[1]);
+      check(Number.isSafeInteger(reqId) && reqId > 0, 404, "需求编号错误");
+      const row = reqRow(reqId);
+      // 评审者可对组织内需求标记评审结果；其余访问按可见性过滤
+      check(
+        row &&
+          (reqVisible(row) ||
+            (path[2] === "review" && me.roles.includes("review"))),
+        404,
+        "需求不存在或不可见",
+      );
+      // 拆解与估时建议（XT-302）：仅 TL，读取指定版本（缺省当前版本）spec 的
+      // 验收标准逐行拆出候选子任务建议。纯数据返回：不落任何表、不建任务、
+      // 不产生事件或通知——「未获 TL 授权不派发」意味着建议本身零写入，
+      // TL 在前端/CLI 删改候选后经既有 publish/batches 端点才真正派发，
+      // 服务端不缓存建议
+      if (method === "POST" && path.length === 3 && path[2] === "plan") {
+        check(me.roles.includes("tl"), 403, "仅 TL 可获取拆解建议");
+        const input = planInput.parse(body ?? {});
+        const version = input.version ?? row.current;
+        const ver = verRow(reqId, version);
+        check(ver, 404, "需求版本不存在");
+        const spec = JSON.parse(ver.spec) as Record<string, unknown>;
+        const project =
+          typeof spec.project === "string" ? projectRow(spec.project) : undefined;
+        // 建议负责人：优先需求指定 assignee，其次项目默认负责人，均无则留空列提问
+        const assignee =
+          typeof spec.assignee === "string" && spec.assignee
+            ? spec.assignee
+            : project?.owner ?? undefined;
+        const assigneeSource = assignee
+          ? typeof spec.assignee === "string" && spec.assignee
+            ? "需求指定负责人"
+            : `项目「${project!.name}」默认负责人`
+          : null;
+        // 负载：建议负责人在本组织未完成（未到已完成）的任务数，无建议人不统计
+        const load = assignee
+          ? (db.prepare("SELECT spec,status FROM tasks").all() as Task[]).filter(
+              (t) => {
+                const s = JSON.parse(t.spec);
+                return s.assignee === assignee && t.status < 3 && mine(t);
+              },
+            ).length
+          : null;
+        const result = planBreakdown({
+          goal: typeof spec.goal === "string" ? spec.goal : undefined,
+          acceptance:
+            typeof spec.acceptance === "string" ? spec.acceptance : undefined,
+          assignee,
+          assigneeSource,
+          load,
+        });
+        return {
+          requirement: reqId,
+          version,
+          project: project
+            ? { id: project.id, name: project.name, owner: project.owner }
+            : null,
+          candidates: result.candidates,
+          questions: result.questions,
+        };
+      }
+      if (method === "GET" && path.length === 2) {
+        const versions = (
+          db
+            .prepare(
+              "SELECT version,spec,review,author,created FROM requirement_versions WHERE requirement=? ORDER BY version",
+            )
+            .all(reqId) as { version: number; spec: string; review: string | null; author: string; created: string }[]
+        ).map((v) => ({ ...v, spec: JSON.parse(v.spec) }));
+        const src = db
+          .prepare(
+            "SELECT source_type,source_name,questions,created FROM requirement_sources WHERE requirement=?",
+          )
+          .get(reqId) as
+          | Pick<
+              RequirementSource,
+              "source_type" | "source_name" | "questions" | "created"
+            >
+          | undefined;
+        return {
+          id: row.id,
+          author: row.author,
+          current: row.current,
+          created: row.created,
+          versions,
+          source: src
+            ? {
+                type: src.source_type,
+                name: src.source_name,
+                questions: JSON.parse(src.questions),
+                created: src.created,
+              }
+            : null,
+          tasks: (db
+            .prepare("SELECT id,spec,status FROM tasks")
+            .all() as Task[])
+            .filter((t) => JSON.parse(t.spec).requirement === reqId)
+            .map((t) => ({
+              id: t.id,
+              status: stages[t.status],
+              assignee: JSON.parse(t.spec).assignee,
+            })),
+        };
+      }
+      if (method === "GET" && path.length === 3 && path[2] === "attachments")
+        return db
+          .prepare(
+            "SELECT id,name,size,author,created FROM attachments WHERE requirement=? ORDER BY id",
+          )
+          .all(reqId);
+      check(method === "POST" && path.length === 3, 404, "操作不存在");
+      if (path[2] === "versions") {
+        check(me.roles.includes("tl"), 403, "仅 TL 可编辑需求");
+        const input = reqEdit.parse(body);
+        check(Object.keys(input).length > 0, 400, "请提供要修改的字段");
+        const cur = verRow(reqId, row.current)!;
+        const spec = { ...JSON.parse(cur.spec), ...input };
+        const version = row.current + 1;
+        db.prepare(
+          "INSERT INTO requirement_versions(requirement,version,spec,author) VALUES(?,?,?,?)",
+        ).run(reqId, version, JSON.stringify(spec), me.id);
+        db.prepare("UPDATE requirements SET current=? WHERE id=?").run(
+          version,
+          reqId,
+        );
+        return { id: reqId, version, spec };
+      }
+      if (path[2] === "publish") {
+        check(me.roles.includes("tl"), 403, "仅 TL 可派发需求");
+        const cur = verRow(reqId, row.current)!;
+        return publish(
+          { ...JSON.parse(cur.spec), ...create.partial().parse(body) },
+          undefined,
+          { id: reqId, version: row.current },
+        );
+      }
+      if (path[2] === "review") {
+        // 评审状态仅作标记，不改变派发必填字段校验
+        check(
+          me.roles.includes("tl") || me.roles.includes("review"),
+          403,
+          "仅 TL 或审核者可标记评审",
+        );
+        const input = reviewMark.parse(body);
+        const review = input.approved ? "approved" : "rejected";
+        db.prepare(
+          "UPDATE requirement_versions SET review=? WHERE requirement=? AND version=?",
+        ).run(review, reqId, row.current);
+        return { id: reqId, version: row.current, review, note: input.note ?? null };
+      }
+      if (path[2] === "attachments" && method === "POST") {
+        check(me.roles.includes("tl"), 403, "仅 TL 可上传需求附件");
+        const input = attachmentCreate.parse(body);
+        const bytes = Buffer.from(input.data, "base64");
+        check(bytes.length > 0, 400, "附件内容为空");
+        const id = randomBytes(16).toString("hex");
+        mkdirSync(attDir(me.org), { recursive: true, mode: 0o700 });
+        writeFileSync(join(attDir(me.org), id), bytes, { mode: 0o600 });
+        db.prepare(
+          "INSERT INTO attachments(id,org,requirement,name,size,author) VALUES(?,?,?,?,?,?)",
+        ).run(id, me.org, reqId, input.name, bytes.length, me.id);
+        return { ok: true, id, name: input.name, size: bytes.length };
+      }
+      check(false, 404, "操作不存在");
+    }
+    // 批量派发（XT-202）：batch_key 幂等键按组织隔离；先逐项校验并汇总出错明细，
+    // 任一无效即整批拒绝（无半批写入），全部有效才在同一事务内建单；
+    // 成功批次落 batches 表（含归一化请求内容摘要），重复同 batch_key 且内容
+    // 一致的请求直接返回既有产出；内容不一致返回 409 并列出差异要点，不返回旧产出
+    if (path[0] === "batches") {
+      check(method === "POST" && path.length === 1, 404, "接口不存在");
+      check(me.roles.includes("tl"), 403, "仅 TL 可批量派发");
+      const input = batchSchema.parse(body);
+      // 幂等内容核对（验收修复）：键排序后序列化为归一化请求 JSON 落库，
+      // 重放时先比对请求摘要，相同才安全重试，不同即显式冲突
+      const canonical = (v: unknown): unknown => {
+        if (Array.isArray(v)) return v.map(canonical);
+        if (v && typeof v === "object")
+          return Object.fromEntries(
+            Object.keys(v as Record<string, unknown>)
+              .sort()
+              .map((k) => [k, canonical((v as Record<string, unknown>)[k])]),
+          );
+        return v;
+      };
+      const requestJson = JSON.stringify(canonical(input));
+      const replay = db
+        .prepare("SELECT tasks,request FROM batches WHERE org=? AND batch_key=?")
+        .get(me.org, input.batch_key) as
+        | { tasks: string; request: string | null }
+        | undefined;
+      // 幂等语义：内容一致时返回既有映射（200 + replayed 标记）而非 409，
+      // 客户端可安全重试；内容不一致（含历史批次未记录摘要）按冲突拒绝
+      if (replay) {
+        if (replay.request === requestJson)
+          return {
+            ok: true,
+            batch_key: input.batch_key,
+            replayed: true,
+            tasks: JSON.parse(replay.tasks),
+          };
+        const diffs: string[] = [];
+        let past: { items?: unknown[] } | null = null;
+        try {
+          past = replay.request
+            ? (JSON.parse(replay.request) as { items?: unknown[] })
+            : null;
+        } catch {
+          past = null;
+        }
+        if (!past || !Array.isArray(past.items))
+          diffs.push("库内未记录可比对的请求内容（历史批次），请改用新的 batch_key");
+        else if (past.items.length !== input.items.length)
+          diffs.push(
+            `条目数不同（库内 ${past.items.length} 项，本次 ${input.items.length} 项）`,
+          );
+        else
+          past.items.forEach((item, i) => {
+            if (
+              JSON.stringify(canonical(item)) !==
+              JSON.stringify(canonical(input.items[i]))
+            )
+              diffs.push(`第 ${i + 1} 项内容不同`);
+          });
+        throw new Failure(409, "batch_key 已被不同内容使用：" + diffs.join("；"));
+      }
+      const errors: string[] = [];
+      const seenReq = new Map<string, number>();
+      const plans: {
+        merged: Record<string, unknown>;
+        requirement?: { id: number; version: number };
+      }[] = [];
+      input.items.forEach((item, i) => {
+        const no = `第 ${i + 1} 项`;
+        try {
+          let base: Record<string, unknown> = {};
+          let requirement: { id: number; version: number } | undefined;
+          if (item.requirement !== undefined) {
+            const row = reqRow(item.requirement);
+            check(row, 404, "需求不存在或不可见");
+            const version = item.version ?? row.current;
+            const ver = verRow(item.requirement, version);
+            check(ver, 400, "需求版本不存在");
+            // 批内防重复（验收修复）：两项引用同一需求同一版本时整批拒绝，
+            // 与派发入口的防重复规则一致
+            const key = `${item.requirement}:${version}`;
+            const prev = seenReq.get(key);
+            check(
+              !prev,
+              409,
+              `需求 #${item.requirement} 版本 ${version} 与第 ${prev} 项重复引用，请合并为一项`,
+            );
+            seenReq.set(key, i + 1);
+            base = JSON.parse(ver!.spec);
+            requirement = { id: item.requirement, version };
+          }
+          // 显式字段覆盖版本快照；缺省字段不得以 undefined 覆盖原有值
+          const override = Object.fromEntries(
+            Object.entries({
+              title: item.title,
+              goal: item.goal,
+              acceptance: item.acceptance,
+              priority: item.priority,
+              difficulty: item.difficulty,
+              days: item.days,
+              due: item.due,
+              assignee: item.assignee,
+              project: item.project,
+            }).filter(([, v]) => v !== undefined),
+          );
+          const merged = { ...base, ...override };
+          const project = projectRow(item.project);
+          check(project, 400, "请选择有效项目");
+          const assignee = item.assignee ?? project.owner;
+          check(
+            assignee && validDev(assignee),
+            400,
+            assignee
+              ? "负责人无效"
+              : "项目默认负责人已离职或已无开发权限，请重新选择负责人",
+          );
+          merged.assignee = assignee;
+          check(create.safeParse(merged).success, 400, "缺少必填字段或字段格式有误");
+          plans.push({ merged, requirement });
+        } catch (error) {
+          errors.push(
+            `${no} ${error instanceof Failure ? error.message : "参数错误"}`,
+          );
+        }
+      });
+      check(errors.length === 0, 400, "整批拒绝：" + errors.join("；"));
+      const tasks = plans.map((p, i) =>
+        publish(p.merged, undefined, p.requirement, {
+          key: input.batch_key,
+          index: i + 1,
+        }),
+      );
+      const produced = tasks.map((t) => ({
+        id: t.id,
+        assignee: t.spec.assignee,
+        projectId: t.spec.projectId,
+        ...(t.spec.requirement
+          ? {
+              requirement: t.spec.requirement,
+              requirementVersion: t.spec.requirementVersion,
+            }
+          : {}),
+      }));
+      db.prepare(
+        "INSERT INTO batches(org,batch_key,tasks,request) VALUES(?,?,?,?)",
+      ).run(me.org, input.batch_key, JSON.stringify(produced), requestJson);
+      return {
+        ok: true,
+        batch_key: input.batch_key,
+        replayed: false,
+        tasks: produced,
+      };
+    }
+    // 通知队列（XT-304）：发送端与查询。send 仅 TL，批量投递本组织
+    // pending/failed 行：发送前重查 membership（已移除或非 active 的收件人
+    // 一律跳过，不投任何内容），按 (event_kind, recipient, channel) 去重——
+    // 同键已有 sent 记录不重复投；投递经模拟适配器（inbox 必成功，其余渠道
+    // 视为未接入返回模拟失败），失败只置 failed + last_error，不影响已派
+    // 任务，failed 行随下次 send 重试（attempts+1）；查询按组织隔离
+    if (path[0] === "notifications") {
+      // 模拟收件箱：成员查看本人已送达通知的摘要，供联调断言送达状态
+      if (method === "GET" && path.length === 2 && path[1] === "inbox")
+        return (
+          db
+            .prepare(
+              "SELECT id,task,event_kind,channel,payload,sent_at FROM notifications WHERE org=? AND recipient=? AND status='sent' ORDER BY id DESC",
+            )
+            .all(me.org, me.id) as {
+            id: number;
+            task: number | null;
+            event_kind: string;
+            channel: string;
+            payload: string;
+            sent_at: string | null;
+          }[]
+        ).map((row) => ({ ...row, payload: JSON.parse(row.payload) }));
+      check(me.roles.includes("tl"), 403, "仅 TL 可管理通知");
+      if (method === "GET" && path.length === 1)
+        return (
+          db
+            .prepare(
+              "SELECT id,task,event_kind,recipient,channel,payload,status,attempts,last_error,created,sent_at FROM notifications WHERE org=? ORDER BY id DESC LIMIT 500",
+            )
+            .all(me.org) as Notification[]
+        ).map((row) => ({ ...row, payload: JSON.parse(row.payload) }));
+      check(
+        method === "POST" && path.length === 2 && path[1] === "send",
+        404,
+        "接口不存在",
+      );
+      const input = notifySend.parse(body ?? {});
+      const rows = (
+        input.channel
+          ? db
+              .prepare(
+                "SELECT * FROM notifications WHERE org=? AND channel=? AND status IN ('pending','failed') ORDER BY id",
+              )
+              .all(me.org, input.channel)
+          : db
+              .prepare(
+                "SELECT * FROM notifications WHERE org=? AND status IN ('pending','failed') ORDER BY id",
+              )
+              .all(me.org)
+      ) as Notification[];
+      const summary = { total: rows.length, sent: 0, skipped: 0, failed: 0 };
+      for (const row of rows) {
+        // 发送前重查成员状态：已移除或非 active 的收件人不再接收任何内容
+        const ms = membership(db, row.recipient, me.org);
+        if (!ms || ms.status !== "active") {
+          db.prepare(
+            "UPDATE notifications SET status='skipped', last_error=? WHERE id=?",
+          ).run("收件人已移出组织或非 active，跳过投递", row.id);
+          summary.skipped += 1;
+          continue;
+        }
+        // 去重：同事件、同收件人、同渠道已有送达记录时不重复投递
+        if (
+          db
+            .prepare(
+              "SELECT id FROM notifications WHERE org=? AND event_kind=? AND recipient=? AND channel=? AND status='sent' AND id<>?",
+            )
+            .get(me.org, row.event_kind, row.recipient, row.channel, row.id)
+        ) {
+          db.prepare(
+            "UPDATE notifications SET status='skipped', last_error=? WHERE id=?",
+          ).run("同事件同收件人同渠道已送达，去重跳过", row.id);
+          summary.skipped += 1;
+          continue;
+        }
+        db.prepare("UPDATE notifications SET attempts=attempts+1 WHERE id=?").run(
+          row.id,
+        );
+        const result = deliver({
+          recipient: row.recipient,
+          channel: row.channel,
+          payload: JSON.parse(row.payload),
+        });
+        if (result.error)
+          db.prepare(
+            "UPDATE notifications SET status='failed', last_error=? WHERE id=?",
+          ).run(result.error, row.id);
+        else
+          db.prepare(
+            "UPDATE notifications SET status='sent', sent_at=CURRENT_TIMESTAMP, last_error=NULL WHERE id=?",
+          ).run(row.id);
+        summary[result.error ? "failed" : "sent"] += 1;
+      }
+      return { ok: true, ...summary };
+    }
+    // TL 日报（XT-305）：仅 TL，按组织时区自然日汇总昨日（或指定日期）的
+    // 状态变化、阻塞、临期、延期、未更新与待审事项，接收人维度按任务快照
+    // 负责人标注。报告为纯数据实时计算，服务端不缓存；send=true 时经既有
+    // notifications 通道落一条 pending 发送记录（幂等键
+    // report:{org}:{date}:{recipient}，重复执行不重复落行），发送仍由
+    // /notifications/send 独立投递。可见范围与任务列表一致：teamMode 按
+    // task_orgs 限定本组织，演示模式保持全量可见，跨组织数据一律不出现；
+    // 「未更新」沿用 XT-204 定义（最近一条进度早于 progressStaleDays 天），
+    // 无任何进度记录的任务如实标注「无记录」，不推测阻塞或预期日期。
+    // 历史日报不包含未发生数据（验收修复）：任务存在性以最早
+    // assign/batch_assign 事件 at <= to 为准（报告日之后才派发的任务整体
+    // 排除）；最新进度取 created <= to 的最后一条；待审只统计 created <= to
+    // 的 pending；临期/延期/未更新阈值均以报告日为比较基准
+    if (path[0] === "reports") {
+      check(
+        method === "POST" && path.length === 2 && path[1] === "daily",
+        404,
+        "接口不存在",
+      );
+      check(me.roles.includes("tl"), 403, "仅 TL 可生成日报");
+      const input = reportInput.parse(body ?? {});
+      const tz = input.tz_offset ?? reportTzDefault;
+      const date = input.date ?? zonedDay(Date.now() - 86400000, tz);
+      const [from, to] = dayWindow(date, tz);
+      const scopeArgs = me.teamMode ? [me.org] : [];
+      const taskRows = db
+        .prepare(
+          me.teamMode
+            ? "SELECT t.* FROM tasks t JOIN task_orgs g ON g.task=t.id WHERE g.org=? ORDER BY t.id"
+            : "SELECT * FROM tasks ORDER BY id",
+        )
+        .all(...scopeArgs) as Task[];
+      // 任务存在性：最早 assign/batch_assign 事件 at <= to 才视为报告日已存在；
+      // 报告日之后才派发的任务整体排除（无派发事件的旧数据照常纳入）
+      const assignAt = new Map(
+        (
+          db
+            .prepare(
+              me.teamMode
+                ? "SELECT e.task AS task, MIN(e.at) AS at FROM events e JOIN task_orgs g ON g.task=e.task AND g.org=? WHERE e.kind IN ('assign','batch_assign') GROUP BY e.task"
+                : "SELECT task, MIN(at) AS at FROM events WHERE kind IN ('assign','batch_assign') GROUP BY task",
+            )
+            .all(...scopeArgs) as { task: number; at: string }[]
+        ).map((r) => [r.task, r.at]),
+      );
+      const existed = taskRows.filter((t) => {
+        const at = assignAt.get(t.id);
+        return at === undefined || at <= to;
+      });
+      const taskById = new Map(existed.map((t) => [t.id, t]));
+      const specs = new Map(
+        existed.map((t) => [t.id, JSON.parse(t.spec) as Record<string, unknown>]),
+      );
+      const brief = (t: Task) => ({
+        task: t.id,
+        title: (specs.get(t.id)?.title as string | undefined) ?? null,
+        assignee: (specs.get(t.id)?.assignee as string | undefined) ?? null,
+      });
+      // 状态变化：events 按 UTC 窗口与任务归属过滤，kind 分类计数与明细，
+      // 每条明细附接收人（任务快照负责人）
+      const evRows = (
+        db
+          .prepare(
+            me.teamMode
+              ? "SELECT e.task,e.actor,e.kind,e.detail,e.at FROM events e JOIN task_orgs g ON g.task=e.task AND g.org=? WHERE e.at>=? AND e.at<? ORDER BY e.id"
+              : "SELECT e.task,e.actor,e.kind,e.detail,e.at FROM events e WHERE e.at>=? AND e.at<? ORDER BY e.id",
+          )
+          .all(...scopeArgs, from, to) as {
+          task: number;
+          actor: string;
+          kind: string;
+          detail: string;
+          at: string;
+        }[]
+      ).map((e) => ({
+        ...e,
+        detail: JSON.parse(String(e.detail)) as Record<string, unknown>,
+        recipient: (specs.get(e.task)?.assignee as string | undefined) ?? null,
+      }));
+      const kindCounts = new Map<string, number>();
+      const byRecipient = new Map<string, number>();
+      for (const e of evRows) {
+        kindCounts.set(e.kind, (kindCounts.get(e.kind) ?? 0) + 1);
+        if (e.recipient)
+          byRecipient.set(e.recipient, (byRecipient.get(e.recipient) ?? 0) + 1);
+      }
+      // 阻塞：最新一条进度 blocked 非空的任务；进度按报告窗口截断
+      // （取 created <= to 的最后一条，报告日之后的进度不参与），
+      // 解除阻塞（最新条为空）不出现，历史阻塞记录保留不动
+      const latestProgress = new Map<number, ProgressReport>();
+      for (const p of db
+        .prepare("SELECT * FROM progress_reports ORDER BY id")
+        .all() as ProgressReport[])
+        if (p.created <= to && taskById.has(p.task))
+          latestProgress.set(p.task, p);
+      const blocked = [...latestProgress.values()]
+        .filter((p) => p.blocked !== null)
+        .map((p) => ({
+          ...brief(taskById.get(p.task)!),
+          blocked: p.blocked,
+          eta: p.eta,
+          note: p.note,
+          reporter: p.reporter,
+          created: p.created,
+        }));
+      // 临期与延期：按报告日（组织时区）与 spec.due 的日历日差计；
+      // 未完成（status<3）的任务才纳入，无 due 的任务跳过不推测
+      const dayDiff = (due: string) =>
+        Math.round(
+          (Date.parse(`${due}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) /
+            86400000,
+        );
+      const open = existed.filter((t) => t.status < 3);
+      const overdue: Record<string, unknown>[] = [];
+      const dueSoon: Record<string, unknown>[] = [];
+      for (const t of open) {
+        const due = specs.get(t.id)?.due;
+        if (typeof due !== "string") continue;
+        const diff = dayDiff(due);
+        if (diff < 0) overdue.push({ ...brief(t), due, days_overdue: -diff });
+        else if (diff <= 1) dueSoon.push({ ...brief(t), due, due_in: diff });
+      }
+      // 未更新：无任何进度记录标注「无记录」，最近一条早于报告日前
+      // progressStaleDays 天（组织时区日历日）标注「已过期」
+      const staleCutoff = addDays(date, -progressStaleDays);
+      const stale: Record<string, unknown>[] = [];
+      for (const t of open) {
+        const latest = latestProgress.get(t.id);
+        if (!latest) {
+          stale.push({ ...brief(t), progress_state: "无记录", latest_progress: null });
+          continue;
+        }
+        const day = zonedDay(
+          Date.parse(latest.created.replace(" ", "T") + "Z"),
+          tz,
+        );
+        if (day < staleCutoff)
+          stale.push({
+            ...brief(t),
+            progress_state: "已过期",
+            latest_progress: {
+              reporter: latest.reporter,
+              created: latest.created,
+              note: latest.note,
+              blocked: latest.blocked,
+            },
+          });
+      }
+      // 待审：待初审与待验收的提交、待审批工期申请、待评审方案；
+      // 按报告窗口截断，只统计 created <= to 的 pending（验收修复），
+      // 提交类另按任务存在性过滤
+      const pendingSubs = (
+        db
+          .prepare(
+            "SELECT id,task,round,actor,status,created FROM submissions WHERE status IN ('submitted','passed') AND created <= ? ORDER BY id",
+          )
+          .all(to) as {
+          id: number;
+          task: number;
+          round: number;
+          actor: string;
+          status: string;
+          created: string;
+        }[]
+      ).filter((s) => taskById.has(s.task));
+      const pendingSchedules = db
+        .prepare(
+          "SELECT id,task,actor,reason,created FROM schedule_requests WHERE org=? AND status='pending' AND created <= ? ORDER BY id",
+        )
+        .all(me.org, to) as {
+        id: number;
+        task: number;
+        actor: string;
+        reason: string;
+        created: string;
+      }[];
+      const pendingDesigns = db
+        .prepare(
+          "SELECT id,task,author,created FROM design_reviews WHERE org=? AND status='pending' AND created <= ? ORDER BY id",
+        )
+        .all(me.org, to) as {
+        id: number;
+        task: number;
+        author: string;
+        created: string;
+      }[];
+      // 可选发送：经既有 notifications 通道落一条 pending，按
+      // report:{org}:{date}:{recipient} 幂等去重，重复执行不重复落行
+      let delivery: Record<string, unknown> | null = null;
+      if (input.send) {
+        const recipient = input.recipient ?? me.id;
+        check(
+          recipient === me.id || me.users.some((u) => u.id === recipient),
+          400,
+          "接收人须为本组织有效成员",
+        );
+        const key = `report:${me.org}:${date}:${recipient}`;
+        const dup = (
+          db
+            .prepare(
+              "SELECT payload FROM notifications WHERE org=? AND event_kind='daily_report' AND recipient=?",
+            )
+            .all(me.org, recipient) as { payload: string }[]
+        ).some((r) => {
+          try {
+            return (
+              (JSON.parse(r.payload) as { report_key?: string }).report_key ===
+              key
+            );
+          } catch {
+            return false;
+          }
+        });
+        if (dup)
+          delivery = {
+            requested: true,
+            queued: false,
+            deduped: true,
+            recipient,
+            report_key: key,
+          };
+        else {
+          db.prepare(
+            "INSERT INTO notifications(org,task,event_kind,recipient,channel,payload) VALUES(?,?,?,?,?,?)",
+          ).run(
+            me.org,
+            null,
+            "daily_report",
+            recipient,
+            "inbox",
+            JSON.stringify({
+              report_key: key,
+              kind: "daily_report",
+              date,
+              org: me.org,
+              summary: {
+                status_changes: evRows.length,
+                blocked: blocked.length,
+                due_soon: dueSoon.length,
+                overdue: overdue.length,
+                stale: stale.length,
+                pending:
+                  pendingSubs.length +
+                  pendingSchedules.length +
+                  pendingDesigns.length,
+              },
+            }),
+          );
+          delivery = {
+            requested: true,
+            queued: true,
+            deduped: false,
+            recipient,
+            report_key: key,
+          };
+        }
+      }
+      return {
+        org: me.org,
+        date,
+        tz_offset: tz,
+        window: { from, to },
+        generated_at: new Date().toISOString(),
+        status_changes: {
+          total: evRows.length,
+          by_kind: [...kindCounts].map(([kind, count]) => ({ kind, count })),
+          by_recipient: [...byRecipient].map(([recipient, count]) => ({
+            recipient,
+            count,
+          })),
+          items: evRows,
+        },
+        blocked,
+        due_soon: dueSoon,
+        overdue,
+        stale,
+        pending: {
+          counts: {
+            submissions: pendingSubs.length,
+            schedule_requests: pendingSchedules.length,
+            design_reviews: pendingDesigns.length,
+          },
+          submissions: pendingSubs,
+          schedule_requests: pendingSchedules,
+          design_reviews: pendingDesigns,
+        },
+        ...(delivery ? { delivery } : {}),
+      };
+    }
+    if (path[0] === "templates") {
+      check(me.roles.includes("tl"), 403, "仅 TL 可管理组织模板");
+      if (method === "GET" && path.length === 1)
+        return db
+          .prepare(
+            "SELECT id,name,created FROM org_templates WHERE org=? ORDER BY id DESC",
+          )
+          .all(me.org);
+      if (method === "GET" && path.length === 2) {
+        const tpl = db
+          .prepare("SELECT * FROM org_templates WHERE id=? AND org=?")
+          .get(path[1], me.org) as OrgTemplate | undefined;
+        check(tpl, 404, "模板不存在");
+        return {
+          id: tpl.id,
+          name: tpl.name,
+          spec: JSON.parse(tpl.spec),
+          created: tpl.created,
+        };
+      }
+      if (method === "POST" && path.length === 1) {
+        const input = templateCreate.parse(body);
+        const id = randomBytes(8).toString("hex");
+        const spec: Record<string, unknown> = { ...input };
+        delete spec.name;
+        db.prepare(
+          "INSERT INTO org_templates(id,org,name,spec,author) VALUES(?,?,?,?,?)",
+        ).run(id, me.org, input.name, JSON.stringify(spec), me.id);
+        return { ok: true, id, name: input.name };
+      }
+      check(false, 404, "接口不存在");
+    }
+    if (path[0] === "attachments") {
+      // 下载前每次重新校验访问权：仅 TL 及被派发到该需求的成员可见
+      check(method === "GET" && path.length === 2, 404, "接口不存在");
+      const id = path[1];
+      check(/^[0-9a-f]{32}$/.test(id), 404, "附件不存在");
+      const att = db
+        .prepare("SELECT * FROM attachments WHERE id=?")
+        .get(id) as Attachment | undefined;
+      check(att && att.org === me.org && reqRow(att.requirement), 404, "附件不存在");
+      check(
+        me.roles.includes("tl") || refsMe(att.requirement),
+        403,
+        "无权下载此附件",
+      );
+      const bytes = readFileSync(join(attDir(att.org), id));
+      return new Response(new Uint8Array(bytes), {
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-disposition": `attachment; filename="${encodeURIComponent(att.name)}"`,
+          "cache-control": "no-store",
+        },
+      });
+    }
+    if (method === "POST" && path.length === 1) return publish(body);
+    const id = Number(path[1]);
+    check(Number.isSafeInteger(id) && id > 0, 404, "编号错误");
+    const row = get(id);
+    check(row && visible(row), 404, "任务不存在或不可见");
+    if (method === "GET" && path.length === 2) return view(row);
+    // 工期申请（XT-203）：/{id}/schedule 提交申请，/{id}/schedule/{approve|reject|cancel}
+    // 审批、驳回或撤回。每个任务同时只允许一个 pending 申请（重复提交 409，
+    // 显式冲突而非自动取消，撤回/驳回后可重新申请）；只有审批通过才以审批时
+    // 最新 spec 为基准写回 days/due 并 version+1（事件 kind=schedule，含前后值），
+    // 未审批、驳回、撤回一律保留派发时的原日期；已处理申请不能再次审批，
+    // 携带旧版本号的审批请求按数据库最新状态返回 409
+    if (path[2] === "schedule") {
+      check(method === "POST", 404, "操作不存在");
+      const spec = JSON.parse(row.spec);
+      if (path.length === 3) {
+        const input = scheduleApply.parse(body);
+        check(row.version === input.version, 409, "任务已更新，请重新读取");
+        check(
+          me.roles.includes("dev") && spec.assignee === me.id,
+          403,
+          "仅任务负责人可申请调整工期",
+        );
+        check(
+          input.days !== undefined || input.due !== undefined,
+          400,
+          "请提供新估时或新截止日",
+        );
+        check(
+          input.days === undefined ||
+            (input.days >= 0 && input.days <= scheduleMaxDays),
+          400,
+          `新估时范围为 0–${scheduleMaxDays} 天`,
+        );
+        check(
+          !db
+            .prepare(
+              "SELECT id FROM schedule_requests WHERE task=? AND status='pending'",
+            )
+            .get(id),
+          409,
+          "已有待审批的工期申请，请等待审批或先撤回",
+        );
+        const before = { days: spec.days, due: spec.due };
+        const reqId = Number(
+          db
+            .prepare(
+              "INSERT INTO schedule_requests(task,org,actor,reason,new_days,new_due,before) VALUES(?,?,?,?,?,?,?)",
+            )
+            .run(
+              id,
+              me.org,
+              me.id,
+              input.reason,
+              input.days ?? null,
+              input.due ?? null,
+              JSON.stringify(before),
+            ).lastInsertRowid,
+        );
+        event(id, "schedule_request", {
+          request: reqId,
+          reason: input.reason,
+          ...(input.days !== undefined ? { days: input.days } : {}),
+          ...(input.due !== undefined ? { due: input.due } : {}),
+          before,
+        });
+        return view(get(id)!);
+      }
+      check(path.length === 4, 404, "操作不存在");
+      const verdict = path[3];
+      check(
+        ["approve", "reject", "cancel"].includes(verdict),
+        404,
+        "操作不存在",
+      );
+      const verdictInput = scheduleVerdict.parse(body);
+      check(row.version === verdictInput.version, 409, "任务已更新，请重新读取");
+      const req = db
+        .prepare(
+          "SELECT * FROM schedule_requests WHERE task=? AND status='pending' ORDER BY id DESC LIMIT 1",
+        )
+        .get(id) as ScheduleRequest | undefined;
+      check(req, 409, "没有待审批的工期申请");
+      if (verdict === "cancel") {
+        check(req.actor === me.id, 403, "仅申请人可撤回工期申请");
+        db.prepare(
+          "UPDATE schedule_requests SET status='cancelled' WHERE id=?",
+        ).run(req.id);
+        event(id, "schedule_cancel", { request: req.id });
+        return view(get(id)!);
+      }
+      check(me.roles.includes("tl"), 403, "仅 TL 可审批工期申请");
+      if (verdict === "reject") {
+        // 驳回不改任务：spec 与 version 均保持原值，仅落审批结论
+        db.prepare(
+          "UPDATE schedule_requests SET status='rejected', reviewer=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+        ).run(me.id, req.id);
+        event(id, "schedule_reject", {
+          request: req.id,
+          note: verdictInput.note ?? null,
+        });
+        return view(get(id)!);
+      }
+      // 审批通过：after 以当前 spec 为基准（未申请字段保留原值），
+      // 前后值随审批记录与事件可追溯
+      const after = {
+        days: req.new_days ?? spec.days,
+        due: req.new_due ?? spec.due,
+      };
+      db.prepare("UPDATE tasks SET spec=?, version=version+1 WHERE id=?").run(
+        JSON.stringify({ ...spec, ...after }),
+        id,
+      );
+      db.prepare(
+        "UPDATE schedule_requests SET status='approved', after=?, reviewer=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+      ).run(JSON.stringify(after), me.id, req.id);
+      event(id, "schedule", {
+        request: req.id,
+        reason: req.reason,
+        before: JSON.parse(req.before),
+        after,
+        reviewer: me.id,
+      });
+      return view(get(id)!);
+    }
+    // 技术方案评审（XT-205）：/{id}/design 提交方案，/{id}/design/{approve|reject}
+    // TL 审批。方案退回（reject）只改方案状态，任务保持在开发中，
+    // version 与 returns 均不变（方案退回 ≠ 交付打回）；同一任务同时只允许
+    // 一个 pending 方案，退回或批准后可按新版本重提
+    if (path[2] === "design") {
+      check(method === "POST", 404, "操作不存在");
+      const spec = JSON.parse(row.spec);
+      if (path.length === 3) {
+        const input = designCreate.parse(body);
+        check(row.version === input.version, 409, "任务已更新，请重新读取");
+        check(row.status === 1, 409, "仅开发中的任务可提交技术方案");
+        check(
+          me.roles.includes("dev") && spec.assignee === me.id,
+          403,
+          "仅任务负责人可提交技术方案",
+        );
+        // 方案按版本：缺省关联任务快照引用的需求版本；未关联需求的任务
+        // 方案不绑定版本（组织启用 T+N 后同样需要 approved 方案才能交付）
+        let requirement: number | null = null;
+        let version: number | null = null;
+        if (spec.requirement) {
+          requirement = spec.requirement;
+          version = input.requirement_version ?? spec.requirementVersion;
+          check(
+            version !== undefined && verRow(requirement, version),
+            400,
+            "需求版本不存在",
+          );
+        } else {
+          check(
+            input.requirement_version === undefined,
+            400,
+            "任务未关联需求版本",
+          );
+        }
+        check(
+          !db
+            .prepare(
+              "SELECT id FROM design_reviews WHERE task=? AND status='pending'",
+            )
+            .get(id),
+          409,
+          "已有待评审的技术方案，请等待 TL 评审",
+        );
+        db.prepare(
+          "INSERT INTO design_reviews(task,org,requirement,version,content,attachment,author) VALUES(?,?,?,?,?,?,?)",
+        ).run(
+          id,
+          me.org,
+          requirement,
+          version,
+          input.content,
+          input.attachment ?? null,
+          me.id,
+        );
+        event(id, "design_submit", {
+          content: input.content,
+          attachment: input.attachment ?? null,
+          requirement,
+          version,
+        });
+        return view(get(id)!);
+      }
+      check(path.length === 4, 404, "操作不存在");
+      const verdict = path[3];
+      check(["approve", "reject"].includes(verdict), 404, "操作不存在");
+      const verdictInput = designVerdict.parse(body);
+      check(row.version === verdictInput.version, 409, "任务已更新，请重新读取");
+      const design = db
+        .prepare(
+          "SELECT * FROM design_reviews WHERE task=? AND status='pending' ORDER BY id DESC LIMIT 1",
+        )
+        .get(id) as DesignReview | undefined;
+      check(design, 409, "没有待评审的技术方案");
+      check(me.roles.includes("tl"), 403, "仅 TL 可评审技术方案");
+      check(design.author !== me.id, 403, "不能评审本人提交的技术方案");
+      db.prepare(
+        "UPDATE design_reviews SET status=?, note=?, reviewer=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+      ).run(verdict === "approve" ? "approved" : "rejected", verdictInput.note ?? null, me.id, design.id);
+      event(id, verdict === "approve" ? "design_approve" : "design_reject", {
+        design: design.id,
+        version: design.version,
+        note: verdictInput.note ?? null,
+      });
+      return view(get(id)!);
+    }
+    // 独立 Agent 审核建议（XT-303）：读取指定提交的 revision/tests/evidence 与
+    // 任务快照验收标准，经审核适配器逐项产出 covered/unverifiable + 依据 + 缺口。
+    // 审核身份独立于交付身份：交付人（提交者/任务负责人）不能调用；TL 可调用但
+    // 建议不等于决定——纯数据返回，不落库、不改 submission 状态、零事件零通知
+    // （通知归 XT-304），pass/fail 仍由独立审核人经既有端点人工确认。
+    // 迟到结果不覆盖新轮：指定的提交不是最新一轮时 409，不产出对新轮的建议；
+    // 适配器失败（含未来真实模型超时）不落任何行，明确报错可人工继续。
+    if (path.length === 3 && path[2] === "review-agent") {
+      check(method === "POST", 404, "操作不存在");
+      check(
+        me.roles.includes("tl") || me.roles.includes("review"),
+        403,
+        "仅 TL 或独立审核角色可获取 Agent 审核建议",
+      );
+      const input = reviewAgentInput.parse(body);
+      const submission = db
+        .prepare("SELECT * FROM submissions WHERE task=? AND id=?")
+        .get(id, input.submission) as Submission | undefined;
+      check(submission, 404, "提交记录不存在");
+      check(
+        submission.actor !== me.id,
+        403,
+        "审核身份须独立于交付身份，不能审核本人提交的交付",
+      );
+      check(
+        JSON.parse(row.spec).assignee !== me.id,
+        403,
+        "审核身份须独立于交付身份，任务负责人不能审核本人交付的任务",
+      );
+      const latest = db
+        .prepare(
+          "SELECT id FROM submissions WHERE task=? ORDER BY round DESC, id DESC LIMIT 1",
+        )
+        .get(id) as { id: number };
+      check(
+        submission.id === latest.id,
+        409,
+        "此轮提交已失效，已有更新一轮，请审核最新一轮",
+      );
+      const spec = JSON.parse(row.spec) as { acceptance?: string };
+      let result;
+      try {
+        result = reviewSuggestion({
+          acceptance:
+            typeof spec.acceptance === "string" ? spec.acceptance : undefined,
+          revision: submission.revision,
+          tests: submission.tests,
+          evidence: submission.evidence,
+        });
+      } catch (error) {
+        // 失败可人工继续：明确报错，本次不产生任何写入
+        if (error instanceof Failure) throw error;
+        console.error(error);
+        throw new Failure(502, "审核建议生成失败，请人工经既有 pass/fail 端点继续审核");
+      }
+      return {
+        task: id,
+        submission: submission.id,
+        round: submission.round,
+        actor: submission.actor,
+        status: submission.status,
+        items: result.items,
+        questions: result.questions,
+      };
+    }
+    check(method === "POST" && path.length === 3, 404, "接口不存在");
+    const kind = path[2];
+    // 结构化进度（XT-204）：progress 拒绝 days/due/status——调整工期走 schedule
+    // 接口，推进状态走 claim/submit 等动作接口，服务端显式拒绝而非静默忽略
+    if (kind === "progress") {
+      const raw = body as Record<string, unknown> | null;
+      check(
+        raw !== null &&
+          typeof raw === "object" &&
+          !["days", "due", "status"].some((k) => Object.hasOwn(raw, k)),
+        400,
+        "进度上报不支持 days/due/status：调整工期请走 schedule 接口，推进状态请走对应动作接口",
+      );
+    }
+    const data = (kind === "progress" ? progressAction : action).parse(body);
+    check(row.version === data.version, 409, "任务已更新，请重新读取");
+    if (kind === "progress") {
+      const p = data as ProgressInput;
+      check(
+        ["note", "done", "next", "blocked", "eta", "risk"].some(
+          (k) => p[k as keyof ProgressInput] !== undefined,
+        ),
+        400,
+        "请提供进度内容：note 或已完成/下一步/阻塞/预期日期/风险至少一项",
+      );
+    }
+    const allowed: Record<string, [string, number, number]> = {
+      claim: ["dev", 0, 1],
+      progress: ["dev", 1, 1],
+      submit: ["dev", 1, 2],
+      pass: ["review", 2, 2],
+      fail: ["review", 2, 1],
+      reject: ["tl", 2, 1],
+      accept: ["tl", 2, 3],
+    };
+    check(Object.hasOwn(allowed, kind), 404, "操作不存在");
+    const [role, from, to] = allowed[kind];
+    check(me.roles.includes(role));
+    // 交付人不能对本人交付的任务做独立审核或最终验收，即使兼任审核或 TL
+    if (kind !== "claim" && kind !== "progress" && kind !== "submit")
+      check(
+        JSON.parse(row.spec).assignee !== me.id,
+        403,
+        "不能审核或验收本人交付的任务",
+      );
+    check(row.status === from, 409, "当前状态不允许此操作");
+    // 结构化进度（XT-204）：逐条追加进度记录，不改任务 spec 与主状态；
+    // 可选关联本任务的提交轮次（如打回后关联被驳回的提交）
+    if (kind === "progress") {
+      const p = data as ProgressInput;
+      if (p.submission !== undefined)
+        check(
+          db
+            .prepare("SELECT id FROM submissions WHERE task=? AND id=?")
+            .get(id, p.submission),
+          400,
+          "提交记录不存在",
+        );
+      db.prepare(
+        "INSERT INTO progress_reports(task,submission,reporter,note,done,next,blocked,eta,risk) VALUES(?,?,?,?,?,?,?,?,?)",
+      ).run(
+        id,
+        p.submission ?? null,
+        me.id,
+        p.note ?? null,
+        p.done ?? null,
+        p.next ?? null,
+        p.blocked ?? null,
+        p.eta ?? null,
+        p.risk ?? null,
+      );
+    }
+    let target: Submission | undefined;
+    let subId: number | undefined;
+    let subRound: number | undefined;
+    if (kind === "submit") {
+      check(data.revision && data.tests, 400, "必须提供交付版本与测试结果");
+      // 技术方案评审（XT-205）：组织启用 T+N 规则（design_review_days=N>0）时，
+      // 任务工期 T 达到门槛（T 即任务快照的预计工期 spec.days，>= N 即拦截，
+      // PRD「状态与估时」：T+2 建议要求方案，T+3 要求提交方案、架构图并完成评审）
+      // 的任务提交交付前必须有与任务快照需求版本一致的 approved 方案（缺图或
+      // 未通过、版本过期均不能提交）；工期未填写按保守拦截；N=0 时不拦截
+      const setting = db
+        .prepare("SELECT design_review_days FROM org_settings WHERE org=?")
+        .get(me.org) as { design_review_days: number } | undefined;
+      const reviewDays = setting?.design_review_days ?? 0;
+      if (reviewDays > 0) {
+        const spec = JSON.parse(row.spec) as {
+          days?: number;
+          requirement?: number;
+          requirementVersion?: number;
+        };
+        if (spec.days === undefined || spec.days >= reviewDays) {
+          const design = db
+            .prepare(
+              "SELECT id FROM design_reviews WHERE task=? AND status='approved' AND requirement IS ? AND version IS ?",
+            )
+            .get(id, spec.requirement ?? null, spec.requirementVersion ?? null);
+          check(
+            design,
+            400,
+            spec.days === undefined
+              ? `已启用 T+${reviewDays} 方案评审：任务工期未填写，按方案评审门槛保守要求，请先提交技术方案并通过 TL 评审后再交付`
+              : `已启用 T+${reviewDays} 方案评审：任务工期 ${spec.days} 天达到 T+${reviewDays} 门槛，请先提交技术方案并通过 TL 评审后再交付`,
+          );
+        }
+      }
+      // 新一轮提交：旧轮（含已过初审未验收的）一律标记失效，重提后必须重新初审
+      subRound =
+        (
+          db
+            .prepare("SELECT MAX(round) AS round FROM submissions WHERE task=?")
+            .get(id) as { round: number | null }
+        ).round ?? 0;
+      subRound += 1;
+      db.prepare(
+        "UPDATE submissions SET status='superseded' WHERE task=? AND status IN ('submitted','passed')",
+      ).run(id);
+      subId = Number(
+        db
+          .prepare(
+            "INSERT INTO submissions(task,round,actor,revision,tests,evidence) VALUES(?,?,?,?,?,?)",
+          )
+          .run(
+            id,
+            subRound,
+            me.id,
+            data.revision,
+            data.tests,
+            data.evidence ?? null,
+          ).lastInsertRowid,
+      );
+    } else if (kind !== "claim" && kind !== "progress") {
+      // 初审与最终验收绑定具体提交（XT-206）：显式指定 submission 或缺省取最新一轮；
+      // 旧任务无提交记录时保持原有行为，不做绑定
+      const latest = db
+        .prepare(
+          "SELECT * FROM submissions WHERE task=? ORDER BY round DESC, id DESC LIMIT 1",
+        )
+        .get(id) as Submission | undefined;
+      target = data.submission
+        ? (db
+            .prepare("SELECT * FROM submissions WHERE task=? AND id=?")
+            .get(id, data.submission) as Submission | undefined)
+        : latest;
+      if (target || latest) {
+        check(target, 404, "提交记录不存在");
+        check(
+          target!.id === latest!.id,
+          409,
+          "此轮提交已失效，请审核最新一轮",
+        );
+        check(
+          target!.status === "submitted" || target!.status === "passed",
+          409,
+          "该次提交已处理或已失效",
+        );
+        if (kind === "pass" || kind === "fail")
+          check(
+            target!.status === "submitted",
+            409,
+            "该次提交已处理或已失效",
+          );
+        if (kind === "accept")
+          check(target!.status === "passed", 409, "等待独立初审通过后才能验收");
+        check(target!.actor !== me.id, 403, "不能审核或验收本人提交的交付");
+        if (kind === "accept")
+          check(
+            !target!.reviewer || target!.reviewer !== me.id,
+            403,
+            "初审与最终验收不能由同一人完成",
+          );
+      } else target = undefined;
+    }
+    if (kind === "accept") check(row.approved, 409, "等待本轮独立审核通过");
+    if (kind === "pass" || kind === "fail")
+      check(!row.approved, 409, "本轮已审核");
+    const back = from === 2 && to === 1;
+    db.prepare(
+      "UPDATE tasks SET status=?, version=version+1, returns=returns+?, approved=? WHERE id=?",
+    ).run(to, Number(back), Number(kind === "pass" || kind === "accept"), id);
+    // 审核结论落到提交记录：同一次审核只计一次（状态机约束，重复操作 409）；
+    // 旧任务无提交记录时只走原有任务状态与事件，不落提交表
+    if (target && (kind === "pass" || kind === "fail"))
+      db.prepare(
+        "UPDATE submissions SET status=?, reviewer=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
+      ).run(kind === "pass" ? "passed" : "failed", me.id, target.id);
+    if (target && kind === "reject")
+      db.prepare("UPDATE submissions SET status='rejected' WHERE id=?").run(
+        target.id,
+      );
+    if (target && kind === "accept")
+      db.prepare(
+        "UPDATE submissions SET status='accepted', acceptor=?, accepted_at=CURRENT_TIMESTAMP WHERE id=?",
+      ).run(me.id, target.id);
+    event(
+      id,
+      kind,
+      kind === "submit"
+        ? { ...data, submission: subId, round: subRound }
+        : target
+          ? { ...data, submission: target.id }
+          : data,
+    );
+    // 返工通知（XT-304）：TL 打回（reject）与独立审核不通过（fail）同事务
+    // 落 pending 待发事件，通知任务负责人返工；发送端独立投递
+    if (kind === "reject" || kind === "fail") {
+      const spec = JSON.parse(row.spec) as { assignee?: string; title?: string };
+      notify(id, kind, spec.assignee ?? "", {
+        task: id,
+        title: spec.title ?? null,
+        note: (data as { note?: string }).note ?? null,
+      });
+    }
+    return view(get(id)!);
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  } finally {
+    try {
+      if (db.isTransaction) db.exec("COMMIT");
+    } finally {
+      db.close();
+    }
+  }
+}
+export function failure(error: unknown) {
+  if (error instanceof Failure)
+    return Response.json({ error: error.message }, { status: error.status });
+  if (error instanceof z.ZodError || error instanceof SyntaxError)
+    return Response.json(
+      { error: "参数错误，请检查必填项和格式" },
+      { status: 400 },
+    );
+  console.error(error);
+  return Response.json(
+    { error: "服务异常，请检查本地初始化和服务日志" },
+    { status: 500 },
+  );
+}
