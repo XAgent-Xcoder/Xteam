@@ -48,6 +48,25 @@ with tempfile.TemporaryDirectory() as directory:
         assert latest['done'] == '完成开发'
         assert latest['blocked'] == '等待测试账号'
         assert latest['note'] is None
+        # 工期申请（XT-203）：申请不改版本，TL 审批通过才写回 days 且 version+1
+        applied = cli('chen', 'schedule', 'apply', str(direct['id']),
+                      str(progress['version']), '联调环境排队', '--days', '3')
+        assert applied['version'] == progress['version']
+        assert applied['schedule_requests'][-1]['status'] == 'pending'
+        approved = cli('tl', 'schedule', 'approve', str(direct['id']),
+                       str(applied['version']), '同意延期')
+        assert (approved['spec']['days'], approved['version']) == (3, applied['version'] + 1)
+        assert approved['schedule_requests'][-1]['status'] == 'approved'
+        assert cli('chen', 'schedule', 'list', str(direct['id']))['version'] == approved['version']
+        # 技术方案（XT-205）：提交与批准只改方案状态，任务版本不变
+        design = cli('chen', 'design', 'submit', str(direct['id']),
+                     str(approved['version']), '方案：复用登录态')
+        reviewed = cli('tl', 'design', 'approve', str(direct['id']), str(design['version']))
+        assert (reviewed['design_reviews'][-1]['status'],
+                reviewed['version']) == ('approved', design['version'])
+        # TL 日报（XT-305）：指定日期与时区，服务端原样回显
+        daily = cli('tl', 'report', 'daily', '--date', '2027-01-04', '--tz-offset', '480')
+        assert (daily['date'], daily['tz_offset']) == ('2027-01-04', 480)
         print('CLI smoke OK')
     finally:
         server.terminate()

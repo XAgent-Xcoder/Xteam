@@ -108,6 +108,20 @@ POST /api/drafts 至少提供 goal，其余任务字段可选。GET /api/drafts 
 
 组织规则开关落在 org_settings 表（XT-205，主键 org）：design_review_days 为 T+N 方案评审门槛天数，默认 0=关闭。PRD 契约中 T 指任务预计工期（T+2 建议要求方案，T+3 要求提交方案、架构图并完成评审），语义已按 TL 验收确认，决策依据见 [ADR-004](adr/README.md#adr-004-方案评审门槛按预计工期判断)。TL 或 admin 用 POST /api/settings `{design_review_days}` 启用（0–30），GET /api/settings 查询。启用 N>0 后，submit 前校验：任务快照预计工期 days≥N 的任务必须有 requirement/version 与任务快照一致的 approved 方案，否则返回 400 并提示先提交方案；days 缺失保守拦截并在报错注明；days<N 不拦截。同一需求同一版本仅可派发一项任务，重复派发 409（决策依据同 ADR-004）。派发（publish/batches）不新增必填技术字段。
 
+## 通知队列与渠道适配器
+
+通知队列落在 lib/store.ts 的 notifications 表（XT-304）：派发（assign，含批量派发 batch_key）、打回（reject/fail）与日报发送（daily_report）在各自业务事务内落一条 pending 待发行（payload 只存任务或日报摘要，不含令牌等敏感信息；收件人为空不落行），发送端独立于业务事务。POST /api/notifications/send（仅 TL，可选 channel 按渠道过滤）批量投递本组织的 pending 与 failed 行：发送前重查 memberships（收件人已移除或非 active 置 skipped，不投任何内容），按 (event_kind, recipient, channel) 去重（同键已有 sent 记录置 skipped），每次投递 attempts+1，成功置 sent 并记 sent_at，失败置 failed 并把可读原因写入 last_error；通知失败不回滚已派任务，failed 行随下次 send 重试。GET /api/notifications（仅 TL，按组织隔离）列出本组织全部行，GET /api/notifications/inbox 供成员查看本人已送达的摘要（联调用模拟收件箱）。
+
+渠道适配器在 lib/notify.ts：每个渠道实现同步的 send(payload, recipient)，返回成功或失败原因；发送端按行上的 channel 选择适配器，未登记的渠道按「未接入」模拟失败。内置渠道：inbox 为模拟收件箱，投递恒成功且不联网，是缺省渠道；webhook 为通用 Webhook，投递内容为 JSON POST `{ event, recipient, payload }`（event 即事件类型，payload 即任务或日报摘要），外发前剔除 token、secret、password、authorization、api_key、cookie、credential 等键名的字段（含嵌套），不含令牌。
+
+Webhook 配置（环境变量，默认关闭）：新通知行的渠道由 XTEAM_NOTIFY_CHANNEL 决定，缺省 inbox，设为 webhook 时改走 Webhook 渠道，其他取值一律按 inbox；接收地址由 XTEAM_NOTIFY_WEBHOOK_URL 提供（仅 http/https）。未配置地址时该渠道投递失败并在 last_error 注明「未配置」，配置后重试即可送达，不影响已派任务。投递在 send 请求内同步执行（curl 子进程，单条上限 5 秒，不跟随重定向，并忽略本机 curlrc，避免其中的 location 等选项改写上述行为），仅 2xx 视为送达；连接被拒绝、超时、TLS 失败与非 2xx 均置 failed，原因按 curl 退出码或 HTTP 状态码归类且不含地址（地址可能含凭据，不写入 last_error、事件或日志），供下次 send 重试。因同步阻塞，待发行较多时按 channel 分批调用 send。
+
+| 方法与相对路径 | 角色 | 结果 |
+|---|---|---|
+| POST /api/notifications/send | TL | 批量投递本组织 pending/failed 行（可选 channel 过滤），返回 total/sent/skipped/failed |
+| GET /api/notifications | TL | 本组织通知行（渠道、状态、attempts、last_error、sent_at） |
+| GET /api/notifications/inbox | 全部 | 本人已送达通知摘要（模拟收件箱） |
+
 ## TL 日报
 
 TL 日报（XT-305）落在 lib/workflow.ts 的 POST /api/reports/daily（仅 TL，403）：按组织时区自然日汇总昨日（或指定日期 date）的状态变化、阻塞、临期、延期、未更新与待审事项，接收人维度按任务快照负责人标注（by_recipient 计数与逐条明细）。时区以分钟偏移 tz_offset 表示（默认 UTC+8 常量，可按请求覆盖）：events.at 与 CURRENT_TIMESTAMP 均为 UTC，报告日 D 的本地 00:00–24:00 先换算回 UTC 区间（window.from/to）再用字符串比较过滤，跨午夜事件归属由时区偏移决定——临界时刻（本地 00:00 与 24:00）属于哪个报告日以组织时区的本地日历日为准。状态变化取自 events 表按 kind 分类计数与明细（claim/progress/submit/pass/fail/reject/accept/schedule/design 等）；阻塞为最新一条 progress_reports.blocked 非空的任务（解除阻塞即最新条为空，历史保留）；临期（due 与报告日差 0–1 天）与延期（due 早于报告日）按未完成（status<3）任务的 spec.due 日历日差计算；「未更新」沿用 XT-204 定义（最近一条进度早于报告日前 3 天），无任何进度记录的任务如实标注「无记录」且不编造任何字段，缺失进度不推测。待审汇总待初审/待验收提交、待审批工期申请与待评审方案计数及明细。可见范围与任务列表一致：多组织模式按 task_orgs 限定本组织，演示模式保持全量可见，跨组织数据一律不出现。报告为纯数据实时计算返回，服务端不缓存；send=true 时经既有 notifications 通道落一条 event_kind=daily_report 的 pending 行（payload 只含计数摘要与幂等键 report:{org}:{date}:{recipient}，接收人缺省为 TL 本人，须为本组织有效成员），重复执行按幂等键去重不重复落行，实际投递仍由 /notifications/send 独立完成。

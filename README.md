@@ -134,6 +134,8 @@ curl -X POST http://127.0.0.1:3100/api/batches \
 
 TL 可生成昨日（或指定日期）的团队日报（XT-305）：POST /api/reports/daily（仅 TL），可选 date（YYYY-MM-DD，缺省为组织时区昨日）、tz_offset（分钟偏移，默认 UTC+8）、send（是否落发送记录）与 recipient（接收人，缺省 TL 本人）。日报按组织时区的自然日汇总：状态变化（events 按 kind 分类计数与明细）、阻塞（最新进度 blocked 非空的任务）、临期（距截止 ≤1 天）与延期、未更新（沿用进度「未更新」定义，无进度记录的如实标注「无记录」不推测）与待审事项（待初审/待验收提交、待审批工期申请、待评审方案）。跨午夜事件按组织时区归属到正确报告日；汇总范围与 TL 可见任务一致，跨组织数据不出现。日报本体为纯数据实时计算，服务端不缓存；带 send=true 时经通知通道落一条 pending 发送记录（幂等键 report:{org}:{date}:{recipient}，重跑不重复落行），实际投递仍由 POST /api/notifications/send 完成。Web/CLI 入口由后续任务接线。
 
+定时执行用 `pnpm report:daily`（`scripts/daily-report.mjs`）：脚本经 HTTP 调用运行中的服务，凭据取自环境变量 `XTEAM_TOKEN`（必填，缺失退出码 2，不回落演示密钥），可选 `XTEAM_BASE_URL`、`XTEAM_REPORT_DATE`、`XTEAM_REPORT_TZ_OFFSET`、`XTEAM_REPORT_RECIPIENT`，仅 `XTEAM_REPORT_SEND=1` 时落发送记录（缺省不落）。脚本每次只执行一次，不安装 cron/launchd，由外部调度器自行调用；退出码 0 成功（stdout 为日报 JSON）、1 请求失败、2 本地配置错误。
+
 ## TL 也可以只用 Agent
 
 将同一份 skills/xteam 提供给 TL 的 Agent，独立配置 XTEAM_TOKEN。初次本机演示时在项目根目录运行以下命令，仅把 TL 凭据传给 TL 的会话。

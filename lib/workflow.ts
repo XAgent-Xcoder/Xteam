@@ -7,7 +7,7 @@ import { authenticate } from "./auth.ts";
 import { generateDraft } from "./generate.ts";
 import { planBreakdown } from "./plan.ts";
 import { reviewSuggestion } from "./review.ts";
-import { deliver } from "./notify.ts";
+import { defaultChannel, deliver } from "./notify.ts";
 import {
   store,
   type Attachment,
@@ -144,8 +144,9 @@ const planInput = z
 const reviewAgentInput = z
   .object({ submission: z.number().int().positive() })
   .strict();
-// 派发与返工通知（XT-304）：channel 仅作渠道过滤（真实 IM/邮件未接入，
-// 字段预留）；发送端独立于业务事务，由 send 端点批量投递
+// 派发与返工通知（XT-304）：channel 仅作渠道过滤（缺省 inbox 模拟收件箱恒成功；
+// webhook 经 lib/notify.ts 同步投递，其余渠道未接入模拟失败）；发送端独立于
+// 业务事务，由 send 端点批量投递
 const notifySend = z
   .object({ channel: z.string().trim().min(1).max(32).optional() })
   .strict();
@@ -334,7 +335,8 @@ export function dispatch(
         .run(id, me.id, kind, JSON.stringify(data));
     // 通知队列（XT-304）：派发与返工的成功路径在同一业务事务内落 pending
     // 待发行，发送端（/notifications/send）独立投递；收件人缺失不落行，
-    // payload 只含任务摘要，不含令牌等敏感信息
+    // payload 只含任务摘要，不含令牌等敏感信息；渠道按 lib/notify.ts 的
+    // 路由决定（缺省 inbox，可配置为 webhook）
     const notify = (
       task: number,
       kind: string,
@@ -344,7 +346,7 @@ export function dispatch(
       if (!recipient) return;
       db.prepare(
         "INSERT INTO notifications(org,task,event_kind,recipient,channel,payload) VALUES(?,?,?,?,?,?)",
-      ).run(me.org, task, kind, recipient, "inbox", JSON.stringify(payload));
+      ).run(me.org, task, kind, recipient, defaultChannel(), JSON.stringify(payload));
     };
     if (path[0] === "tasks" && method === "GET" && path.length === 1) {
       const rows = db
@@ -1054,7 +1056,8 @@ export function dispatch(
     // 通知队列（XT-304）：发送端与查询。send 仅 TL，批量投递本组织
     // pending/failed 行：发送前重查 membership（已移除或非 active 的收件人
     // 一律跳过，不投任何内容），按 (event_kind, recipient, channel) 去重——
-    // 同键已有 sent 记录不重复投；投递经模拟适配器（inbox 必成功，其余渠道
+    // 同键已有 sent 记录不重复投；投递经 lib/notify.ts 渠道适配器（inbox
+    // 恒成功不联网；webhook 在本请求内同步投递，单条上限 5 秒；其余渠道
     // 视为未接入返回模拟失败），失败只置 failed + last_error，不影响已派
     // 任务，failed 行随下次 send 重试（attempts+1）；查询按组织隔离
     if (path[0] === "notifications") {
@@ -1134,6 +1137,7 @@ export function dispatch(
           recipient: row.recipient,
           channel: row.channel,
           payload: JSON.parse(row.payload),
+          event_kind: row.event_kind,
         });
         if (result.error)
           db.prepare(
@@ -1376,7 +1380,7 @@ export function dispatch(
             null,
             "daily_report",
             recipient,
-            "inbox",
+            defaultChannel(),
             JSON.stringify({
               report_key: key,
               kind: "daily_report",

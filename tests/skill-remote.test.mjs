@@ -40,6 +40,26 @@ function stopServer(server) {
   server.closeAllConnections();
 }
 
+// 记录每个请求的方法、路径、Content-Type 与 JSON 正文；responder 返回 undefined 时挂起不响应
+async function recordingServer(responder) {
+  const requests = [];
+  const { server, port } = await startServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : null;
+      requests.push({ method: req.method, url: req.url, type: req.headers['content-type'], body });
+      const result = responder(req, body);
+      if (result === undefined) return;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(result));
+    });
+  });
+  return { server, port, requests };
+}
+
+const jsonType = 'application/json';
+
 test('明文 http 远程地址拒绝发送凭据', async () => {
   const byIp = await runCli(['list'], { XTEAM_BASE_URL: 'http://198.51.100.7:3100' });
   assert.notEqual(byIp.status, 0);
@@ -207,6 +227,206 @@ test('progress 结构化字段上报且未提供时行为不变', async () => {
     const legacy = await runCli(['progress', '5', '3', '常规备注'], base);
     assert.equal(legacy.status, 0, legacy.stderr);
     assert.deepEqual(bodies[3], { version: 3, note: '常规备注' });
+  } finally {
+    stopServer(server);
+  }
+});
+
+test('schedule 命令的方法、路径与请求体，可选字段缺省不发送', async () => {
+  const view = () => ({ id: 12, version: 3, status: 1, spec: { days: 2 },
+    schedule_requests: [{ id: 5, status: 'pending' }], history: [] });
+  const { server, port, requests } = await recordingServer(view);
+  try {
+    const base = { XTEAM_BASE_URL: `http://127.0.0.1:${port}` };
+    const both = await runCli(['schedule', 'apply', '12', '3', '联调环境排队',
+      '--days', '3', '--due', '2027-01-08'], base);
+    assert.equal(both.status, 0, both.stderr);
+    assert.deepEqual(requests[0], { method: 'POST', url: '/api/tasks/12/schedule', type: jsonType,
+      body: { version: 3, reason: '联调环境排队', days: 3, due: '2027-01-08' } });
+    assert.equal(JSON.parse(both.stdout).schedule_requests[0].status, 'pending');
+
+    // 只改截止日：days 缺省则不进入请求体，由服务端保留原估时
+    const dueOnly = await runCli(['schedule', 'apply', '12', '3', '只改截止日',
+      '--due', '2027-01-09'], base);
+    assert.equal(dueOnly.status, 0, dueOnly.stderr);
+    assert.deepEqual(requests[1].body, { version: 3, reason: '只改截止日', due: '2027-01-09' });
+    assert.ok(!('days' in requests[1].body));
+
+    // days 与 due 都缺省时在客户端报错，不发请求
+    const missing = await runCli(['schedule', 'apply', '12', '3', '缺少目标值'], base);
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /--days.*--due/);
+    assert.equal(requests.length, 2);
+
+    const approve = await runCli(['schedule', 'approve', '12', '3', '同意延期'], base);
+    assert.equal(approve.status, 0, approve.stderr);
+    assert.deepEqual(requests[2], { method: 'POST', url: '/api/tasks/12/schedule/approve',
+      type: jsonType, body: { version: 3, note: '同意延期' } });
+
+    const reject = await runCli(['schedule', 'reject', '12', '3'], base);
+    assert.equal(reject.status, 0, reject.stderr);
+    assert.deepEqual(requests[3], { method: 'POST', url: '/api/tasks/12/schedule/reject',
+      type: jsonType, body: { version: 3 } });
+    assert.ok(!('note' in requests[3].body));
+
+    const cancel = await runCli(['schedule', 'cancel', '12', '3'], base);
+    assert.equal(cancel.status, 0, cancel.stderr);
+    assert.deepEqual(requests[4], { method: 'POST', url: '/api/tasks/12/schedule/cancel',
+      type: jsonType, body: { version: 3 } });
+
+    // list 只读：GET 任务并只输出 id、version 与 schedule_requests
+    const list = await runCli(['schedule', 'list', '12'], base);
+    assert.equal(list.status, 0, list.stderr);
+    assert.deepEqual([requests[5].method, requests[5].url], ['GET', '/api/tasks/12']);
+    assert.deepEqual(JSON.parse(list.stdout),
+      { id: 12, version: 3, schedule_requests: [{ id: 5, status: 'pending' }] });
+  } finally {
+    stopServer(server);
+  }
+});
+
+test('design 命令的方法、路径与请求体，可选字段缺省不发送', async () => {
+  const view = () => ({ id: 12, version: 3, status: 1, spec: {},
+    design_reviews: [{ id: 2, status: 'pending', stale: false }], history: [] });
+  const { server, port, requests } = await recordingServer(view);
+  try {
+    const base = { XTEAM_BASE_URL: `http://127.0.0.1:${port}` };
+    const full = await runCli(['design', 'submit', '12', '3', '方案：复用登录态',
+      '--requirement-version', '2', '--attachment', 'att-7'], base);
+    assert.equal(full.status, 0, full.stderr);
+    assert.deepEqual(requests[0], { method: 'POST', url: '/api/tasks/12/design', type: jsonType,
+      body: { version: 3, content: '方案：复用登录态', requirement_version: 2, attachment: 'att-7' } });
+    assert.equal(JSON.parse(full.stdout).design_reviews[0].status, 'pending');
+
+    const plain = await runCli(['design', 'submit', '12', '3', '未关联需求的方案'], base);
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.deepEqual(requests[1].body, { version: 3, content: '未关联需求的方案' });
+    assert.ok(!('requirement_version' in requests[1].body));
+    assert.ok(!('attachment' in requests[1].body));
+
+    const approve = await runCli(['design', 'approve', '12', '3', '按此方案执行'], base);
+    assert.equal(approve.status, 0, approve.stderr);
+    assert.deepEqual(requests[2], { method: 'POST', url: '/api/tasks/12/design/approve',
+      type: jsonType, body: { version: 3, note: '按此方案执行' } });
+
+    const reject = await runCli(['design', 'reject', '12', '3'], base);
+    assert.equal(reject.status, 0, reject.stderr);
+    assert.deepEqual(requests[3], { method: 'POST', url: '/api/tasks/12/design/reject',
+      type: jsonType, body: { version: 3 } });
+
+    const list = await runCli(['design', 'list', '12'], base);
+    assert.equal(list.status, 0, list.stderr);
+    assert.deepEqual([requests[4].method, requests[4].url], ['GET', '/api/tasks/12']);
+    assert.deepEqual(JSON.parse(list.stdout),
+      { id: 12, version: 3, design_reviews: [{ id: 2, status: 'pending', stale: false }] });
+  } finally {
+    stopServer(server);
+  }
+});
+
+test('list 遇到旧服务端缺少对应字段时报错，不输出空记录', async () => {
+  const { server, port, requests } = await recordingServer(() => ({ id: 1, version: 0, history: [] }));
+  try {
+    const base = { XTEAM_BASE_URL: `http://127.0.0.1:${port}` };
+    const schedule = await runCli(['schedule', 'list', '1'], base);
+    assert.notEqual(schedule.status, 0);
+    assert.match(schedule.stderr, /schedule_requests/);
+    assert.equal(schedule.stdout, '');
+    const design = await runCli(['design', 'list', '1'], base);
+    assert.notEqual(design.status, 0);
+    assert.match(design.stderr, /design_reviews/);
+    assert.deepEqual(requests.map((r) => [r.method, r.url]),
+      [['GET', '/api/tasks/1'], ['GET', '/api/tasks/1']]);
+  } finally {
+    stopServer(server);
+  }
+});
+
+test('工期与方案动作超时回读：仅 schedule approve 带 expected_version', async () => {
+  const { server, port, requests } = await recordingServer((req) => {
+    if (req.method === 'POST') return; // 挂起不响应，模拟超时
+    return { id: 12, version: 3, status: 1, history: [], schedule_requests: [], design_reviews: [] };
+  });
+  try {
+    const base = { XTEAM_BASE_URL: `http://127.0.0.1:${port}`, XTEAM_TIMEOUT: '1' };
+    const approve = await runCli(['schedule', 'approve', '12', '3', '同意'], base);
+    assert.equal(approve.status, 3, approve.stderr);
+    const out = JSON.parse(approve.stdout);
+    assert.equal(out.unconfirmed, true);
+    assert.equal(out.action, 'schedule approve');
+    assert.equal(out.expected_version, 4);
+    assert.equal(out.readback.id, 12);
+    assert.match(out.hint, /schedule_requests/);
+    assert.match(approve.stderr, /结果未确认/);
+
+    // 方案提交不改 version：回执不提供 expected_version，提示按 design_reviews 核对
+    const submit = await runCli(['design', 'submit', '12', '3', '方案正文'], base);
+    assert.equal(submit.status, 3, submit.stderr);
+    const design = JSON.parse(submit.stdout);
+    assert.equal(design.action, 'design submit');
+    assert.ok(!('expected_version' in design));
+    assert.match(design.hint, /version 不变.*design_reviews/);
+    assert.deepEqual(requests.map((r) => [r.method, r.url]), [
+      ['POST', '/api/tasks/12/schedule/approve'], ['GET', '/api/tasks/12'],
+      ['POST', '/api/tasks/12/design'], ['GET', '/api/tasks/12']]);
+  } finally {
+    stopServer(server);
+  }
+});
+
+test('report daily：可选字段缺省不发送，不带 --send 按读取处理', async () => {
+  const { server, port, requests } = await recordingServer((req, body) => ({
+    org: 'demo', date: body.date ?? '2026-12-15', tz_offset: body.tz_offset ?? 480,
+    window: {}, status_changes: {}, blocked: [], due_soon: [], overdue: [], stale: [],
+    pending: { counts: { submissions: 0, schedule_requests: 0, design_reviews: 0 } } }));
+  try {
+    const base = { XTEAM_BASE_URL: `http://127.0.0.1:${port}` };
+    const plain = await runCli(['report', 'daily'], base);
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.deepEqual(requests[0], { method: 'POST', url: '/api/reports/daily', type: jsonType, body: {} });
+    assert.equal(JSON.parse(plain.stdout).date, '2026-12-15');
+
+    const west = await runCli(['report', 'daily', '--date', '2027-01-04', '--tz-offset', '-300'], base);
+    assert.equal(west.status, 0, west.stderr);
+    assert.deepEqual(requests[1].body, { date: '2027-01-04', tz_offset: -300 });
+    assert.ok(!('send' in requests[1].body));
+    assert.equal(JSON.parse(west.stdout).tz_offset, -300);
+
+    // 读取失败只报不可达，不触发回读与 unconfirmed
+    await stopServer(server);
+    const dropped = await runCli(['report', 'daily'], base);
+    assert.notEqual(dropped.status, 0);
+    assert.notEqual(dropped.status, 3);
+    assert.match(dropped.stderr, /读取操作可安全重试/);
+  } finally {
+    stopServer(server);
+  }
+});
+
+test('report daily --send 按写操作超时回读 notifications，--recipient 不单独生效', async () => {
+  const { server, port, requests } = await recordingServer((req) => {
+    if (req.method === 'POST') return; // 挂起不响应，模拟超时
+    return [{ id: 9, event_kind: 'daily_report', recipient: 'lin', payload: { date: '2027-01-04' } }];
+  });
+  try {
+    const base = { XTEAM_BASE_URL: `http://127.0.0.1:${port}`, XTEAM_TIMEOUT: '1' };
+    const sent = await runCli(['report', 'daily', '--send', '--date', '2027-01-04',
+      '--tz-offset', '0', '--recipient', 'lin'], base);
+    assert.equal(sent.status, 3, sent.stderr);
+    assert.deepEqual(requests[0], { method: 'POST', url: '/api/reports/daily', type: jsonType,
+      body: { date: '2027-01-04', tz_offset: 0, recipient: 'lin', send: true } });
+    assert.deepEqual([requests[1].method, requests[1].url], ['GET', '/api/notifications']);
+    const out = JSON.parse(sent.stdout);
+    assert.equal(out.unconfirmed, true);
+    assert.equal(out.action, 'report daily');
+    assert.equal(out.readback[0].event_kind, 'daily_report');
+    assert.match(out.hint, /daily_report.*幂等/);
+    assert.ok(!('expected_version' in out));
+
+    const orphan = await runCli(['report', 'daily', '--recipient', 'lin'], base);
+    assert.notEqual(orphan.status, 0);
+    assert.match(orphan.stderr, /--recipient.*--send/);
+    assert.equal(requests.length, 2);
   } finally {
     stopServer(server);
   }

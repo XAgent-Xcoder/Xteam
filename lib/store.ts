@@ -159,8 +159,10 @@ export type RequirementSource = {
 
 // 通知队列（XT-304）：业务事务内落 pending 待发行，发送端独立投递；
 // 去重键为 (event_kind, recipient, channel)，同键已有 sent 记录不重复投；
-// status 取值 pending/sent/failed/skipped（skipped 覆盖收件人已移除与
-// 去重跳过两种情况，原因记入 last_error）；payload 只存摘要，不存令牌
+// channel 为落行时的渠道路由（缺省 inbox 模拟收件箱，可配置为 webhook，
+// 适配器见 lib/notify.ts）；status 取值 pending/sent/failed/skipped
+// （skipped 覆盖收件人已移除与去重跳过两种情况，原因记入 last_error，
+// last_error 不含渠道地址与凭据）；payload 只存摘要，不存令牌
 export type Notification = {
   id: number;
   org: string;

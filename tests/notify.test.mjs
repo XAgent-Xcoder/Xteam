@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import { dispatch } from "../lib/workflow.ts";
 import { dispatch as org } from "../lib/org.ts";
 import { store } from "../lib/store.ts";
@@ -69,6 +71,90 @@ const itemSpec = (over = {}) => ({
   due: "2027-01-01",
   ...over,
 });
+
+// 本地模拟 Webhook 接收端（仅监听 127.0.0.1，测试不外发网络）：投递是同步
+// 阻塞调用，同线程的 http 服务无法在阻塞期间响应，因此接收端跑在独立 Worker
+// 线程。按路径分流：/ok 返回 204、/fail 返回 500、/hang 收下请求后不响应
+// （触发投递超时）。每个请求在响应前先追加写入日志文件，主线程同步读取
+// 即可确定地拿到已到达的请求
+async function hook(t) {
+  const log = join(process.cwd(), "webhook-requests.log");
+  writeFileSync(log, "");
+  const worker = new Worker(
+    `
+    (async () => {
+      const { createServer } = await import("node:http");
+      const { appendFileSync } = await import("node:fs");
+      const { parentPort } = await import("node:worker_threads");
+      const server = createServer((req, res) => {
+        let raw = "";
+        req.setEncoding("utf8");
+        req.on("data", (chunk) => (raw += chunk));
+        req.on("end", () => {
+          try {
+            appendFileSync(
+              ${JSON.stringify(log)},
+              JSON.stringify({
+                method: req.method,
+                url: req.url,
+                type: req.headers["content-type"],
+                curlrc: req.headers["x-curlrc"] ?? null,
+                raw,
+              }) + "\\n",
+            );
+          } catch {}
+          if (req.url.startsWith("/hang")) return;
+          if (req.url.startsWith("/redirect"))
+            return res.writeHead(302, { location: "/ok" }).end();
+          res.writeHead(req.url.startsWith("/fail") ? 500 : 204).end();
+        });
+      });
+      server.listen(0, "127.0.0.1", () =>
+        parentPort.postMessage(server.address().port),
+      );
+    })();
+    `,
+    { eval: true },
+  );
+  const port = await new Promise((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+  });
+  t.after(async () => {
+    await worker.terminate();
+  });
+  const seen = () =>
+    readFileSync(log, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  return { seen, base: `http://127.0.0.1:${port}` };
+}
+
+// 设置渠道环境变量（值为 undefined 表示不设置），用例结束恢复原值
+function channelEnv(t, vars) {
+  const before = Object.fromEntries(
+    Object.keys(vars).map((key) => [key, process.env[key]]),
+  );
+  for (const [key, value] of Object.entries(vars)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  t.after(() => {
+    for (const [key, value] of Object.entries(before))
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+  });
+}
+
+// 取一个刚关闭的本机端口，用于模拟连接被拒绝
+async function closedPort() {
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
 
 test("派发与打回落 pending 待发行，批次幂等重放不重复通知", async (t) => {
   const token = sandbox(t);
@@ -300,4 +386,245 @@ test("非 TL 不能发送与查询通知，跨组织互相隔离", async (t) => 
   const inbox = dispatch(["notifications", "inbox"], "GET", token.bDev, null);
   assert.equal(inbox.length, 1);
   assert.equal(inbox[0].payload.title, "登录");
+});
+
+test("Webhook 默认关闭：inbox 行为不变且不联网，开启后同步投递 JSON POST 置 sent", async (t) => {
+  const token = sandbox(t);
+  const { seen, base } = await hook(t);
+  const post = (user, path, body) => dispatch(path, "POST", token[user], body);
+  const rows = () => dispatch(["notifications"], "GET", token.aTl, null);
+
+  // 默认：未配置渠道与地址，待发行仍走 inbox 模拟收件箱
+  post("aTl", ["tasks"], itemSpec({ assignee: "a-chen", title: "收件箱任务" }));
+  assert.equal(rows()[0].channel, "inbox");
+
+  // 开启 Webhook：派发通知与日报发送的新行都按配置路由到 webhook
+  channelEnv(t, {
+    XTEAM_NOTIFY_CHANNEL: "webhook",
+    XTEAM_NOTIFY_WEBHOOK_URL: `${base}/ok`,
+  });
+  const task = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin" }));
+  post("aTl", ["reports", "daily"], { date: "2027-01-01", send: true });
+  const webhookRows = rows().filter((r) => r.channel === "webhook");
+  assert.deepEqual(
+    webhookRows.map((r) => r.event_kind).sort(),
+    ["assign", "daily_report"],
+  );
+  // 模拟摘要里混入敏感键（落库内容不动），外发时必须被剔除
+  const target = rows().find((r) => r.task === task.id);
+  const db = store();
+  db.prepare("UPDATE notifications SET payload=? WHERE id=?").run(
+    JSON.stringify({
+      ...target.payload,
+      token: "leak-me-token",
+      auth: { password: "leak-me-pass" },
+    }),
+    target.id,
+  );
+  db.close();
+
+  // 按渠道过滤只投 webhook 行：inbox 行保持 pending 不受影响
+  assert.deepEqual(post("aTl", ["notifications", "send"], { channel: "webhook" }), {
+    ok: true,
+    total: 2,
+    sent: 2,
+    skipped: 0,
+    failed: 0,
+  });
+  const list = rows();
+  const assign = list.find((r) => r.task === task.id);
+  assert.equal(assign.status, "sent");
+  assert.equal(assign.attempts, 1);
+  assert.equal(assign.last_error, null);
+  assert.ok(assign.sent_at);
+  assert.equal(list.find((r) => r.event_kind === "daily_report").status, "sent");
+  assert.equal(list.find((r) => r.channel === "inbox").status, "pending");
+
+  // 投递内容：JSON POST，只含事件、收件人与摘要（敏感键已剔除），不含令牌
+  assert.equal(seen().length, 2);
+  const sent = seen().find((r) => JSON.parse(r.raw).event === "assign");
+  assert.ok(sent);
+  assert.equal(sent.method, "POST");
+  assert.equal(sent.url, "/ok");
+  assert.match(sent.type, /^application\/json/);
+  const body = JSON.parse(sent.raw);
+  assert.deepEqual(Object.keys(body).sort(), ["event", "payload", "recipient"]);
+  assert.equal(body.recipient, "a-lin");
+  assert.deepEqual(body.payload, {
+    task: task.id,
+    title: "登录",
+    project: "移动端",
+    assignee: "a-lin",
+  });
+  const dump = JSON.stringify(seen());
+  for (const secret of Object.values(token))
+    assert.ok(!dump.includes(secret), "通知内容不得包含令牌");
+  assert.ok(!dump.includes("token-"));
+  assert.ok(!dump.includes("leak-me"));
+
+  // 不带渠道过滤时补投 inbox 行：模拟收件箱行为不变，仍不发起网络请求
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true,
+    total: 1,
+    sent: 1,
+    skipped: 0,
+    failed: 0,
+  });
+  assert.equal(seen().length, 2);
+
+  // 越权：成员不能触发 Webhook 投递
+  assert.throws(
+    () => post("aLin", ["notifications", "send"], { channel: "webhook" }),
+    { status: 403 },
+  );
+});
+
+test("Webhook 未配置地址时明确失败且不回滚任务，重试不误判成功，配置后重试送达", async (t) => {
+  const token = sandbox(t);
+  const { seen, base } = await hook(t);
+  channelEnv(t, { XTEAM_NOTIFY_CHANNEL: "webhook", XTEAM_NOTIFY_WEBHOOK_URL: undefined });
+  const post = (user, path, body) => dispatch(path, "POST", token[user], body);
+  const rows = () => dispatch(["notifications"], "GET", token.aTl, null);
+
+  // 未配置地址：置 failed 并注明「未配置」与所需环境变量，不发起网络请求
+  const task = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin" }));
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true,
+    total: 1,
+    sent: 0,
+    skipped: 0,
+    failed: 1,
+  });
+  let row = rows()[0];
+  assert.equal(row.channel, "webhook");
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 1);
+  assert.equal(row.sent_at, null);
+  assert.match(row.last_error, /未配置/);
+  assert.ok(row.last_error.includes("XTEAM_NOTIFY_WEBHOOK_URL"));
+  // 失败不回滚已派任务
+  assert.equal(
+    dispatch(["tasks", String(task.id)], "GET", token.aTl, null).stage,
+    "待办",
+  );
+
+  // 重试反例：仍未配置时重试不会误判送达，只累加 attempts
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 2);
+  assert.equal(seen().length, 0);
+
+  // 非 http/https 地址按未配置处理，不尝试投递
+  process.env.XTEAM_NOTIFY_WEBHOOK_URL = "file:///dev/null";
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 3);
+  assert.match(row.last_error, /未配置/);
+  assert.equal(seen().length, 0);
+
+  // 配置后重试送达，清除错误
+  process.env.XTEAM_NOTIFY_WEBHOOK_URL = `${base}/ok`;
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true,
+    total: 1,
+    sent: 1,
+    skipped: 0,
+    failed: 0,
+  });
+  row = rows()[0];
+  assert.equal(row.status, "sent");
+  assert.equal(row.attempts, 4);
+  assert.equal(row.last_error, null);
+  assert.equal(seen().length, 1);
+});
+
+test("Webhook 连接拒绝、超时与非 2xx 置 failed 可重试，错误信息不泄露地址", async (t) => {
+  const token = sandbox(t);
+  const { seen, base } = await hook(t);
+  const port = await closedPort();
+  // 地址带敏感串：失败原因不得回显地址或其中的凭据
+  channelEnv(t, {
+    XTEAM_NOTIFY_CHANNEL: "webhook",
+    XTEAM_NOTIFY_WEBHOOK_URL: `http://127.0.0.1:${port}/hook?token=secret-path-value`,
+  });
+  const post = (user, path, body) => dispatch(path, "POST", token[user], body);
+  const rows = () => dispatch(["notifications"], "GET", token.aTl, null);
+  const noLeak = (row) => {
+    assert.ok(!row.last_error.includes("secret-path-value"));
+    assert.ok(!/https?:\/\//.test(row.last_error));
+  };
+
+  const task = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin" }));
+
+  // 连接被拒绝
+  post("aTl", ["notifications", "send"], {});
+  let row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 1);
+  assert.match(row.last_error, /连接/);
+  noLeak(row);
+  assert.equal(
+    dispatch(["tasks", String(task.id)], "GET", token.aTl, null).stage,
+    "待办",
+  );
+
+  // 接收端不响应：在 5 秒上限内返回超时失败，不长时间阻塞
+  process.env.XTEAM_NOTIFY_WEBHOOK_URL = `${base}/hang?token=secret-path-value`;
+  const started = Date.now();
+  post("aTl", ["notifications", "send"], {});
+  assert.ok(Date.now() - started < 15000, "超时投递不得长时间阻塞");
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 2);
+  assert.match(row.last_error, /超时/);
+  noLeak(row);
+
+  // 非 2xx：失败并带状态码
+  process.env.XTEAM_NOTIFY_WEBHOOK_URL = `${base}/fail`;
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 3);
+  assert.match(row.last_error, /HTTP 500/);
+
+  // 接收端恢复后重试送达（连接被拒绝那次未到达接收端）
+  process.env.XTEAM_NOTIFY_WEBHOOK_URL = `${base}/ok`;
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true,
+    total: 1,
+    sent: 1,
+    skipped: 0,
+    failed: 0,
+  });
+  row = rows()[0];
+  assert.equal(row.status, "sent");
+  assert.equal(row.attempts, 4);
+  assert.equal(row.last_error, null);
+  assert.deepEqual(seen().map((r) => r.url), ["/hang?token=secret-path-value", "/fail", "/ok"]);
+});
+
+test("Webhook 不读取本机 curlrc：带 location 与自定义头的配置不改变投递行为", async (t) => {
+  const token = sandbox(t);
+  const { seen, base } = await hook(t);
+  // 本机 curlrc 若被读取，投递会跟随重定向并带上其中的自定义头
+  const home = process.cwd();
+  writeFileSync(join(home, ".curlrc"), 'location\nheader = "X-Curlrc: loaded"\n');
+  channelEnv(t, {
+    HOME: home,
+    CURL_HOME: home,
+    XTEAM_NOTIFY_CHANNEL: "webhook",
+    XTEAM_NOTIFY_WEBHOOK_URL: `${base}/redirect`,
+  });
+  dispatch(["tasks"], "POST", token.aTl, itemSpec({ assignee: "a-lin" }));
+  dispatch(["notifications", "send"], "POST", token.aTl, {});
+
+  // 302 不跟随：按非 2xx 记失败，接收端只收到一次请求且没有 curlrc 的自定义头
+  const row = dispatch(["notifications"], "GET", token.aTl, null)[0];
+  assert.equal(row.status, "failed");
+  assert.match(row.last_error, /HTTP 302/);
+  const requests = seen();
+  assert.deepEqual(requests.map((r) => r.url), ["/redirect"]);
+  assert.equal(requests[0].curlrc, null);
 });

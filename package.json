@@ -7,7 +7,8 @@
     "dev": "next dev --webpack -H 127.0.0.1 -p 3100",
     "test": "node --test tests/*.test.mjs",
     "build": "next build --webpack",
-    "start": "next start -H 127.0.0.1 -p 3100"
+    "start": "next start -H 127.0.0.1 -p 3100",
+    "report:daily": "node scripts/daily-report.mjs"
   },
   "type": "module",
   "private": true,

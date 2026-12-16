@@ -95,6 +95,58 @@ def build_parser():
     create = sub.add_parser('create', help='批量建单，stdin JSON 含 items 数组（1–100 项）')
     create.add_argument('--batch-key',
                         help='幂等键；缺省自动生成并打印，重试必须复用同一键')
+
+    # 工期申请（XT-203）：申请只落申请记录不改任务（version 不变），
+    # 仅 TL 审批通过才写回 days/due 并 version+1；字段名与服务端 schema 一致
+    schedule = commands.add_parser('schedule', help='工期申请：申请、审批、驳回、撤回与查看')
+    sub = schedule.add_subparsers(dest='sub', required=True)
+    apply_cmd = sub.add_parser('apply', help='任务负责人提交工期调整申请，--days 与 --due 至少一项')
+    apply_cmd.add_argument('id', type=int)
+    apply_cmd.add_argument('version', type=int)
+    apply_cmd.add_argument('reason')
+    apply_cmd.add_argument('--days', type=int, help='新估时天数，上限由服务端校验')
+    apply_cmd.add_argument('--due', help='新截止日，格式 YYYY-MM-DD')
+    for name, text in (('approve', 'TL 审批通过，写回 days/due 且 version+1'),
+                       ('reject', 'TL 驳回，保留原日期')):
+        cmd = sub.add_parser(name, help=text)
+        cmd.add_argument('id', type=int)
+        cmd.add_argument('version', type=int)
+        cmd.add_argument('note', nargs='?', default=None)
+    cancel = sub.add_parser('cancel', help='申请人撤回待审批的申请')
+    cancel.add_argument('id', type=int)
+    cancel.add_argument('version', type=int)
+    listing = sub.add_parser('list', help='查看任务的工期申请记录（含前后值快照）')
+    listing.add_argument('id', type=int)
+
+    # 技术方案评审（XT-205）：提交、批准与退回都只改方案状态，任务 version 不变
+    design = commands.add_parser('design', help='技术方案评审：提交、批准、退回与查看')
+    sub = design.add_subparsers(dest='sub', required=True)
+    submit_cmd = sub.add_parser('submit', help='任务负责人在开发中提交技术方案')
+    submit_cmd.add_argument('id', type=int)
+    submit_cmd.add_argument('version', type=int)
+    submit_cmd.add_argument('content')
+    submit_cmd.add_argument('--requirement-version', type=int,
+                            help='关联需求版本，缺省取任务快照引用的版本')
+    submit_cmd.add_argument('--attachment', help='附件引用')
+    for name, text in (('approve', 'TL 批准方案，只改方案状态'),
+                       ('reject', 'TL 退回方案，任务保持开发中')):
+        cmd = sub.add_parser(name, help=text)
+        cmd.add_argument('id', type=int)
+        cmd.add_argument('version', type=int)
+        cmd.add_argument('note', nargs='?', default=None)
+    listing = sub.add_parser('list', help='查看任务的技术方案记录（含 stale 过期标记）')
+    listing.add_argument('id', type=int)
+
+    # TL 日报（XT-305）：报告本体纯实时计算零写入；仅 --send 落一条通知
+    #（按组织、日期、接收人幂等），因此不带 --send 按读取处理
+    report = commands.add_parser('report', help='TL 日报（仅 TL）')
+    sub = report.add_subparsers(dest='sub', required=True)
+    daily = sub.add_parser('daily', help='按组织时区自然日汇总状态变化、阻塞、临期、延期、未更新与待审')
+    daily.add_argument('--date', help='报告日，格式 YYYY-MM-DD，缺省为组织时区的昨日')
+    daily.add_argument('--tz-offset', type=int, help='时区分钟偏移，缺省 480（UTC+8）')
+    daily.add_argument('--send', action='store_true',
+                       help='同时落一条待发送通知，按组织、日期、接收人幂等去重')
+    daily.add_argument('--recipient', help='通知接收人，缺省本人；仅在 --send 时有效')
     return parser
 
 
@@ -229,6 +281,91 @@ def main(argv=None):
             body['submission'] = args.submission
         emit(write('POST', f'/api/tasks/{ident}/{action}', body, f'/api/tasks/{ident}',
                    {'expected_version': args.version + 1}))
+    elif action == 'schedule':
+        ident = str(check_id(args.id))
+        view_path = f'/api/tasks/{ident}'
+        if args.sub == 'list':
+            row = call('GET', view_path)
+            if not isinstance(row, dict) or not isinstance(row.get('schedule_requests'), list):
+                raise SystemExit('服务端未返回 schedule_requests，请确认服务端已支持工期申请')
+            emit({'id': row.get('id'), 'version': row.get('version'),
+                  'schedule_requests': row['schedule_requests']})
+        elif args.sub == 'apply':
+            if args.days is None and args.due is None:
+                parser.error('请至少提供 --days 新估时或 --due 新截止日之一')
+            body = dict(version=args.version, reason=args.reason)
+            for key in ('days', 'due'):
+                if getattr(args, key) is not None:
+                    body[key] = getattr(args, key)
+            # 申请不改任务：version 不变，不能靠 version 判断是否已生效
+            emit(write('POST', view_path + '/schedule', body, view_path,
+                       {'hint': '请求超时或连接中断；申请可能已创建（任务 version 不变）。'
+                                '请核对回读 schedule_requests 中是否已有本人 pending 申请，'
+                                '已存在则勿重复提交（重复提交返回 409）'}))
+        else:
+            body = dict(version=args.version)
+            if getattr(args, 'note', None) is not None:
+                body['note'] = args.note
+            if args.sub == 'approve':
+                extra = {'expected_version': args.version + 1,
+                         'hint': '请求超时或连接中断；审批可能已生效。请核对回读 version 是否为 '
+                                 'expected_version 且 schedule_requests 中该申请 status=approved'
+                                 '（history 含 kind=schedule）；已生效则勿重复审批'}
+            elif args.sub == 'reject':
+                extra = {'hint': '请求超时或连接中断；驳回可能已生效（任务 version 不变）。'
+                                 '请核对回读 schedule_requests 中该申请 status 是否为 rejected'
+                                 '（history 含 kind=schedule_reject）；已生效则勿重复操作'}
+            else:
+                extra = {'hint': '请求超时或连接中断；撤回可能已生效（任务 version 不变）。'
+                                 '请核对回读 schedule_requests 中该申请 status 是否为 cancelled'
+                                 '（history 含 kind=schedule_cancel）；已撤回则勿重复操作'}
+            emit(write('POST', view_path + '/schedule/' + args.sub, body, view_path, extra))
+    elif action == 'design':
+        ident = str(check_id(args.id))
+        view_path = f'/api/tasks/{ident}'
+        if args.sub == 'list':
+            row = call('GET', view_path)
+            if not isinstance(row, dict) or not isinstance(row.get('design_reviews'), list):
+                raise SystemExit('服务端未返回 design_reviews，请确认服务端已支持技术方案评审')
+            emit({'id': row.get('id'), 'version': row.get('version'),
+                  'design_reviews': row['design_reviews']})
+        elif args.sub == 'submit':
+            body = dict(version=args.version, content=args.content)
+            if args.requirement_version is not None:
+                body['requirement_version'] = args.requirement_version
+            if args.attachment:
+                body['attachment'] = args.attachment
+            emit(write('POST', view_path + '/design', body, view_path,
+                       {'hint': '请求超时或连接中断；方案可能已提交（任务 version 不变）。'
+                                '请核对回读 design_reviews 中是否已有本人 pending 方案，'
+                                '已存在则勿重复提交（重复提交返回 409）'}))
+        else:
+            body = dict(version=args.version)
+            if args.note is not None:
+                body['note'] = args.note
+            emit(write('POST', view_path + '/design/' + args.sub, body, view_path,
+                       {'hint': '请求超时或连接中断；评审可能已生效（任务 version 不变）。'
+                                '请核对回读 design_reviews 中该方案 status 是否为 '
+                                + ('approved' if args.sub == 'approve' else 'rejected')
+                                + '（history 含 kind=design_' + args.sub + '）；'
+                                '已生效则勿重复评审'}))
+    elif action == 'report':
+        if args.recipient is not None and not args.send:
+            parser.error('--recipient 仅在 --send 时生效：请同时提供 --send 或去掉 --recipient')
+        body = {}
+        for key in ('date', 'tz_offset', 'recipient'):
+            if getattr(args, key) is not None:
+                body[key] = getattr(args, key)
+        if not args.send:
+            # 不带 --send 时报告纯实时计算、零写入：按读取处理，失败可直接重试
+            emit(call('POST', '/api/reports/daily', body))
+        else:
+            body['send'] = True
+            emit(write('POST', '/api/reports/daily', body, '/api/notifications',
+                       {'hint': '请求超时或连接中断；日报通知可能已落库。请在回读 notifications 中'
+                                '查找 event_kind=daily_report、recipient 与 payload.date 匹配的记录，'
+                                '已有则勿重复发送；按相同参数重发是安全的：服务端按组织、日期与'
+                                '接收人幂等去重，不会重复落通知（报告本体每次实时计算）'}))
     elif action == 'tokens':
         if args.sub == 'issue':
             body = stdin_object(required=False) or {}
