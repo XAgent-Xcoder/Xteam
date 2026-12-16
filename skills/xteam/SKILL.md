@@ -29,8 +29,8 @@ description: 在 Xteam 代本人管理研发任务。TL 通过自然语言记需
 
 - 服务地址由环境变量 XTEAM_BASE_URL 配置，缺省为本机演示 `http://127.0.0.1:3100`。可信 HTTPS 地址直接使用；脚本拒绝向明文 http 的远程地址发送凭据并停止，本机回环地址（127.0.0.1、localhost、::1）豁免。遇到拒绝时请用户改用 HTTPS 地址，不要寻找绕过方式。连接不走系统或环境代理，凭据只发送给所配置的服务端。`XTEAM_TIMEOUT` 可调整超时秒数（默认 20）。
 - 凭据只经环境变量（XTEAM_TOKEN）传递，不得写进命令行参数、脚本、日志或聊天。本节命令一律不示例令牌明文。
-- 写操作（draft、drafts edit/delete、assign、create、claim、progress、submit、accept、reject、tokens、requirements、batches、schedule、design，以及带 `--send` 的 report daily）超时或连接中断时，脚本不假定失败：先 GET 回读相关任务、草稿、需求、令牌、通知或列表，再输出含 `unconfirmed: true` 的 JSON（退出码 3）。此时核对回读中的 version、history 与 `expected_version`，确认操作未生效才可重试；已生效则按实际状态继续，不重复提交。读取类命令失败可安全重试。
-- 幂等参数：任务动作携带 version 乐观锁，用旧版本重试只会得到 409，不会重复生效；批量派发必须携带 batch_key（缺省自动生成并打印到 stderr），重试必须复用同一键，服务端重放返回既有映射不重复建单；需求发布与批量派发可选携带请求键（单项 `--request-key`，批量 `--batch-key`／`--request-key`），同键同内容重放原结果、同键不同内容返回 409。需求创建、草稿编辑/删除与直接派发无请求键：重发前必须先比对回读列表。草稿删除超时后先回读列表确认编号是否仍存在。令牌签发超时后明文可能已丢失：先 tokens list 核对，多余的令牌用 tokens revoke 撤销后重新签发。
+- 写操作（draft、drafts edit/delete、assign、create、claim、progress、submit、accept、reject、tokens、requirements、batches、schedule、design，以及带 `--send` 的 report daily）超时或连接中断时，脚本不假定失败：`create` 与 `assign` 会自动携带 request_key 并用同一键重放一次，服务端幂等返回原结果，不重复建单；其余写操作先 GET 回读相关任务、草稿、需求、令牌、通知或列表，再输出含 `unconfirmed: true` 的 JSON（退出码 3）。此时核对回读中的 version、history 与 `expected_version`，确认操作未生效才可重试；已生效则按实际状态继续，不重复提交。读取类命令失败可安全重试。
+- 幂等参数：任务动作携带 version 乐观锁，用旧版本重试只会得到 409，不会重复生效；批量派发必须携带 batch_key（缺省自动生成并打印到 stderr），重试必须复用同一键，服务端重放返回既有映射不重复建单；`create` 与 `assign` 缺省自动生成 request_key 并在超时时用同一键幂等重放；需求发布与批量派发可选携带请求键（单项 `--request-key`，批量 `--batch-key`／`--request-key`），同键同内容重放原结果、同键不同内容返回 409。需求创建（`requirements create`）、草稿编辑/删除无请求键：重发前必须先比对回读。草稿删除超时后先回读列表确认编号是否仍存在。令牌签发超时后明文可能已丢失：先 tokens list 核对，多余的令牌用 tokens revoke 撤销后重新签发。
 - 工期与方案动作中只有 schedule approve 会让 version 加 1，其余（申请、驳回、撤回、方案提交与评审）不改任务版本，超时回执不带 `expected_version`：按 hint 核对回读的 schedule_requests、design_reviews 与 history，不能凭 version 未变判定操作未生效。
 
 ## AI 能力分工与本地评估
@@ -64,7 +64,7 @@ description: 在 Xteam 代本人管理研发任务。TL 通过自然语言记需
 
 - 一个需求版本可以拆成多个独立交付项，每项用 `deliverable`（字符串）标识并分别派发：单项用 `requirements publish ID --deliverable X`，批量在对应 item 内携带 `deliverable`。同一需求版本的不同交付项互不冲突。
 - 同一需求版本 + 同一交付项只对应一个任务，重复派发返回 409。要改已派发内容，先编辑需求产生新版本（`requirements version`），不要新建副本或改用 `create` 绕过。
-- 业务唯一性与请求幂等是两件事：业务唯一性 = 需求版本 + 交付项；请求幂等 = 组织 + 操作者 + 操作类型 + 请求键。重试时单项派发带 `--request-key`，批量沿用 `--batch-key`（语义等同请求键）；同键同内容返回原结果（replayed），同键不同内容返回 409。未提供请求键时不发送该字段，重复交付项仍按业务唯一性拒绝，但超时后无法安全重放。
+- 业务唯一性与请求幂等是两件事：业务唯一性 = 需求版本 + 交付项；请求幂等 = 组织 + 操作者 + 操作类型 + 请求键。重试时单项派发带 `--request-key`，批量沿用 `--batch-key`（语义等同请求键）；`create` 与 `assign` 缺省自动生成请求键并在超时时用同一键重放；同键同内容返回原结果（replayed），同键不同内容返回 409。未提供请求键且属无键命令（如 `requirements create`）时，超时后须回读比对确认。
 
 ### 草稿编辑与删除
 

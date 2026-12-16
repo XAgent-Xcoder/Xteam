@@ -354,3 +354,22 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 **验证**　pnpm build 通过；后端集成 57/57（新增 lifecycle 中 P0-02、P1-02 两例，改写 requirement/acceptance-fixes 语义断言）；端口型 node 测试 30/30；cli-smoke 与 skill-contract 通过；以上 P0-01/P0-02/P0-03/P1-02 均以运行中的服务做 HTTP 复核确认。
 
 **未验收项**　浏览器逐项点击与窄屏真机走查、Playwright E2E、真实邮件渠道、真实 Supabase 与跨设备联调。下一步：TL 复验后移索引。
+
+## 第四轮修复 · 请求键统一与批量选择器（2026-12-16）
+
+**修复代码审查发现的两项**　未 commit/push。
+
+- 2026-12-16　负责人：主会话（Joseph 授权）　基线 0.1（64d5ed2）
+
+**请求键统一（不携带请求键重复创建 / Web 未带键 / 派发重试每次生成新键）**
+- Web（app/page.tsx）：新增按操作维度的幂等键缓存 `opKeys` 与 `opKey()/clearOpKey()`。直接创建任务（提交到 /api/tasks）携带 request_key；需求派发（publishReq）不再每次 `Date.now()` 生成新键，改为同一需求同一操作复用同键。成功清除；明确 4xx（校验/权限/冲突）也清除，避免修正后重试误报“同键不同内容”；网络中断与 5xx 保留键供重试幂等重放。
+- Skill（skills/xteam/scripts/team.py）：新增 `idempotent_write()`，`create` 与 `assign` 自动生成 request_key 并发送；超时/连接中断时用同一键重放一次，服务端幂等返回原结果不重复建单；两次均失败才输出 unconfirmed（含 request_key 供手动复用）。批量沿用 batch_key 不变。
+- 服务端（lib/workflow.ts）：publish 只要携带 request_key 即按（组织+操作者+kind+键）去重，不再要求引用需求（P0-02 已在第三轮打通，本轮补 Web/Skill 两端统一生成与复用）；兼容旧 drafts 表分配路径剥离 request_key 以免 create 校验拒绝。
+- 文档：SKILL.md 幂等参数与超时恢复条目、ARCHITECTURE「落地现状」与「派发请求键」两处同步为 Web/Skill 统一生成并复用。
+
+**P1-03 批量派发手动改需求编号不刷新字段**
+- app/page.tsx：批量派发表单重写为受控 `BatchBody` 组件，行内字段随「引用需求编号」变化按编号拉取当前版本快照并回填标题/项目/负责人/优先级/难度/工期/截止/目标/验收；增加/减少项按钮；未引用需求的行强制填全必填字段，避免沿用上一需求数据错派。
+
+**验证**　pnpm build 通过；后端集成 57/57；端口型 node 测试 32/32（skill-remote 新增 create、assign 超时同键重放 2 例）；cli-smoke 与 skill-contract 通过；文档链接/锚点全量校验 0 问题。
+
+**未验收项**　浏览器逐项点击与批量选择器真机交互（本机无 Playwright）、真实邮件、真实 Supabase 与跨设备联调。下一步：TL 复验后移索引。

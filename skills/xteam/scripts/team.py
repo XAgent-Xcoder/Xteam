@@ -236,6 +236,39 @@ def main(argv=None):
         except Unreachable:
             confirm(readback_path, extra)
 
+    # 带请求幂等键的写操作：生成键（正文/参数已有则复用）后发送；瞬时不可达
+    # 时用同一键重放一次，服务端按幂等返回原结果，避免超时重试产生重复任务
+    def idempotent_write(method, path, body, readback_path, extra=None):
+        body = dict(body or {})
+        key = body.get('request_key') or (time.strftime('%Y-%m-%d-%H%M%S')
+                                          + '-' + uuid.uuid4().hex[:8])
+        body['request_key'] = key
+        try:
+            return call(method, path, body)
+        except Unreachable as exc:
+            try:
+                result = call(method, path, body)
+                print('首次请求未收到回执，已用同一 request_key 幂等重放成功',
+                      file=sys.stderr)
+                return result
+            except Unreachable:
+                payload = {
+                    'unconfirmed': True,
+                    'readback': None,
+                    'request_key': key,
+                    'hint': '请求超时或连接中断，且用同一 request_key 重放仍未收到回执。'
+                            '请稍后手动回读确认；如需重试，请复用同一 request_key：'
+                            f'{key}',
+                }
+                try:
+                    payload['readback'] = readback(readback_path)
+                except SystemExit:
+                    payload['readback'] = None
+                payload.update(extra or {})
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                print('结果未确认：两次请求均未收到服务端回执', file=sys.stderr)
+                raise SystemExit(3)
+
     def stdin_object(required=True):
         text = sys.stdin.read().strip()
         if not text:
@@ -297,14 +330,14 @@ def main(argv=None):
                             '确认未创建才可重发，避免产生重复草稿'}))
     elif action == 'assign':
         ident = str(check_id(args.id))
-        emit(write('POST', f'/api/drafts/{ident}/assign', stdin_object(),
-                   f'/api/drafts/{ident}',
-                   {'hint': '请求超时或连接中断；请核对回读中 show-draft 的 task 字段'
-                            '确认是否已派发，已派发则勿再次派发'}))
+        emit(idempotent_write('POST', f'/api/drafts/{ident}/assign', stdin_object(),
+                              f'/api/drafts/{ident}',
+                              {'hint': '请求超时或连接中断；已用同一 request_key 重放仍未确认。'
+                                       '请核对回读中 show-draft 的 task 字段，已派发则勿再次派发'}))
     elif action == 'create':
-        emit(write('POST', '/api/tasks', stdin_object(), '/api/tasks',
-                   {'hint': '请求超时或连接中断；直接派发无幂等键，请比对回读任务列表'
-                            '确认是否已建单，确认未建单才可重发'}))
+        emit(idempotent_write('POST', '/api/tasks', stdin_object(), '/api/tasks',
+                              {'hint': '请求超时或连接中断；直接派发已带 request_key 幂等，'
+                                       '请比对回读任务列表确认；如需重试请复用同一 request_key'}))
     elif action in ('claim', 'progress'):
         ident = str(check_id(args.id))
         body = dict(version=args.version)

@@ -661,7 +661,6 @@ export default function Page() {
       questions: string[];
       draft: Partial<Spec>;
     } | null>(null),
-    [batchCount, setBatchCount] = useState(2),
     [attachs, setAttachs] = useState<Attachment[]>([]),
     [attachReq, setAttachReq] = useState<number | null>(null),
     [reqDetail, setReqDetail] = useState<Requirement | null>(null),
@@ -671,7 +670,9 @@ export default function Page() {
     org = useRef(""),
     dlgRef = useRef<HTMLDialogElement>(null),
     formCache = useRef<Record<string, Record<string, unknown>>>({}),
-    batchKey = useRef("");
+    batchKey = useRef(""),
+    // 直接派发/需求派发的请求幂等键：按操作维度缓存，首次生成、重试复用、成功后清除
+    opKeys = useRef<Record<string, string>>({});
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
@@ -1105,16 +1106,29 @@ export default function Page() {
       days: Number(f.days),
       due: f.due,
     };
-    const run = (url: string, payload: object, done: string, next: number) =>
+    const run = (
+      url: string,
+      payload: object,
+      done: string,
+      next: number,
+      clearKey?: string,
+    ) =>
       guarded(
         async () => {
           await request(url, payload);
+          if (clearKey) clearOpKey(clearKey);
           await refresh();
           close();
           toast(done);
           setPage(next);
         },
-        (er) => setFormError(message(er)),
+        (er) => {
+          // 明确的 4xx（校验/权限/冲突）不应带旧键重试，清除以免“同键不同内容”误报；
+          // 网络中断与 5xx 属瞬时故障，保留键供用户重试时复用（服务端幂等重放原结果）
+          if (clearKey && er instanceof ApiError && er.status < 500)
+            clearOpKey(clearKey);
+          setFormError(message(er));
+        },
       );
     if (save) {
       // 草稿：goal 必填，其余字段可选；只提交已填写字段
@@ -1151,11 +1165,14 @@ export default function Page() {
         setFormError("请填写标题、验收标准和截止日期");
         return;
       }
+      // 直接创建任务也带请求幂等键：网络异常后同一表单重试复用同键，服务端返回原任务
+      const scope = "create-task";
       void run(
         "/api/tasks",
-        fields,
+        { ...fields, request_key: opKey(scope) },
         `已派发给 ${nameOf(fields.assignee)}`,
         2,
+        scope,
       );
     }
   }
@@ -1187,6 +1204,18 @@ export default function Page() {
       () => close(),
     );
   }
+  // 同一业务操作的幂等键：首次生成并缓存，网络重试复用同一键，成功后调用
+  // clearOpKey 清除，避免下次全新操作误命中旧结果
+  function opKey(scope: string) {
+    if (!opKeys.current[scope])
+      opKeys.current[scope] = `ui-${scope}-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+    return opKeys.current[scope];
+  }
+  function clearOpKey(scope: string) {
+    delete opKeys.current[scope];
+  }
   function deleteDraft(draftId: number) {
     void guarded(
       async () => {
@@ -1203,10 +1232,12 @@ export default function Page() {
     payload: object,
     doneMsg: string,
     after?: () => void,
+    keyScope?: string,
   ) {
     void guarded(
       async () => {
         await request(url, payload);
+        if (keyScope) clearOpKey(keyScope);
         await refresh();
         setDialog(undefined);
         setFormError("");
@@ -1214,7 +1245,10 @@ export default function Page() {
         after?.();
       },
       (e) => {
-        // 版本冲突或服务端校验失败时保留已填内容，按服务端原因提示，刷新后重开
+        // 版本冲突或服务端校验失败时保留已填内容，按服务端原因提示，刷新后重开。
+        // 明确的 4xx 清除幂等键，避免用户修正后重试仍带旧键误报“同键不同内容”
+        if (keyScope && e instanceof ApiError && e.status < 500)
+          clearOpKey(keyScope);
         setFormError(message(e));
         if (e instanceof ApiError && e.status === 409) void refresh();
       },
@@ -1382,47 +1416,18 @@ export default function Page() {
     );
   }
 
-  function submitBatch(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
-      string,
-      string
-    >;
-    const count = Math.max(Number(f.count ?? "1"), 1);
-    const items: BatchItem[] = [];
-    for (let i = 0; i < count; i++) {
-      const project = f[`b_project_${i}`]?.trim();
-      const title = f[`b_title_${i}`]?.trim();
-      const req = f[`b_req_${i}`]?.trim();
-      if (!project && !title && !req) continue;
-      const item: BatchItem = {
-        ...(req ? { requirement: Number(req) } : {}),
-        ...(project ? { project } : {}),
-        ...(title ? { title } : {}),
-        ...(f[`b_deliverable_${i}`]?.trim() ? { deliverable: f[`b_deliverable_${i}`].trim() } : {}),
-        ...(f[`b_goal_${i}`]?.trim() ? { goal: f[`b_goal_${i}`].trim() } : {}),
-        ...(f[`b_acceptance_${i}`]?.trim()
-          ? { acceptance: f[`b_acceptance_${i}`].trim() }
-          : {}),
-        ...(f[`b_assignee_${i}`] ? { assignee: f[`b_assignee_${i}`] } : {}),
-        ...(f[`b_priority_${i}`]?.trim() ? { priority: f[`b_priority_${i}`].trim() } : {}),
-        ...(f[`b_difficulty_${i}`]?.trim() ? { difficulty: f[`b_difficulty_${i}`].trim() } : {}),
-        ...(f[`b_days_${i}`] !== undefined && f[`b_days_${i}`] !== "" ? { days: Number(f[`b_days_${i}`]) } : {}),
-        ...(f[`b_due_${i}`]?.trim() ? { due: f[`b_due_${i}`].trim() } : {}),
-      };
-      items.push(item);
-    }
-    if (!items.length) {
-      setFormError("请至少填写一项派发内容");
-      return;
-    }
-    // batch_key 由客户端生成并缓存在本次弹窗会话中：网络异常后重试复用同一键，
-    // 服务端按请求幂等安全的返回原结果，不会重复建单
+  // 批量派发的实际提交：batch_key 在本次弹窗会话内复用，重试幂等不重复建单
+  function submitBatchItems(items: BatchItem[]) {
     if (!batchKey.current) batchKey.current = `ui-${Date.now()}`;
-    void runReq("/api/batches", { batch_key: batchKey.current, items }, `已批量派发 ${items.length} 项`, () => {
-      batchKey.current = "";
-      go(2);
-    });
+    void runReq(
+      "/api/batches",
+      { batch_key: batchKey.current, items },
+      `已批量派发 ${items.length} 项`,
+      () => {
+        batchKey.current = "";
+        go(2);
+      },
+    );
   }
 
   function updateSettings(e: FormEvent<HTMLFormElement>) {
@@ -1568,13 +1573,16 @@ export default function Page() {
     if (f.project) payload.project = f.project;
     if (f.assignee) payload.assignee = f.assignee;
     if (f.deliverable?.trim()) payload.deliverable = f.deliverable.trim();
-    // 客户端幂等键：同一次派发重试复用同一键，服务端返回原任务不重复建单
-    payload.request_key = `ui-pub-${req.id}-${Date.now()}`;
+    // 客户端幂等键：同一需求的同一次派发重试复用同键，服务端返回原任务不重复建单；
+    // 成功后清除，下次全新派发生成新键（可按不同交付项再派发）
+    const scope = `publish-${req.id}`;
+    payload.request_key = opKey(scope);
     void runReq(
       `/api/requirements/${req.id}/publish`,
       payload,
       `已派发需求 #${req.id}（v${req.current}）`,
       () => go(2),
+      scope,
     );
   }
 
@@ -2939,6 +2947,269 @@ export default function Page() {
       </>
     );
   }
+  // 批量派发表单：切换「引用需求编号」时同步刷新该需求的标题/项目/负责人等字段，
+// 避免沿用上一需求的数据导致错派（P1-03）。行内字段可继续手动覆盖
+  function BatchBody({
+    initial,
+  }: {
+    initial?: Requirement;
+  }) {
+    type Row = {
+      reqId: string;
+      title: string;
+      deliverable: string;
+      project: string;
+      assignee: string;
+      priority: string;
+      difficulty: string;
+      days: string;
+      due: string;
+      goal: string;
+      acceptance: string;
+    };
+    const emptyRow = (r?: Requirement): Row => {
+      const s = r ? reqSpecOf(r) : {};
+      return {
+        reqId: r ? String(r.id) : "",
+        title: s.title ?? "",
+        deliverable: s.deliverable ?? "",
+        project: projectIdOf(s.project, s.projectId),
+        assignee: s.assignee ?? "",
+        priority: s.priority ?? "P1",
+        difficulty: s.difficulty ?? "中等",
+        days: String(s.days ?? 1),
+        due: s.due ?? "",
+        goal: s.goal ?? "",
+        acceptance: s.acceptance ?? "",
+      };
+    };
+    const [rows, setRows] = useState<Row[]>(() =>
+      initial ? [emptyRow(initial), emptyRow(initial)] : [emptyRow(), emptyRow()],
+    );
+    function patch(i: number, p: Partial<Row>) {
+      setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...p } : r)));
+    }
+    // 手动修改需求编号后，按编号拉取当前版本快照并回填该行（找不到则只清编号提示）
+    function loadRequirement(i: number, raw: string) {
+      patch(i, { reqId: raw });
+      const id = Number(raw);
+      if (!Number.isSafeInteger(id) || id <= 0) return;
+      const known = reqs.find((r) => r.id === id);
+      const apply = (r: Requirement) => patch(i, emptyRow(r));
+      if (known) {
+        // 列表项有 spec；若缺则按需拉详情
+        if (known.spec) {
+          apply(known);
+          return;
+        }
+        void request(`/api/requirements/${id}`)
+          .then((d) => apply(d as Requirement))
+          .catch(() => toast(`需求 #${id} 不可见或不存在`));
+      } else {
+        void request(`/api/requirements/${id}`)
+          .then((d) => apply(d as Requirement))
+          .catch(() => toast(`需求 #${id} 不可见或不存在`));
+      }
+    }
+    function submit() {
+      const items: BatchItem[] = [];
+      for (const r of rows) {
+        if (!r.reqId && !r.title) continue;
+        if (!r.reqId && (!r.goal || !r.acceptance || !r.due)) {
+          setFormError("未引用需求的行必须填写标题、业务目标、验收标准与截止日期");
+          return;
+        }
+        items.push({
+          ...(r.reqId ? { requirement: Number(r.reqId) } : {}),
+          ...(r.project ? { project: r.project } : {}),
+          ...(r.title ? { title: r.title } : {}),
+          ...(r.deliverable ? { deliverable: r.deliverable } : {}),
+          ...(r.goal ? { goal: r.goal } : {}),
+          ...(r.acceptance ? { acceptance: r.acceptance } : {}),
+          ...(r.assignee ? { assignee: r.assignee } : {}),
+          ...(r.priority ? { priority: r.priority } : {}),
+          ...(r.difficulty ? { difficulty: r.difficulty } : {}),
+          ...(r.days !== "" ? { days: Number(r.days) } : {}),
+          ...(r.due ? { due: r.due } : {}),
+        });
+      }
+      if (!items.length) {
+        setFormError("请至少填写一项派发内容");
+        return;
+      }
+      setFormError("");
+      submitBatchItems(items);
+    }
+    const devs = users.filter((u) => u.roles.includes("dev"));
+    return (
+      <>
+        <p style={{ margin: "0 0 12px" }}>
+          每项可引用一条需求（取其当前版本），或直接给全量字段；切换需求编号会同步刷新标题、项目与负责人。assignee 留空由项目默认负责人解析。任一项无效整批拒绝。
+        </p>
+        <div className="row" style={{ gap: 8 }}>
+          <button
+            className="btn"
+            type="button"
+            onClick={() => setRows((rs) => [...rs, emptyRow()])}
+          >
+            <Icon name="plus" /> 增加一项
+          </button>
+          {rows.length > 1 && (
+            <button
+              className="btn"
+              type="button"
+              onClick={() => setRows((rs) => rs.slice(0, -1))}
+            >
+              <Icon name="x" /> 减少一项
+            </button>
+          )}
+        </div>
+        {rows.map((r, i) => (
+          <div className="batchitem" key={i}>
+            <small className="batchno">第 {i + 1} 项</small>
+            <div className="grid">
+              <label>
+                引用需求编号（可选）
+                <input
+                  name={`b_req_${i}`}
+                  value={r.reqId}
+                  placeholder="留空则用下方字段"
+                  onChange={(e) => loadRequirement(i, e.target.value)}
+                />
+              </label>
+              <label>
+                标题
+                <input
+                  name={`b_title_${i}`}
+                  value={r.title}
+                  onChange={(e) => patch(i, { title: e.target.value })}
+                />
+              </label>
+              <label>
+                交付项（同一需求版本可拆多项，去重按此区分）
+                <input
+                  name={`b_deliverable_${i}`}
+                  value={r.deliverable}
+                  placeholder="如 Android 登录回跳；留空取标题"
+                  onChange={(e) => patch(i, { deliverable: e.target.value })}
+                />
+              </label>
+              <label>
+                所属项目
+                <select
+                  name={`b_project_${i}`}
+                  value={r.project}
+                  onChange={(e) => patch(i, { project: e.target.value })}
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                负责人（可留空取默认）
+                <select
+                  name={`b_assignee_${i}`}
+                  value={r.assignee}
+                  onChange={(e) => patch(i, { assignee: e.target.value })}
+                >
+                  <option value="">项目默认负责人</option>
+                  {devs.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                优先级
+                <select
+                  name={`b_priority_${i}`}
+                  value={r.priority}
+                  onChange={(e) => patch(i, { priority: e.target.value })}
+                >
+                  {["P0", "P1", "P2", "P3"].map((v) => (
+                    <option key={v}>{v}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                难度
+                <select
+                  name={`b_difficulty_${i}`}
+                  value={r.difficulty}
+                  onChange={(e) => patch(i, { difficulty: e.target.value })}
+                >
+                  {["简单", "中等", "复杂", "高复杂"].map((v) => (
+                    <option key={v}>{v}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                预计工期
+                <select
+                  name={`b_days_${i}`}
+                  value={r.days}
+                  onChange={(e) => patch(i, { days: e.target.value })}
+                >
+                  {[0, 1, 2, 3].map((v) => (
+                    <option key={v} value={v}>
+                      T+{v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                截止日期
+                <input
+                  type="date"
+                  name={`b_due_${i}`}
+                  value={r.due}
+                  onChange={(e) => patch(i, { due: e.target.value })}
+                />
+              </label>
+            </div>
+            <label>
+              业务目标（引用需求时可留空取快照）
+              <textarea
+                name={`b_goal_${i}`}
+                value={r.goal}
+                onChange={(e) => patch(i, { goal: e.target.value })}
+              />
+            </label>
+            <label>
+              验收标准（引用需求时可留空取快照）
+              <textarea
+                name={`b_acceptance_${i}`}
+                value={r.acceptance}
+                onChange={(e) => patch(i, { acceptance: e.target.value })}
+              />
+            </label>
+          </div>
+        ))}
+        {formError && (
+          <small className="danger" role="alert">
+            {formError}
+          </small>
+        )}
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="btn" type="button" onClick={close}>
+            关闭
+          </button>
+          <button
+            className="btn primary"
+            type="button"
+            disabled={busy}
+            onClick={submit}
+          >
+            派发 {rows.length} 项 <Icon name="arrow" />
+          </button>
+        </div>
+      </>
+    );
+  }
   function SearchBody() {
     const [q, setQ] = useState("");
     const query = q.trim().toLowerCase();
@@ -3948,148 +4219,11 @@ export default function Page() {
           ),
         };
       case "batch": {
-        const count = batchCount;
         return {
           label: "批量派发",
           title: "批量派发需求",
           side: true,
-          body: (
-            <>
-              <p style={{ margin: "0 0 12px" }}>
-                每项可引用一条需求（取其当前版本），或直接给全量字段；assignee 可省略，由项目默认负责人解析。任一项无效整批拒绝。
-              </p>
-              <div className="row" style={{ gap: 8 }}>
-                <label>
-                  项数
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
-                    value={count}
-                    onChange={(e) =>
-                      setBatchCount(
-                        Math.min(100, Math.max(1, Number(e.target.value) || 1)),
-                      )
-                    }
-                    style={{ width: 80 }}
-                  />
-                </label>
-              </div>
-              <form id="bform" onSubmit={(e) => submitBatch(e)}>
-                {Array.from({ length: count }, (_, i) => (
-                  <div className="batchitem" key={i}>
-                    <small className="batchno">第 {i + 1} 项</small>
-                    <div className="grid">
-                      <label>
-                        引用需求编号（可选）
-                        <input
-                          name={`b_req_${i}`}
-                          placeholder="留空则用下方字段"
-                          defaultValue={d.reqs?.[i]?.id ? String(d.reqs[i].id) : ""}
-                        />
-                      </label>
-                      <label>
-                        标题
-                        <input name={`b_title_${i}`} defaultValue={d.reqs?.[i]?.spec.title ?? ""} />
-                      </label>
-                      <label>
-                        交付项（同一需求版本可拆多项，去重按此区分）
-                        <input
-                          name={`b_deliverable_${i}`}
-                          placeholder="如 Android 登录回跳；留空取标题"
-                          defaultValue={d.reqs?.[i]?.spec.deliverable ?? ""}
-                        />
-                      </label>
-                      <label>
-                        所属项目
-                        <select name={`b_project_${i}`} defaultValue={projectIdOf(d.reqs?.[i]?.spec.project, d.reqs?.[i]?.spec.projectId)}>
-                          {projects.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <label>
-                        负责人（可留空取默认）
-                        <select name={`b_assignee_${i}`} defaultValue={d.reqs?.[i]?.spec.assignee ?? ""}>
-                          <option value="">项目默认负责人</option>
-                          {users
-                            .filter((u) => u.roles.includes("dev"))
-                            .map((u) => (
-                              <option key={u.id} value={u.id}>
-                                {u.name}
-                              </option>
-                            ))}
-                        </select>
-                      </label>
-                      <label>
-                        优先级
-                        <select name={`b_priority_${i}`} defaultValue={d.reqs?.[i]?.spec.priority ?? "P1"}>
-                          {["P0", "P1", "P2", "P3"].map((v) => (
-                            <option key={v}>{v}</option>
-                          ))}
-                        </select>
-                      </label>
-                      <label>
-                        难度
-                        <select
-                          name={`b_difficulty_${i}`}
-                          defaultValue={d.reqs?.[i]?.spec.difficulty ?? "中等"}
-                        >
-                          {["简单", "中等", "复杂", "高复杂"].map((v) => (
-                            <option key={v}>{v}</option>
-                          ))}
-                        </select>
-                      </label>
-                      <label>
-                        预计工期
-                        <select name={`b_days_${i}`} defaultValue={String(d.reqs?.[i]?.spec.days ?? 1)}>
-                          {[0, 1, 2, 3].map((v) => (
-                            <option key={v} value={v}>
-                              T+{v}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <label>
-                        截止日期
-                        <input type="date" name={`b_due_${i}`} defaultValue={d.reqs?.[i]?.spec.due ?? ""} />
-                      </label>
-                    </div>
-                    <label>
-                      业务目标（引用需求时可留空取快照）
-                      <textarea name={`b_goal_${i}`} defaultValue={d.reqs?.[i]?.spec.goal ?? ""} />
-                    </label>
-                    <label>
-                      验收标准（引用需求时可留空取快照）
-                      <textarea name={`b_acceptance_${i}`} defaultValue={d.reqs?.[i]?.spec.acceptance ?? ""} />
-                    </label>
-                  </div>
-                ))}
-                {formError && (
-                  <small className="danger" role="alert">
-                    {formError}
-                  </small>
-                )}
-              </form>
-            </>
-          ),
-          footer: (
-            <>
-              <button className="btn" onClick={close}>
-                关闭
-              </button>
-              <button
-                className="btn primary"
-                type="submit"
-                form="bform"
-                disabled={busy}
-              >
-                派发 {count} 项
-              </button>
-            </>
-          ),
+          body: <BatchBody initial={d.reqs?.[0]} />,
         };
       }
       case "req": {

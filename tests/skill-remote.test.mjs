@@ -163,6 +163,62 @@ test('batches 命令参数组装与 batch_key 传递', async () => {
   }
 });
 
+test('create 超时后用同一 request_key 幂等重放，避免重复建单', async () => {
+  let count = 0;
+  const keys = [];
+  const { server, port } = await startServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      count += 1;
+      keys.push(JSON.parse(raw).request_key);
+      if (count === 1) return; // 首次挂起，模拟超时
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: 7 }));
+    });
+  });
+  try {
+    const r = await runCli(['create'],
+      { XTEAM_BASE_URL: `http://127.0.0.1:${port}`, XTEAM_TIMEOUT: '1' },
+      JSON.stringify({ title: '登录', goal: 'g', acceptance: 'a', project: '移动端', assignee: 'lin', priority: 'P1', difficulty: '中等', days: 1, due: '2027-01-01' }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).id, 7);
+    assert.equal(keys.length, 2);
+    assert.ok(keys[0], '应自动生成 request_key');
+    assert.equal(keys[0], keys[1], '重放须复用同一 request_key');
+    assert.match(r.stderr, /幂等重放/);
+  } finally {
+    stopServer(server);
+  }
+});
+
+test('assign 携带自动生成的 request_key 且重放复用同键', async () => {
+  let count = 0;
+  const keys = [];
+  const { server, port } = await startServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      count += 1;
+      keys.push(JSON.parse(raw).request_key);
+      if (count === 1) return;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: 3 }));
+    });
+  });
+  try {
+    const r = await runCli(['assign', '5'],
+      { XTEAM_BASE_URL: `http://127.0.0.1:${port}`, XTEAM_TIMEOUT: '1' },
+      JSON.stringify({ title: '登录', goal: 'g', acceptance: 'a', project: '移动端', assignee: 'lin', priority: 'P1', difficulty: '中等', days: 1, due: '2027-01-01' }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(keys.length, 2);
+    assert.ok(keys[0]);
+    assert.equal(keys[0], keys[1]);
+  } finally {
+    stopServer(server);
+  }
+});
+
 test('batches 超时后用同一 batch_key 幂等重放', async () => {
   let count = 0;
   const keys = [];

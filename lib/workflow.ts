@@ -796,7 +796,10 @@ export function dispatch(
             ).spec,
           ),
         );
-        return publish({ ...spec, ...create.partial().parse(body) }, id);
+        // 旧 drafts 表兼容路径：request_key 不进入 create 校验（不属于任务字段）
+        const legacyBody = { ...(body as Record<string, unknown>) };
+        delete legacyBody.request_key;
+        return publish({ ...spec, ...create.partial().parse(legacyBody) }, id);
       }
       // 读取单条草稿（GET /{id}）：作者名下任意阶段（派发后仍可回读，task 指向已建任务）
       if (reqRowAny && method === "GET" && path.length === 2) {
