@@ -24,6 +24,8 @@
 
 - 2026-12-15　负责人待认领　基线 0.1　确认项目及父目录均无仓库后在项目根执行 git init（初始分支 main）。.gitignore 覆盖 node_modules/.next/.local/.env*/__pycache__，check-ignore 对 keys.json、.env.local、node_modules、.next 四项全部命中。按规范未执行任何提交或推送，首次提交由团队自行决定。
 
+- 2026-12-15　负责人：Joseph 主会话（Joseph 授权提交）　基线 0.1　执行首次提交：暂存前核验 git check-ignore 对 .local/keys.json、.env.local、node_modules、.next 四项全部命中，暂存内容扫描无令牌/密钥（无 64 位十六进制与 xt_ 明文）；仅暂存源码目录与配置（.gitignore/AGENTS.md/README.md/app/docs/init.mjs/lib/next-env.d.ts/package.json/pnpm-lock.yaml/skills/tests/tsconfig.json 共 58 文件），未使用 git add -A。提交 53b4ca3「feat: Xteam 0.1 基线——团队任务派发与验收原型」。未推送（按规范推送由 TL 决定）。工作区提交后干净。
+
 ## XT-003
 
 **开发入口与交接**　可独立开始。
@@ -278,3 +280,4 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 - 2026-12-15　主会话统一验证　pnpm test 65/65（58 基线 + 7 新增/改写用例）、pnpm build、CLI 冒烟（3100 空闲）全部通过；六个缺陷的索引未移入 DONE，待 TL 复验后处理。T+N 语义决策依据见 [ADR-004](adr/README.md#adr-004-方案评审门槛按预计工期判断)。
 
 - 2026-12-15　文档同步（主会话）　README.md「组织规则开关（T+N）」与 docs/ARCHITECTURE.md「技术方案评审与组织开关」原仍写旧语义「派发距今满 N 天」，已按 ADR-004 改为按任务快照预计工期 days≥N 判断，并补充「同一需求版本仅可派发一项任务」约束；docs/DONE.md XT-205 行为历史验收证据，保留原样，由 ADR-004 承接变更。文档链接与锚点经脚本全量校验通过（含相对路径与 adr）。
+

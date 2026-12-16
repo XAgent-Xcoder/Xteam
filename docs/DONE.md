@@ -3,7 +3,7 @@
 ## 0 · 工程准备
 
 - [x] [XT-001](TASKS.md#xt-001) 统一 pnpm · 2026-12-15。pnpm 10.33.2 固定于 packageManager 字段；锁文件导入并保留 74 个依赖版本；副本完成冻结安装、test、build、CLI 冒烟，正式目录复跑 test/build 通过；package-lock.json 移除（备份 /tmp/xteam-xt001-backup）。冷缓存冻结安装未在干净机器复核。
-- [x] [XT-002](TASKS.md#xt-002) Git 基线 · 2026-12-15。确认项目及父目录无仓库后在根目录 git init（main 分支）；git check-ignore 验收命中 .local/keys.json、.env.local、node_modules、.next。未执行提交或推送。
+- [x] [XT-002](TASKS.md#xt-002) Git 基线 · 2026-12-15。确认项目及父目录无仓库后在根目录 git init（main 分支）；git check-ignore 验收命中 .local/keys.json、.env.local、node_modules、.next。首次提交 53b4ca3（58 文件，暂存前扫描无密钥，未推送）。
 - [x] [XT-003](TASKS.md#xt-003) 开发入口与交接 · 2026-12-15。新会话视角验收接手路径通过；60 条 markdown 链接与锚点全部有效，旧编号映射目标齐全。无文档修复。
 - [x] [XT-004](TASKS.md#xt-004) 需求与契约复核 · 2026-12-15。以登录回跳为例走查草稿→派发→返工→验收完成；现有与目标能力、工期/迁移/通知确认点及未定事项清单已记入 TASKS.md XT-004 交接行，另发现 4 处文档矛盾点待 TL 裁决。
 
