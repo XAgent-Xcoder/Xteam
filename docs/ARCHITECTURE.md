@@ -27,6 +27,7 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 ## 个人令牌
 
 个人令牌供脚本与 Agent 长期代表本人调用 API。lib/store.ts 新增 personal_tokens 表（id、member、org、hash=SHA-256 摘要、purpose 用途标记、prefix 掩码前缀、issued/expires、revoked），lib/auth.ts 的 handleTokens 提供三个服务端接口：POST /api/tokens 签发（已登录成员即可，purpose 可选 64 字符内标记，expires_in 60 秒至 30 天，默认 30 天）、GET /api/tokens 列表（只含前缀掩码与元数据，不含摘要与明文）、POST /api/tokens/revoke 撤销（仅限本人令牌）。明文只在签发响应出现一次，服务端库表、日志、错误与列表都不含明文。认证链上 Bearer 先按摘要匹配 personal_tokens（lib/identity.ts 的 tokenIdentity，数据库文件不存在时跳过以保持缺配置 401 语义），命中后校验未撤销、未过期，再重查该成员在签发组织的 membership 当前角色与状态；未命中回落 Supabase 会话验证或演示凭据。令牌不携带角色声明，签发与撤销请求经 Zod strict 校验拒绝未知字段（含 roles），角色只来自服务端 membership，移除成员后其全部令牌立即失效。
+邮箱注册准入（XT-107，设计已定稿，代码待开发）：公开注册页（名字 + 邮箱）建一条 status=pending 的 membership 并发待审通知；通知双轨——未配置 SMTP 时本地模拟（一次性链接直接显示在回执与「我的凭据」页），配置 .local/smtp.json（gitignore）后走 nodemailer 真实投递，nodemailer 为该功能唯一新增依赖。TL 批准一律默认 dev（角色调整仍走 XT-103），拒绝标记 removed 不物理删除；同一邮箱已有待审记录时重复注册 409。批准后发一次性设置密码链接：crypto.scrypt 哈希入库，24 小时过期、用后即焚、重复申请作废旧链接。登录页双轨并行：邮箱 + 密码 或 keys.json 静态令牌，回退语义不变；错误密码与未批准/已拒绝邮箱的登录尝试 401/403 且不泄露该邮箱是否存在。忘记密码复用同款一次性链接，设新密码使旧密码立即失效。申领个人 API key 复用现有 personal_tokens 通道，平台操作（Skill 的 XTEAM_TOKEN 与 Web Bearer）统一携带该 key。
 
 ## 项目与默认负责人
 
