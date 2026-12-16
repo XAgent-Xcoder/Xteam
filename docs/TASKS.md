@@ -394,3 +394,27 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 - 文档全量链接/锚点校验 0 问题。
 
 **未验收项**　浏览器逐项点击与批量选择器真机交互（本机无 Playwright）；真实邮件、Supabase、跨设备联调。下一步：TL 复验后移索引。
+
+## 第六轮 · 需求归属项目与 TL 初审（2026-12-16）
+
+**决策落地：A 方案项目归属 + TL 一人两关**　已 commit（c3634ed），未 push。
+
+- 2026-12-16　负责人：主会话（Joseph 授权）　基线 0.1（6e2f0f4）　决策依据：Joseph 拍板「需求必须写明所属项目，未命中即新建」「TL 拥有全部任务权限，初审与验收可同一人完成」
+
+**需求归属项目（断点一 A 方案）**
+- lib/workflow.ts：需求与草稿创建改为 goal + project 双必填（draftSchema）；新增 ensureProject（名称命中已有项目即归属，未命中以该名新建项目、owner 留空，派发时必须显式指定负责人、不猜测）；projectId 作为派生字段写入需求版本快照。publish 与批量派发解析快照时剥离 projectId，避免污染 create 严格校验。标准化（XT-301）缺项目不落库、转提问（created:false），与缺 goal 同等对待。
+- 模板（templateCreate）仍可只给 name + goal，创建需求时由 TL 指定项目——模板是可复用骨架，不绑死归属。
+- app/page.tsx：需求表单「所属项目」由下拉改为可输入 + datalist（已有项目名可直接选，新项目名可直接填），草稿保存缺项目即 400。
+
+**初审权限开放给 TL（断点二）**
+- lib/workflow.ts：allowed 表 pass/fail 角色改为 [review, tl] 双角色，权限判定只在服务端（先角色、再本人交付）；撤销「初审与最终验收不能由同一人完成」规则——同一人可完成初审与验收（TL 为最终把关人），自审约束只剩「不能审核或验收本人交付」。
+- skills/xteam/scripts/team.py：新增 pass/fail 命令（id + version + note + 可选 --submission），与 accept/reject 同路径，客户端不传角色、不推断权限。
+- app/page.tsx：TL 任务操作在验收中且未通过初审时提供 pass/fail/reject（此前只有 reject）。
+- 文档：PRD 角色表与验收行、XTEAM-CONTRACT 审核行、ARCHITECTURE 需求版本化与逐轮提交章节同步；Skill SKILL.md 与 references/api.md 同步。
+
+**验证**
+- pnpm build 通过；后端集成 93/93（lifecycle 新增 2 例：项目归属命中/未命中/缺项目 400、双角色初审与验收及开发者无初审入口；submission 既有断言随规则撤销更正）。
+- 多身份 Skill 试点（真实 3100 服务，tl/lin/chen/review 各自令牌，全 Skill 命令驱动）：5 场景 18 项断言全过——需求归属三态（新建/命中/缺项目 400）、新项目派发不猜负责人、TL 一人完成初审 + 验收、review 初审打回返工后通过 + TL 验收、开发者越权初审 403、本人交付自审自验收 403。试点为编排进程按令牌驱动，非 4 个独立 Agent 实例并行。
+- cli-smoke 与 skill-contract 通过（fixture 已补 project）。
+
+**未验收项**　浏览器真机走查（本机无 Playwright）、真实邮件、真实 Supabase、跨设备与多 Agent 联调。下一步：TL 复验后移索引。
