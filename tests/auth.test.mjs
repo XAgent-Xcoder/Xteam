@@ -165,7 +165,7 @@ test("Supabase 会话取人、过期拒绝、退出失效、未加入组织及�
     url: "https://test.supabase.co",
     anonKey: "anon-key",
   });
-  const out = handleAuth(
+  const out = await handleAuth(
     ["auth", "logout"],
     new Request("https://x/api/auth/logout", {
       method: "POST",
@@ -176,7 +176,7 @@ test("Supabase 会话取人、过期拒绝、退出失效、未加入组织及�
   assert.throws(() => dispatch(["tasks"], "GET", bobToken, null), {
     status: 401,
   });
-  assert.throws(
+  await assert.rejects(
     () =>
       handleAuth(
         ["auth", "unknown"],

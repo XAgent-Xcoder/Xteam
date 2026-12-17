@@ -191,6 +191,16 @@ type Token = {
   expires: number;
   revoked: number;
 };
+// XT-107：本地模拟收件箱条目，字段与 lib/mailer.ts 的 readSimulatedInbox 返回一致
+type OutboxItem = {
+  id: number;
+  org: string;
+  recipient: string;
+  subject: string;
+  body: string;
+  status: string;
+  created: string;
+};
 type AgentReviewItem = {
   acceptance: string;
   verdict: "covered" | "unverifiable";
@@ -613,6 +623,147 @@ class ApiError extends Error {
   }
 }
 
+// XT-107 准入页卡片：set-password（消费一次性链接设密码）、register（申请加入）、
+// forgot（忘记密码）。token 为空表示链接未携带（让用户确认来源），提交由父级回调处理。
+function AuthCard({
+  page,
+  busy,
+  err,
+  token,
+  newPass,
+  regName,
+  regEmail,
+  forgotEmail,
+  onNewPass,
+  onRegName,
+  onRegEmail,
+  onForgotEmail,
+  onSetPassword,
+  onRegister,
+  onForgot,
+  back,
+}: {
+  page: "set-password" | "register" | "forgot";
+  busy: boolean;
+  err: string;
+  token: string;
+  newPass: string;
+  regName: string;
+  regEmail: string;
+  forgotEmail: string;
+  onNewPass: (v: string) => void;
+  onRegName: (v: string) => void;
+  onRegEmail: (v: string) => void;
+  onForgotEmail: (v: string) => void;
+  onSetPassword: () => void;
+  onRegister: () => void;
+  onForgot: () => void;
+  back: React.ReactNode;
+}) {
+  const title =
+    page === "set-password"
+      ? "设置登录密码"
+      : page === "register"
+        ? "申请加入团队"
+        : "找回密码";
+  return (
+    <form
+      className="card"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (page === "set-password") onSetPassword();
+        else if (page === "register") onRegister();
+        else onForgot();
+      }}
+    >
+      <small>XTEAM / 准入</small>
+      <h1>{title}</h1>
+      {err && (
+        <small className="danger" role="alert">
+          {err}
+        </small>
+      )}
+      {page === "set-password" && (
+        <>
+          {!token && (
+            <p className="hint">
+              未从链接读到设置凭据。请确认你打开的是 TL 批准后的那封邮件里的链接；本地演示可在已登录工作台「凭据」里查看模拟收件箱。
+            </p>
+          )}
+          <label>
+            新密码
+            <input
+              type="password"
+              required
+              minLength={8}
+              data-autofocus
+              value={newPass}
+              onChange={(e) => onNewPass(e.target.value)}
+              placeholder="至少 8 位"
+              autoComplete="new-password"
+            />
+          </label>
+          <button disabled={busy || !token} className="btn primary">
+            设置密码 →
+          </button>
+        </>
+      )}
+      {page === "register" && (
+        <>
+          <label>
+            姓名
+            <input
+              type="text"
+              required
+              data-autofocus
+              value={regName}
+              onChange={(e) => onRegName(e.target.value)}
+              placeholder="你的名字"
+            />
+          </label>
+          <label>
+            邮箱
+            <input
+              type="email"
+              required
+              value={regEmail}
+              onChange={(e) => onRegEmail(e.target.value)}
+              placeholder="you@example.com"
+              autoComplete="email"
+            />
+          </label>
+          <p className="hint">提交后由团队 TL 审核，通过后你会收到设密邮件。</p>
+          <button disabled={busy} className="btn primary">
+            提交申请 →
+          </button>
+        </>
+      )}
+      {page === "forgot" && (
+        <>
+          <label>
+            邮箱
+            <input
+              type="email"
+              required
+              data-autofocus
+              value={forgotEmail}
+              onChange={(e) => onForgotEmail(e.target.value)}
+              placeholder="登录邮箱"
+            />
+          </label>
+          <p className="hint">
+            如该邮箱已激活，会收到重置邮件；本地演示可在「凭据」查看模拟收件箱。
+          </p>
+          <button disabled={busy} className="btn primary">
+            发送重置邮件 →
+          </button>
+        </>
+      )}
+      <div className="row authlinks">{back}</div>
+    </form>
+  );
+}
+
 type Lane = TaskView & { lane: number };
 
 export default function Page() {
@@ -644,6 +795,8 @@ export default function Page() {
     [notifRows, setNotifRows] = useState<NotifyRow[]>([]),
     [report, setReport] = useState<DailyReport | null>(null),
     [tokens, setTokens] = useState<Token[]>([]),
+    // XT-107：本地模拟收件箱（无 SMTP 时邮件+链接落库），在「个人令牌」里供 TL 查看
+    [outbox, setOutbox] = useState<OutboxItem[]>([]),
     [planResult, setPlanResult] = useState<{
       reqId: number;
       candidates: {
@@ -666,6 +819,22 @@ export default function Page() {
     [attachs, setAttachs] = useState<Attachment[]>([]),
     [attachReq, setAttachReq] = useState<number | null>(null),
     [reqDetail, setReqDetail] = useState<Requirement | null>(null),
+    // XT-107：邮箱登录相关。authView 切换令牌/邮箱两种登录方式；
+    // emailAuth 标记当前是邮箱会话（HttpOnly Cookie 登录态），key 此时为空。
+    [authView, setAuthView] = useState<"token" | "email">("token"),
+    [email, setEmail] = useState(""),
+    [password, setPassword] = useState(""),
+    [emailAuth, setEmailAuth] = useState(false),
+    // hash 路由承载的准入页：set-password（设密/重置）、register（申请）、
+    // forgot（忘记密码）。setPassToken 是邮件里的一次性链接 token。
+    [authPage, setAuthPage] = useState<
+      "none" | "set-password" | "register" | "forgot"
+    >("none"),
+    [setPassToken, setSetPassToken] = useState(""),
+    [regName, setRegName] = useState(""),
+    [regEmail, setRegEmail] = useState(""),
+    [forgotEmail, setForgotEmail] = useState(""),
+    [newPass, setNewPass] = useState(""),
     [mode, setMode] = useState<AuthConfig["mode"] | null>(null);
   const supabase = useRef<SupabaseClient | null>(null),
     loaded = useRef(""),
@@ -697,6 +866,7 @@ export default function Page() {
     setNotifRows([]);
     setReport(null);
     setTokens([]);
+    setOutbox([]);
     setLoadError(undefined);
     setDialog(undefined);
     setFormError("");
@@ -909,6 +1079,12 @@ export default function Page() {
       request("/api/tokens")
         .then((t) => setTokens((t as { tokens: Token[] }).tokens))
         .catch(() => setTokens([])),
+      // XT-107：模拟收件箱仅 TL 可读；非 TL 403 时静默清空（页面隐藏该区块）
+      isTl
+        ? request("/api/outbox")
+            .then((o) => setOutbox(o as OutboxItem[]))
+            .catch(() => setOutbox([]))
+        : Promise.resolve(setOutbox([])),
     ]);
     return next;
   }
@@ -1693,6 +1869,44 @@ export default function Page() {
     };
   }, []);
 
+  // XT-107：hash 路由承载准入页（设密/申请/找回）。邮件链接指向
+  // #/set-password?token=，打开即进设密页；手动改 hash 也同步切换。
+  useEffect(() => {
+    syncAuthPage();
+    window.addEventListener("hashchange", syncAuthPage);
+    return () => window.removeEventListener("hashchange", syncAuthPage);
+  }, []);
+
+  // XT-107：刷新页面后恢复邮箱登录会话。HttpOnly Cookie 自动随请求发送，
+  // 前端只需标记"我是邮箱登录态"并重新拉数据即可。用 sessionStorage 持久化
+  // 这个标记（隐私模式不可用时忽略）。
+  useEffect(() => {
+    if (mode !== "local" || board) return;
+    let restored = false;
+    try {
+      restored = sessionStorage.getItem("xteam.emailAuth") === "1";
+    } catch {
+      restored = false;
+    }
+    if (!restored) return;
+    setEmailAuth(true);
+    void guarded(() => refresh(), (e) => {
+      // 会话已失效（被退出、被撤销、被移除）：清除标记，回到登录页
+      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+        try {
+          sessionStorage.removeItem("xteam.emailAuth");
+        } catch {
+          /* 隐私模式忽略 */
+        }
+        setEmailAuth(false);
+        setLoadError(undefined);
+        error(message(e));
+      } else {
+        setLoadError(loadFailure(e));
+      }
+    });
+  }, [mode, board]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -1731,7 +1945,22 @@ export default function Page() {
     }
   }
   async function logout() {
-    if (mode !== "supabase") {
+    // XT-107：邮箱登录态（HttpOnly Cookie）与静态令牌态都先调服务端注销，
+    // 后者会撤销会话，让旧 Cookie 立即失效；本地只清前端标记后刷新
+    const wasLocal = mode !== "supabase";
+    if (wasLocal) {
+      try {
+        await fetch("/api/auth/logout", { method: "POST" });
+      } catch {
+        // 忽略网络错误，本地会话仍需清理
+      }
+      setEmailAuth(false);
+      setPassword("");
+      try {
+        sessionStorage.removeItem("xteam.emailAuth");
+      } catch {
+        /* 隐私模式忽略 */
+      }
       location.reload();
       return;
     }
@@ -1750,6 +1979,104 @@ export default function Page() {
     setKey("");
     resetAll();
     setBusy(false);
+  }
+  // XT-107：邮箱 + 密码登录。同源 POST，Better Auth 下发 HttpOnly 会话 Cookie，
+  // 前端不存 token（key 保持空），后续 fetch 自动带 Cookie，服务端据此识别身份。
+  // 成功与否只以服务端 200 / 401 为准，不依赖 set-cookie 头是否可读。
+  async function emailLogin() {
+    setBusy(true);
+    error("");
+    const res = await fetch("/api/auth/core/sign-in/email", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: email.trim(), password }),
+    });
+    setBusy(false);
+    if (!res.ok) {
+      // 401 即凭证无效；Better Auth 返回英文文案，这里不采用，统一中文
+      error(res.status === 401 ? "邮箱或密码不正确" : "登录失败，请稍后重试");
+      return;
+    }
+    setEmailAuth(true);
+    setPassword("");
+    try {
+      sessionStorage.setItem("xteam.emailAuth", "1");
+    } catch {
+      /* 隐私模式忽略 */
+    }
+    resetAll();
+    void guarded(() => refresh(), (e) => setLoadError(loadFailure(e)));
+  }
+  // XT-107：消费一次性链接设密码（首次设密或重置）。token 来自邮件链接
+  // #/set-password?token=，成功后进入登录视图。
+  async function submitSetPassword() {
+    setBusy(true);
+    error("");
+    const res = await fetch("/api/set-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: setPassToken, password: newPass }),
+    });
+    const body = await res.json().catch(() => null);
+    setBusy(false);
+    if (!res.ok) {
+      error(body?.error || "设置密码失败");
+      return;
+    }
+    toast("密码已设置，请登录");
+    setAuthPage("none");
+    setNewPass("");
+    setAuthView("email");
+  }
+  // XT-107：提交申请加入。成功后停留本页提示等待审批，不跳转。
+  async function submitRegister() {
+    setBusy(true);
+    error("");
+    const res = await fetch("/api/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: regName.trim(), email: regEmail.trim() }),
+    });
+    const body = await res.json().catch(() => null);
+    setBusy(false);
+    if (!res.ok) {
+      error(body?.error || "提交申请失败");
+      return;
+    }
+    toast(body?.accepted ? "申请已提交，等待 TL 审核" : (body as {reason?:string})?.reason || "申请已处理");
+    setRegName("");
+    setRegEmail("");
+  }
+  // XT-107：忘记密码。无论邮箱是否存在都返回 ok:true（不泄露），
+  // 已激活成员会收到重置邮件，本地模拟时链接可在工作台「我的凭据」查。
+  async function submitForgot() {
+    setBusy(true);
+    error("");
+    const res = await fetch("/api/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: forgotEmail.trim() }),
+    });
+    setBusy(false);
+    if (res.ok) toast("如该邮箱已激活，重置邮件已发送");
+    else error("发送失败，请稍后重试");
+  }
+  // XT-107：监听 hash 路由切换。#/set-password?token= 进设密页，
+  // #/register 进申请页，#/forgot 进找回页，空 hash 回登录。
+  function syncAuthPage() {
+    const hash = location.hash.replace(/^#\/?/, "");
+    const [name, query] = hash.split("?");
+    if (name === "set-password") {
+      const token = new URLSearchParams(query).get("token") ?? "";
+      setSetPassToken(token);
+      setAuthPage("set-password");
+    } else if (name === "register") {
+      setAuthPage("register");
+    } else if (name === "forgot") {
+      setAuthPage("forgot");
+    } else {
+      setAuthPage("none");
+    }
   }
   function openInbox() {
     setDialog({ kind: "inbox" });
@@ -5197,6 +5524,44 @@ export default function Page() {
                   {formError}
                 </small>
               )}
+              {/* XT-107：本地模拟收件箱。无 SMTP 时审批/设密/重置邮件落库，
+                  链接只能从这里取出。仅 TL 可见（非 TL 拉不到，outbox 为空）。 */}
+              {board?.me.roles.includes("tl") && outbox.length > 0 && (
+                <>
+                  <h3 style={{ marginTop: 16 }}>
+                    模拟收件箱 · {outbox.length}
+                  </h3>
+                  <small>
+                    本地演示未配置邮件通道，邮件与一次性链接保存在库里。把链接发给成员，或引导其在浏览器打开。
+                  </small>
+                  <div className="list">
+                    {outbox.map((m) => (
+                      <details className="option" key={m.id}>
+                        <summary style={{ cursor: "pointer" }}>
+                          <span className="txt">
+                            <b>{m.subject}</b>
+                            <small>
+                              收件人 {m.recipient} · {m.status} ·{" "}
+                              {new Date(m.created).toLocaleString()}
+                            </small>
+                          </span>
+                        </summary>
+                        <pre
+                          className="mono"
+                          style={{
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-word",
+                            margin: "8px 0 0",
+                            fontSize: 12,
+                          }}
+                        >
+                          {m.body}
+                        </pre>
+                      </details>
+                    ))}
+                  </div>
+                </>
+              )}
             </>
           ),
           footer: (
@@ -5300,49 +5665,150 @@ export default function Page() {
               {logo}
               Xteam
             </div>
-            <form
-              className="card"
-              onSubmit={(e) => {
-                e.preventDefault();
-                reload();
-              }}
-            >
-              <small>XTEAM / {mode === "supabase" ? "CLOUD" : "LOCAL"}</small>
-              <h1>进入团队工作台</h1>
-              {err && (
-                <small className="danger" role="alert">
-                  {err}
-                </small>
-              )}
-              {mode === "supabase" ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className="btn primary"
-                  onClick={() => void signIn()}
-                >
-                  使用 Google 登录 →
-                </button>
-              ) : mode === "local" ? (
-                <>
-                  <label>
-                    个人访问凭据
-                    <input
-                      type="password"
-                      required
-                      value={key}
-                      onChange={(e) => setKey(e.target.value)}
-                      placeholder="输入本地演示凭据"
-                    />
-                  </label>
-                  <button disabled={busy} className="btn primary">
-                    进入工作台 →
+            {authPage !== "none" ? (
+              <AuthCard
+                page={authPage}
+                busy={busy}
+                err={err}
+                token={setPassToken}
+                newPass={newPass}
+                regName={regName}
+                regEmail={regEmail}
+                forgotEmail={forgotEmail}
+                onNewPass={setNewPass}
+                onRegName={setRegName}
+                onRegEmail={setRegEmail}
+                onForgotEmail={setForgotEmail}
+                onSetPassword={() => void submitSetPassword()}
+                onRegister={() => void submitRegister()}
+                onForgot={() => void submitForgot()}
+                back={
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => {
+                      history.replaceState(null, "", location.pathname);
+                      syncAuthPage();
+                    }}
+                  >
+                    ← 返回登录
                   </button>
-                </>
-              ) : (
-                <p>正在连接…</p>
-              )}
-            </form>
+                }
+              />
+            ) : (
+              <form
+                className="card"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (mode === "local" && authView === "email") void emailLogin();
+                  else reload();
+                }}
+              >
+                <small>XTEAM / {mode === "supabase" ? "CLOUD" : "LOCAL"}</small>
+                <h1>进入团队工作台</h1>
+                {err && (
+                  <small className="danger" role="alert">
+                    {err}
+                  </small>
+                )}
+                {mode === "supabase" ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="btn primary"
+                    onClick={() => void signIn()}
+                  >
+                    使用 Google 登录 →
+                  </button>
+                ) : mode === "local" ? (
+                  <>
+                    <div className="row authview" role="tablist">
+                      <button
+                        type="button"
+                        className={"chip" + (authView === "email" ? " on" : "")}
+                        onClick={() => setAuthView("email")}
+                      >
+                        邮箱登录
+                      </button>
+                      <button
+                        type="button"
+                        className={"chip" + (authView === "token" ? " on" : "")}
+                        onClick={() => setAuthView("token")}
+                      >
+                        访问凭据
+                      </button>
+                    </div>
+                    {authView === "email" ? (
+                      <>
+                        <label>
+                          邮箱
+                          <input
+                            type="email"
+                            required
+                            value={email}
+                            onChange={(e) => setEmail(e.target.value)}
+                            placeholder="you@example.com"
+                            autoComplete="username"
+                          />
+                        </label>
+                        <label>
+                          密码
+                          <input
+                            type="password"
+                            required
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="登录密码"
+                            autoComplete="current-password"
+                          />
+                        </label>
+                        <button disabled={busy} className="btn primary">
+                          进入工作台 →
+                        </button>
+                        <div className="row authlinks">
+                          <a
+                            href="#/forgot"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              setAuthPage("forgot");
+                            }}
+                          >
+                            忘记密码？
+                          </a>
+                          <a
+                            href="#/register"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              setAuthPage("register");
+                            }}
+                          >
+                            还没有账号？申请加入
+                          </a>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <label>
+                          个人访问凭据
+                          <input
+                            type="password"
+                            required
+                            value={key}
+                            onChange={(e) => setKey(e.target.value)}
+                            placeholder="输入本地演示凭据或 API Key"
+                          />
+                        </label>
+                        <button disabled={busy} className="btn primary">
+                          进入工作台 →
+                        </button>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <p>正在连接…</p>
+                )}
+              </form>
+            )}
           </div>
         ) : (
           <>

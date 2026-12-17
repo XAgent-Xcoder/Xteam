@@ -292,11 +292,67 @@ export function store() {
       org TEXT NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
       fingerprint TEXT NOT NULL, result TEXT NOT NULL,
       created TEXT DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY(org, actor, kind, key));`);
+      PRIMARY KEY(org, actor, kind, key));
+    -- XT-107 准入：注册申请与一次性链接。members 行在申请时即以 status='pending'
+    -- 的 membership 存在；auth_user 由 Better Auth 在 TL 批准时创建并回填。
+    CREATE TABLE IF NOT EXISTS signup_requests(
+      id INTEGER PRIMARY KEY,
+      org TEXT NOT NULL,
+      member TEXT NOT NULL,
+      email TEXT NOT NULL,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created TEXT DEFAULT CURRENT_TIMESTAMP,
+      decided_at TEXT,
+      decided_by TEXT,
+      UNIQUE(org, email));
+    -- 一次性链接：purpose=setup（首次设密）或 reset（忘记密码）。
+    -- 只存摘要，明文仅出现在邮件/本地模拟回执；用后即焚、补发作废旧链接
+    CREATE TABLE IF NOT EXISTS auth_links(
+      token TEXT PRIMARY KEY,
+      member TEXT NOT NULL,
+      org TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      expires INTEGER NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0,
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS mail_outbox(
+      id INTEGER PRIMARY KEY,
+      org TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'simulated',
+      error TEXT,
+      created TEXT DEFAULT CURRENT_TIMESTAMP);`);
   syncProjects(db);
   syncBatches(db);
   syncRequirements(db);
+  syncMemberEmail(db);
+  syncMemberAuth(db);
   return db;
+}
+
+// XT-107：members 增加 email 唯一索引（邮箱是准入查重与登录的键）。
+// 既有行 email 为空不参与唯一约束；只补索引，不改既有数据
+function syncMemberEmail(db: DatabaseSync) {
+  const cols = db.prepare("PRAGMA table_info(members)").all() as {
+    name: string;
+  }[];
+  if (!cols.some((c) => c.name === "email")) return;
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_members_email ON members(email) WHERE email IS NOT NULL",
+  );
+}
+
+// XT-107：members 记录 Better Auth 用户绑定（auth_user_id）。旧库无该列时补加，
+// 既有成员恒为 NULL（静态令牌成员不需要邮箱登录）
+function syncMemberAuth(db: DatabaseSync) {
+  const cols = db.prepare("PRAGMA table_info(members)").all() as {
+    name: string;
+  }[];
+  if (!cols.some((c) => c.name === "auth_user_id"))
+    db.exec("ALTER TABLE members ADD COLUMN auth_user_id TEXT");
 }
 
 // 需求生命周期统一（stage 列）：旧库 requirements 无该列时补加，

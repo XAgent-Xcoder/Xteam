@@ -10,10 +10,12 @@ import {
   Failure,
   resolve,
   resolveMember,
+  sessionIdentity,
   tokenIdentity,
   type Identity,
 } from "./identity.ts";
 import { store } from "./store.ts";
+import { authEnabled, revokeSession as revokeAuthSession } from "./betterauth.ts";
 
 // 环境变量驱动：SUPABASE_URL 与 SUPABASE_ANON_KEY 齐备时启用 Supabase Auth，
 // 否则回落到本地演示身份。HS256 会话使用 SUPABASE_JWT_SECRET 自行验签。
@@ -125,9 +127,19 @@ export function revokeSession(token: string) {
 
 // 服务端从已验证会话取人：Supabase 模式验签并映射组织成员，演示模式沿用本地凭据。
 // Bearer 先按摘要匹配个人令牌（每次调用重查成员角色与状态），未命中回落会话或成员凭据。
-export function authenticate(token: string): Identity {
-  const viaToken = tokenIdentity(token);
-  if (viaToken) return viaToken;
+// XT-107：邮箱登录后工作台只带 HttpOnly 会话 Cookie，不带 Bearer。此时 token 为空、
+// sessionToken 是 Cookie 值，查 session→user→members 映射回身份，与静态令牌等价。
+export function authenticate(token: string, sessionToken?: string): Identity {
+  if (token) {
+    const viaToken = tokenIdentity(token);
+    if (viaToken) return viaToken;
+  }
+  // 无 Bearer（或 Bearer 非个人令牌）时，尝试会话 Cookie：邮箱登录态
+  if (sessionToken) {
+    const viaSession = sessionIdentity(sessionToken);
+    if (viaSession) return viaSession;
+  }
+  if (!token) throw new Failure(401, "缺少身份凭据，请先登录");
   if (authMode() !== "supabase") return resolve(token);
   const claims = verifyAccess(token);
   if (revoked(token, claims)) throw new Failure(401, "会话已退出，请重新登录");
@@ -151,7 +163,12 @@ export function authenticateAny(
   }
 }
 
-export function handleAuth(path: string[], req: Request): Response {
+export async function handleAuth(
+  path: string[],
+  req: Request,
+  // XT-107：会话 Cookie 值。邮箱登录态退出时要按它撤销会话，静态令牌态为空。
+  sessionToken = "",
+): Promise<Response> {
   const headers = { "Cache-Control": "no-store" };
   if (path.length === 2 && path[1] === "config" && req.method === "GET")
     return Response.json(clientConfig(), { headers });
@@ -159,6 +176,9 @@ export function handleAuth(path: string[], req: Request): Response {
     const token =
       req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] || "";
     if (authMode() === "supabase" && token) revokeSession(token);
+    // 邮箱登录态：撤销 Better Auth 会话（按会话 token），让旧 Cookie 立即失效。
+    // 必须 await，否则响应先返回、会话还没删，旧 Cookie 仍可访问。
+    if (sessionToken && authEnabled()) await revokeAuthSession(sessionToken);
     return Response.json({ ok: true }, { headers });
   }
   throw new Failure(404, "接口不存在");
@@ -179,8 +199,11 @@ export function handleTokens(
   method: string,
   token: string,
   body: unknown,
+  // XT-107：会话 Cookie。邮箱登录态用 Bearer 为空、靠 Cookie 鉴权，
+  // 也能在此申领个人 API Key 交给 Agent。
+  sessionToken = "",
 ) {
-  const me = authenticate(token);
+  const me = authenticate(token, sessionToken);
   const db = store();
   try {
     if (method === "GET" && path.length === 1) {

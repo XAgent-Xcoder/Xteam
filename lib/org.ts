@@ -263,6 +263,8 @@ export function dispatch(
   method: string,
   token: string,
   body: unknown,
+  // XT-107：会话 Cookie，透传给 authenticate（邮箱登录态）
+  sessionToken = "",
 ) {
   const accepting = path[0] === "invitations" && path[1] === "accept";
   const relaxed = accepting || (path[0] === "orgs" && path.length === 1);
@@ -275,7 +277,7 @@ export function dispatch(
       ? null
       : session
         ? session.identity
-        : authenticate(token);
+        : authenticate(token, sessionToken);
   const db = store();
   try {
     db.exec("BEGIN IMMEDIATE");

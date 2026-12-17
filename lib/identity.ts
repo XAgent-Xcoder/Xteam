@@ -212,6 +212,69 @@ function teamIdentity(token: string): Identity | undefined {
   }
 }
 
+// XT-107：Better Auth 会话 Cookie → 成员身份。
+// Bearer 令牌未命中个人令牌后，再当作会话 token 查 session 表：
+//   session.token → session.userId → members.auth_user_id → member 行
+// 成员必须已激活（status='active'），unclaimed（已批准未设密）不可进工作台。
+// 仅当 Better Auth 表存在时才查（老库没跑过迁移，避免 no such table）。
+export function sessionIdentity(sessionToken: string): Identity | undefined {
+  if (!sessionToken || !existsSync(".local/workflow.db")) return undefined;
+  // Cookie 值是「原始会话 token + 点 + 签名」，库内只存原始 token。
+  // 取第一个点之前的部分，并做 URL 解码（签名里的特殊字符被编码过）。
+  const raw = decodeURIComponent(sessionToken.split(".")[0]);
+  const db = store();
+  try {
+    const hasSessionTable = !!(
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name='session'",
+        )
+        .get() as { name: string } | undefined
+    );
+    if (!hasSessionTable) return undefined;
+    const row = db
+      .prepare(
+        "SELECT m.id AS member, m.name, ms.org, ms.roles, ms.status " +
+          "FROM session s " +
+          "JOIN members m ON m.auth_user_id = s.userId " +
+          "JOIN memberships ms ON ms.member = m.id " +
+          "WHERE s.token = ? AND s.expiresAt > ?",
+      )
+      .get(raw, new Date().toISOString()) as
+      | { member: string; name: string; org: string; roles: string; status: string }
+      | undefined;
+    if (!row) return undefined;
+    if (row.status !== "active") return undefined;
+    const me = db
+      .prepare("SELECT id, name FROM members WHERE id = ?")
+      .get(row.member) as { id: string; name: string } | undefined;
+    if (!me) return undefined;
+    // 演示模式的 organizations/demo 行由 seedDemo 在首次请求时建立，
+    // 会话登录可能先于任何静态令牌请求到达，这里补 seed 保证 org 数据存在
+    seedDemo(db);
+    const orgRow = db
+      .prepare("SELECT id, name, projects FROM organizations WHERE id = ?")
+      .get(row.org) as
+      | { id: string; name: string; projects: string }
+      | undefined;
+    if (!orgRow) return undefined;
+    const roles: string[] = JSON.parse(row.roles);
+    return {
+      id: me.id,
+      name: me.name,
+      role: primaryRole(roles),
+      roles,
+      org: orgRow.id,
+      orgName: orgRow.name,
+      teamMode: false,
+      users: usersOf(db, orgRow.id, []),
+      projects: JSON.parse(orgRow.projects),
+    };
+  } finally {
+    db.close();
+  }
+}
+
 // 演示身份映射到本地组织库：可经成员管理接口调整角色与移除，行为与演示模式保持兼容
 function seedDemo(db: ReturnType<typeof store>) {
   db.prepare("INSERT OR IGNORE INTO organizations(id,name,projects) VALUES(?,?,?)")

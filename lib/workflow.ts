@@ -221,8 +221,10 @@ export function dispatch(
   method: string,
   token: string,
   body: unknown,
+  // XT-107：可选会话 Cookie（邮箱登录态，不带 Bearer）。缺省为空，4 参调用兼容。
+  sessionToken = "",
 ) {
-  const me = authenticate(token);
+  const me = authenticate(token, sessionToken);
   check(
     ["tasks", "drafts", "projects", "requirements", "templates", "attachments", "batches", "settings", "notifications", "reports"].includes(
       path[0],
