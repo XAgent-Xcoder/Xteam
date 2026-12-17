@@ -73,13 +73,15 @@ test("兼任 TL 的交付人不能自审或最终验收，多角色权限边界"
   for (const kind of ["pass", "fail", "accept", "reject"])
     assert.throws(() => step("lin", kind, 3), { status: 403 });
 
-  // 无 tl 角色不能派发，无 admin 角色不能管理成员
+  // 无 tl 角色不能派发；既非 TL 也非 admin 不能管理成员
+  // （lin 已被升为 tl，按「TL 与 admin 均可管理成员」的新规则放行，
+  //  负向断言改用纯 dev 的 chen）
   assert.throws(() => act("chen", ["tasks"], spec("chen")), { status: 403 });
   assert.throws(
     () =>
-      manage("lin", ["members", "roles"], {
+      manage("chen", ["members", "roles"], {
         org: "demo",
-        member: "chen",
+        member: "review",
         roles: ["dev"],
       }),
     { status: 403 },
@@ -122,6 +124,64 @@ test("已移除成员凭据立即失效，邀请加入后再次移除同样失�
   // 再次移除：新凭据同样立即失效
   manage(keys.tl, ["members", "remove"], { org: "demo", member: "xue" });
   assert.throws(() => get(joined.token), { status: 403 });
+});
+
+test("纯 TL（无 admin）可管理成员：邀请、改角色、移除", async (t) => {
+  const keys = sandbox(t);
+  const get = (token, path = ["tasks"]) => dispatch(path, "GET", token, null);
+  const manage = (user, path, body) => org(path, "POST", keys[user], body);
+
+  // 演示模式的 TL 角色是 ["tl","admin"]，先把林青升成「只有 tl 没有 admin」
+  assert.deepEqual(
+    manage("tl", ["members", "roles"], {
+      org: "demo",
+      member: "lin",
+      roles: ["tl"],
+    }),
+    { ok: true, org: "demo", member: "lin" },
+  );
+
+  // 纯 TL 改角色：放行（旧的 requireAdmin 规则下这里会 403）
+  assert.deepEqual(
+    manage("lin", ["members", "roles"], {
+      org: "demo",
+      member: "chen",
+      roles: ["dev", "review"],
+    }),
+    { ok: true, org: "demo", member: "chen" },
+  );
+
+  // 纯 TL 发邀请：返回含邀请令牌的对象
+  const invited = manage("lin", ["invitations"], {
+    org: "demo",
+    email: "fresh-tl-invite@x.com",
+    name: "新人",
+    roles: ["dev"],
+  });
+  assert.equal(invited.ok, true);
+  assert.equal(invited.org, "demo");
+  assert.equal(invited.email, "fresh-tl-invite@x.com");
+  assert.ok(
+    typeof invited.invitation === "string" && invited.invitation.length >= 16,
+  );
+
+  // 纯 TL 移除成员：既有行为，凭据立即失效
+  assert.deepEqual(
+    manage("lin", ["members", "remove"], { org: "demo", member: "review" }),
+    { ok: true, org: "demo", member: "review" },
+  );
+  assert.throws(() => get(keys.review), { status: 403 });
+
+  // 反例：既非 tl 也非 admin 的 chen 仍不能管理成员
+  assert.throws(
+    () =>
+      manage("chen", ["members", "roles"], {
+        org: "demo",
+        member: "lin",
+        roles: ["dev"],
+      }),
+    { status: 403 },
+  );
 });
 
 test("建组织、邀请、跨组织隔离与过期邀请", async (t) => {

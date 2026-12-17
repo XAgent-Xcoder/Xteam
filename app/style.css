@@ -311,6 +311,39 @@ main {
   width: 15px;
   height: 15px;
 }
+/* 成员管理台 / Agent 接入里的小按钮变体：on=选中态高亮，primary=主色，danger=红 */
+.tiny.on {
+  background: #fff;
+  box-shadow: 0 1px 3px #141a3018, 0 0 0 1px #00000004;
+  color: #292b35;
+  font-weight: 550;
+}
+.tiny.primary {
+  background: #1b1f26;
+  border-color: #1b1f26;
+  color: #fff;
+  box-shadow: inset 0 1px #ffffff1f, 0 1px 3px #12162017;
+}
+.tiny.primary:hover {
+  background: #373b44;
+}
+.tiny.danger {
+  color: #bf4949;
+}
+.tiny.danger:hover {
+  background: #fdf0ee;
+}
+/* 安装命令等纯代码：等宽、深色底，单行不换行，超出时可横向滚动 */
+code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 13px;
+  color: #292b35;
+  background: #eef1f6;
+  border: 1px solid #d8dee9;
+  border-radius: 6px;
+  padding: 4px 8px;
+  word-break: break-all;
+}
 .plus {
   width: 100%;
   height: 32px;
@@ -1589,6 +1622,25 @@ body:has(dialog[open]) {
 .login [role="alert"] {
   display: block;
   margin-bottom: 12px;
+}
+/* 登录/准入页辅助链接（忘记密码、申请加入、返回登录）：去掉浏览器默认
+   蓝色与下划线，用次级灰色弱化视觉，hover 才给出颜色反馈，与卡片风格一致 */
+.authlinks {
+  margin-top: 14px;
+}
+.authlinks a {
+  color: #687282;
+  text-decoration: none;
+  font-size: 13px;
+  transition: color 0.15s;
+}
+.authlinks a:hover {
+  color: #295be7;
+  text-decoration: underline;
+}
+/* 登录页两个辅助链接（忘记密码 / 申请加入）两端对齐 */
+.login .authlinks {
+  justify-content: space-between;
 }
 
 /* ---------- 响应式 ---------- */

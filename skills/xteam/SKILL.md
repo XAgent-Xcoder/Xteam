@@ -27,6 +27,8 @@ description: 在 Xteam 代本人管理研发任务。TL 通过自然语言记需
 
 ## 远程接入与超时恢复
 
+本 Skill 可从服务端一行命令全局安装：`curl -fsSL <服务地址>/skill/install | bash`（实体只装一份在 ~/.local/share/xteam-skill/xteam，再为 Claude Code、Codex 等已装工具建符号链接指向它，一次安装所有工具可用，重跑即升级），仓库内 skills/xteam 目录即其打包源。
+
 - 服务地址由环境变量 XTEAM_BASE_URL 配置，缺省为本机演示 `http://127.0.0.1:3100`。可信 HTTPS 地址直接使用；脚本拒绝向明文 http 的远程地址发送凭据并停止，本机回环地址（127.0.0.1、localhost、::1）豁免。遇到拒绝时请用户改用 HTTPS 地址，不要寻找绕过方式。连接不走系统或环境代理，凭据只发送给所配置的服务端。`XTEAM_TIMEOUT` 可调整超时秒数（默认 20）。
 - 凭据只经环境变量（XTEAM_TOKEN）传递，不得写进命令行参数、脚本、日志或聊天。本节命令一律不示例令牌明文。
 - 写操作（draft、drafts edit/delete、assign、create、claim、progress、submit、accept、reject、tokens、requirements、batches、schedule、design，以及带 `--send` 的 report daily）超时或连接中断时，脚本不假定失败：`create` 与 `assign` 会自动携带 request_key 并用同一键重放一次，服务端幂等返回原结果，不重复建单；其余写操作先 GET 回读相关任务、草稿、需求、令牌、通知或列表，再输出含 `unconfirmed: true` 的 JSON（退出码 3）。此时核对回读中的 version、history 与 `expected_version`，确认操作未生效才可重试；已生效则按实际状态继续，不重复提交。读取类命令失败可安全重试。

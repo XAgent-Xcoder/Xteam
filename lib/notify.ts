@@ -193,6 +193,93 @@ export function deliverWebhook(
   };
 }
 
+// 底层 Resend 发送：给已校验的收件列表与成品邮件发出去，返回投递结果。
+// 业务通知（deliverEmail）与准入邮件（mailer.ts 经 resendEnabled() 判断后）
+// 共用这一个引擎，配置只有一套：RESEND_API_KEY 与发件人 XTEAM_NOTIFY_EMAIL_FROM
+export function resendSend(args: {
+  to: string[];
+  subject: string;
+  html: string;
+}): DeliveryResult {
+  const apiKey = process.env[RESEND_API_KEY_ENV]?.trim();
+  if (!apiKey)
+    return {
+      error: `邮件渠道未配置：请设置 ${RESEND_API_KEY_ENV}（Resend API key）`,
+    };
+  const endpointRaw =
+    process.env[RESEND_API_ENDPOINT_ENV]?.trim() ?? RESEND_DEFAULT_ENDPOINT;
+  if (/[\x00-\x20\x7f]/.test(endpointRaw))
+    return { error: "邮件渠道未配置：API 端点含空白或控制字符" };
+  let endpoint: string;
+  try {
+    const url = new URL(endpointRaw);
+    if (url.protocol !== "http:" && url.protocol !== "https:")
+      return { error: "邮件渠道未配置：API 端点协议不是 http/https" };
+    endpoint = url.href;
+  } catch {
+    return { error: "邮件渠道未配置：API 端点不是合法地址" };
+  }
+  const body = JSON.stringify({
+    from:
+      process.env[RESEND_EMAIL_FROM_ENV]?.trim() || RESEND_DEFAULT_FROM,
+    to: args.to,
+    subject: args.subject,
+    html: args.html,
+  });
+  let response: string;
+  try {
+    // 首参 --disable 忽略本机 curlrc，与 webhook 渠道行为一致；write-out
+    // 以换行分隔回读「响应体\n状态码」。不能用 NUL：execFileSync 会拒绝
+    // 含空字节的参数（ERR_INVALID_ARG_VALUE），而状态码自身不含换行，
+    // 取最后一行即状态码，响应体为前缀，两者都不可信、分开解析
+    response = execFileSync(
+      "curl",
+      [
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--write-out",
+        "\n%{http_code}",
+        "--request",
+        "POST",
+        "--header",
+        "Content-Type: application/json",
+        "--header",
+        `Authorization: Bearer ${apiKey}`,
+        "--header",
+        "Expect:",
+        "--max-time",
+        String(EMAIL_TIMEOUT_MS / 1000),
+        "--data-binary",
+        body,
+        endpoint,
+      ],
+      { encoding: "utf8", timeout: EMAIL_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } catch (error) {
+    return { error: `邮件投递失败：${curlFailure(error)}` };
+  }
+  const lines = response.split("\n");
+  const code = (lines.pop() ?? "").trim();
+  const raw = lines.join("\n");
+  if (code !== "200") return { error: resendHttpError(code, raw) };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { error: resendHttpError("", raw) };
+  }
+  if (typeof parsed !== "object" || parsed === null || !("id" in parsed))
+    return { error: resendHttpError("", raw) };
+  return { error: null };
+}
+
+// Resend 是否已配置 API key：准入邮件（lib/mailer.ts）据此选择真实外发，
+// 未配置时回落本地模拟收件箱，XT-107 的测试与演示行为不受影响
+export function resendEnabled(): boolean {
+  return !!process.env[RESEND_API_KEY_ENV]?.trim();
+}
+
 // 仅接受不含空白与控制字符的邮箱地址；解析收件人列表（逗号分隔），
 // 缺省或含非法项按「未配置」处理，避免笔误把邮件发到错误地址
 function emailAddresses(raw?: string | null): string[] | null {
@@ -283,74 +370,9 @@ export function deliverEmail(
     return {
       error: `邮件渠道未配置：收件人 ${recipient} 无邮箱，且 ${RESEND_EMAIL_TO_ENV} 未设置`,
     };
-  const endpointRaw =
-    process.env[RESEND_API_ENDPOINT_ENV]?.trim() ?? RESEND_DEFAULT_ENDPOINT;
-  if (/[\x00-\x20\x7f]/.test(endpointRaw))
-    return { error: "邮件渠道未配置：API 端点含空白或控制字符" };
-  let endpoint: string;
-  try {
-    const url = new URL(endpointRaw);
-    if (url.protocol !== "http:" && url.protocol !== "https:")
-      return { error: "邮件渠道未配置：API 端点协议不是 http/https" };
-    endpoint = url.href;
-  } catch {
-    return { error: "邮件渠道未配置：API 端点不是合法地址" };
-  }
   const title = (payload as { title?: unknown } | null)?.title;
   const subject = `${emailSubjectByEvent[event ?? ""] ?? "Xteam 通知"} · ${typeof title === "string" && title ? title : recipient}`;
-  const body = JSON.stringify({
-    from:
-      process.env[RESEND_EMAIL_FROM_ENV]?.trim() || RESEND_DEFAULT_FROM,
-    to,
-    subject,
-    html: emailBody(payload),
-  });
-  let response: string;
-  try {
-    // 首参 --disable 忽略本机 curlrc，与 webhook 渠道行为一致；write-out
-    // 以换行分隔回读「响应体\n状态码」。不能用 NUL：execFileSync 会拒绝
-    // 含空字节的参数（ERR_INVALID_ARG_VALUE），而状态码自身不含换行，
-    // 取最后一行即状态码，响应体为前缀，两者都不可信、分开解析
-    response = execFileSync(
-      "curl",
-      [
-        "--disable",
-        "--silent",
-        "--show-error",
-        "--write-out",
-        "\n%{http_code}",
-        "--request",
-        "POST",
-        "--header",
-        "Content-Type: application/json",
-        "--header",
-        `Authorization: Bearer ${apiKey}`,
-        "--header",
-        "Expect:",
-        "--max-time",
-        String(EMAIL_TIMEOUT_MS / 1000),
-        "--data-binary",
-        body,
-        endpoint,
-      ],
-      { encoding: "utf8", timeout: EMAIL_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] },
-    );
-  } catch (error) {
-    return { error: `邮件投递失败：${curlFailure(error)}` };
-  }
-  const lines = response.split("\n");
-  const code = (lines.pop() ?? "").trim();
-  const raw = lines.join("\n");
-  if (code !== "200") return { error: resendHttpError(code, raw) };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { error: resendHttpError("", raw) };
-  }
-  if (typeof parsed !== "object" || parsed === null || !("id" in parsed))
-    return { error: resendHttpError("", raw) };
-  return { error: null };
+  return resendSend({ to, subject, html: emailBody(payload) });
 }
 
 // 渠道注册表：新增渠道在此登记即可被发送端按 channel 选用

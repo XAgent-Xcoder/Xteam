@@ -14,13 +14,13 @@ function sandbox(t) {
     rmSync(dir, { recursive: true, force: true });
   });
   mkdirSync(".local", { recursive: true, mode: 0o700 });
-  writeFileSync(
-    ".local/keys.json",
-    JSON.stringify(Object.fromEntries(["tl","lin","chen","review"].map((id) => [id, randomBytes(32).toString("hex")]))),
-    { mode: 0o600 },
+  const keys = Object.fromEntries(
+    ["tl", "lin", "chen", "review"].map((id) => [id, randomBytes(32).toString("hex")]),
   );
+  writeFileSync(".local/keys.json", JSON.stringify(keys), { mode: 0o600 });
   process.env.BETTER_AUTH_SECRET = randomBytes(32).toString("hex");
   process.env.XTEAM_EMAIL_AUTH = "1";
+  return { keys, dir };
 }
 async function resetAuth() {
   const m = await import("../lib/betterauth.ts");
@@ -106,4 +106,47 @@ test("邀请的边界：active 拒绝、pending 拒绝、unclaimed 补发、非 
   const rein = await ad.invite({ email: "c@x.com" }, TL);
   assert.equal(rein.reinvited, true);
   assert.equal(ad.findByEmail("c@x.com")?.status, "unclaimed");
+});
+
+test("邀请可选 roles：指定 tl 即落 tl，缺省仍 dev", async (t) => {
+  const { keys } = sandbox(t);
+  await resetAuth();
+  const ad = await import("../lib/admission.ts");
+  const { DatabaseSync } = await import("node:sqlite");
+  // findByEmail 不返回角色，从 sqlite 读 memberships.roles 验证
+  const roles = (email) => {
+    const db = new DatabaseSync(".local/workflow.db");
+    try {
+      const row = db
+        .prepare("SELECT roles FROM memberships m JOIN members x ON x.id=m.member WHERE lower(x.email)=? AND m.org='demo'")
+        .get(email);
+      return row ? JSON.parse(row.roles) : null;
+    } finally {
+      db.close();
+    }
+  };
+
+  const inv = await ad.invite({ email: "Boss@X.com", roles: ["tl"] }, TL);
+  assert.deepEqual(inv, { ok: true, status: "unclaimed" });
+  assert.deepEqual(roles("boss@x.com"), ["tl"], "指定 tl 即落 tl");
+
+  await ad.invite({ email: "Dev@X.com" }, TL);
+  assert.deepEqual(roles("dev@x.com"), ["dev"], "缺省仍 dev");
+
+  // 反例：zod 校验发生在路由层 admissionDispatch（inviteInput.parse），
+  // invite() 本身不再重复解析，所以反例走 dispatch，用 keys.tl 通过 authenticate
+  const isZod = (e) => e?.name === "ZodError" || e?.issues?.length > 0;
+  await assert.rejects(
+    () => ad.admissionDispatch(["invite"], "POST", keys.tl, { email: "Bad@X.com", roles: [] }),
+    isZod,
+    "空 roles 数组违反 min(1)",
+  );
+  await assert.rejects(
+    () => ad.admissionDispatch(["invite"], "POST", keys.tl, { email: "Bad2@X.com", roles: ["superuser"] }),
+    isZod,
+    "非法角色 superuser 被 z.enum 拒绝",
+  );
+  // 校验拒绝未落库
+  assert.equal(ad.findByEmail("bad@x.com"), null);
+  assert.equal(ad.findByEmail("bad2@x.com"), null);
 });

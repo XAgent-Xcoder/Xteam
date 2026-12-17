@@ -55,8 +55,16 @@ export const forgotInput = z
 
 // 管理员直接邀请：TL 填收件邮箱即可，跳过「申请→审批」。对方点链接设密码
 // （可顺便填显示名）即完成注册，账号就是该邮箱。
+// 可选 roles 指定邀请角色（如 ["tl"] 邀为负责人）；缺省 ["dev"]，保持既有语义。
 export const inviteInput = z
-  .object({ email: z.string().trim().toLowerCase().pipe(z.email().max(200)) })
+  .object({
+    email: z.string().trim().toLowerCase().pipe(z.email().max(200)),
+    roles: z
+      .array(z.enum(["tl", "dev", "review", "admin"]))
+      .min(1)
+      .max(4)
+      .optional(),
+  })
   .strict();
 
 // 一次性链接有效期（秒）：24 小时，用后即焚，补发作废旧链接
@@ -278,15 +286,17 @@ export async function invite(
     if (existing && existing.status === "pending")
       throw new Failure(409, "该邮箱已在等待审批，请直接审批而不是重复邀请");
     // 新邮箱或 removed：建成员（显示名先用邮箱兜底，受邀者设密时可改）、
-    // unclaimed 资格、dev 角色、开通 Better Auth 账号
+    // unclaimed 资格、开通 Better Auth 账号。角色由 TL 邀请时指定，
+    // 缺省 dev；unclaimed 补发不覆盖既有角色
     const member = memberIdOf(email);
+    const roles = input.roles ?? ["dev"];
     db.prepare(
       "INSERT OR IGNORE INTO members(id, name, email) VALUES(?,?,?)",
     ).run(member, email, email);
     db.prepare(
       "INSERT INTO memberships(member, org, roles, status) VALUES(?,?,?,?) " +
         "ON CONFLICT(member, org) DO UPDATE SET status=excluded.status, roles=excluded.roles",
-    ).run(member, ADMISSION_ORG, JSON.stringify(["dev"]), "unclaimed");
+    ).run(member, ADMISSION_ORG, JSON.stringify(roles), "unclaimed");
     let authUserId: string | null = null;
     if (authEnabled()) {
       authUserId = await provisionUser({ name: email, email });
@@ -443,10 +453,22 @@ export { nowIso, canRevealLinks, linkHash, memberIdOf };
 //   POST /set-password       公开，凭一次性链接设密码（首次或重置）
 //   GET  /outbox             本地模拟收件箱（仅非生产、未配 SMTP），测试用
 export async function admissionDispatch(path: string[], method: string, token: string, body: unknown, sessionToken = "") {
-  // 鉴权：仅 approve/requests/outbox 需 TL 身份；register/forgot/set 为公开端点
-  // token 是 Bearer 值（空表示匿名）；sessionToken 是邮箱登录态的会话 Cookie。
-  // TL 用静态令牌或邮箱登录均可审批，两种通道等价。
-  const me = token ? authenticate(token) : sessionToken ? authenticate("", sessionToken) : null;
+  // 鉴权：仅 requests/decide/invite/outbox 需 TL 身份；register/forgot/set-password
+  // 为公开端点——浏览器会自动带上过期的会话 Cookie，若据此抛 401 会让「申请加入」
+  // 「首次设密」（邀请邮件链接）这类本无需登录的入口被拦死，所以公开端点不调
+  // authenticate，直接按匿名处理；受保护端点照旧强制鉴权。token 是 Bearer 值，
+  // sessionToken 是邮箱登录态的会话 Cookie，TL 两种通道等价。
+  const seg0 = path[0];
+  const isPublic =
+    method === "POST" &&
+    (seg0 === "register" || seg0 === "forgot-password" || seg0 === "set-password");
+  const me = isPublic
+    ? null
+    : token
+      ? authenticate(token)
+      : sessionToken
+        ? authenticate("", sessionToken)
+        : null;
   const isTl = !!me && me.roles.includes("tl") && me.org === ADMISSION_ORG;
   const seg = path;
   if (method === "POST" && seg[0] === "register") {

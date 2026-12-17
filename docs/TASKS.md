@@ -497,3 +497,40 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 - 踩坑记录：`updateUser` 不 await 时静默返回 Promise 不生效，必须 await；模拟收件箱里「打开登录」曾指向 set-password 页，已修正为登录页。
 
 **未验收项**　真实 SMTP 投递（nodemailer 已支持 html + CID 附件，需 .local/smtp.json 联调）；Supabase 模式回归（本轮未跑真实 OAuth）；跨设备联调。
+
+## 第七轮 · 邮件渠道统一与 TL 角色包含（2026-12-17）
+
+**Resend 统一发信 + TL⊃dev + 成员管理台 + Skill 网页分发**　已 commit（59c4d93，邮件渠道部分）与未提交改动，待 TL 验收后移索引。
+
+- 2026-12-17　负责人：主会话（Joseph 授权）　基线 origin/main（81bd1eb，XT-107 之后）　决策依据：Joseph 拍板「不用 Supabase、用自建登录」「邮件写死不合理、按成员邮箱动态发」「TL 包含 dev 全部逻辑」「成员管理（邀请/审核/删除）集中在成员按钮里」「Skill 从服务器分发、一行命令、两种安装方式、命令不含令牌」
+
+**邮件渠道统一（XT-304 email 渠道 + XT-107 准入邮件收敛）**
+- lib/notify.ts：email 渠道正式接入 Resend REST API（同步 curl 投递，与 webhook 同款零依赖模式；仅 200 且响应体含 id 视为送达；错误按 401/403 凭据、422 参数、429 限流归类，不回显端点、发件人与 key）。抽出 resendSend 底层引擎 + resendEnabled 开关，供业务通知与准入邮件共用。
+- lib/workflow.ts send 循环：email 渠道按 row.recipient 查 members.email 动态分发，无邮箱成员置 skipped 并注明「补全邮箱后重试」，不投 XTEAM_NOTIFY_EMAIL_TO 兜底地址（兜底仅保留给 resendSend 直接调用）。
+- lib/mailer.ts：sendMail 优先级 Resend → SMTP → 模拟收件箱。配置 RESEND_API_KEY 后 XT-107 的邀请/设密/重置/申请提醒全部真实外发；HTML 模板的 CID logo 转 data URI（Resend 不支持附件）；失败落 mail_outbox 的 failed 行留 error 供补发，与 SMTP 轨道同语义。
+- .env.local（gitignored）：RESEND_API_KEY、XTEAM_NOTIFY_EMAIL_FROM=xteam@xcodex.vip（域名已验证）、XTEAM_NOTIFY_CHANNEL=email、XTEAM_EMAIL_AUTH=1、BETTER_AUTH_SECRET（openssl 生成 44 字符）、BETTER_AUTH_URL=https://xteam.xcodex.vip、XTEAM_TL_EMAIL。
+- 真实联调：邀请 example@qq.com（dev）与 example2@gmail.com（roles:["tl"]，TL 邀请角色参数为新增）均经 Resend 真实投递，收件人设密激活后邮箱登录正常。
+
+**TL 与 dev 是包含关系（服务端 + 测试）**
+- lib/workflow.ts：validDev 放宽为「角色含 dev 或 tl」，纯 admin/review 仍不可被派发；动作表 claim/progress/submit 角色改为 ["dev","tl"]；新增归属约束——TL（不含 dev）执行开发动作时仅能操作 assignee 为本人的任务（403「TL 只能操作派发给自己本人的任务」），schedule 申请与 design 提交同样放宽为 dev||tl 且须为负责人。
+- tests/tl-includes-dev.test.mjs（新增 4 例）：TL 正路径（被派发→领取→进度→提交）、反越权（TL 动他人任务 claim/progress/submit 全 403）、工期与方案归属边界、纯 admin 不可被派发。全量 111/111。
+
+**登录墙仅邮箱 + 申请页死锁修复**
+- app/page.tsx：本地登录删除「访问凭据」tab 与凭据输入框，固定邮箱密码登录（emailLogin），清理 authView 状态；辅助链接去蓝改灰（.authlinks 样式）。
+- lib/admission.ts：公开端点（register/forgot-password/set-password）不再无条件调 authenticate——浏览器残留的失效会话 Cookie 曾让匿名申请报 401「缺少身份凭据，请先登录」，形成「没账号才能申请、申请却要登录」的死循环。修复后公开端点按匿名处理，受保护端点（requests/decide/invite/outbox）鉴权不变。
+
+**成员管理台 + Agent 接入（网页化 Skill 分发）**
+- app/page.tsx「成员」弹窗升级为管理台（TL 或 admin 可见）：邀请表单（原在「个人令牌」里搬来）、待审申请列表直接批准/拒绝（不再只能靠申请邮件链接进审批页，signups 纳入 refresh 加载）、成员列表四角色开关（admin/tl/dev/review）改过才出现保存、非本人可移除。
+- app/page.tsx「Agent 接入」弹窗重做：两种方式切换——「自己安装」显示 curl 一行命令（origin 取 window.location.origin，nginx 反代下即正确域名）+ 复制按钮；「让 AI 安装」显示带下载域名与 XTEAM_BASE_URL 的话术 + 复制按钮。两者均不含令牌。顶栏：TL 显示「新建需求」+「用 Agent 派发任务」，纯开发者显示「用 Agent 领取任务」。
+- app/skill/install/route.ts（新增公开端点）：返回 bash 安装脚本，请求时注入 origin（Host + X-Forwarded-Proto）。脚本做全局安装（不限某个 Agent 工具）：检测本机宿主目录 ~/.claude/skills（Claude Code）、~/.codex/skills（Codex）、~/.agents/skills（通用约定目录），XTEAM_SKILL_DIRS 可追加，装进每个存在宿主的用户级目录；无宿主时落 ~/.local/share/xteam-skill 并给手动接入指引。重跑即升级，与服务端同版本。
+- app/skill/xteam.tar.gz/route.ts（新增公开端点）：请求时现场把 skills/xteam 打包 tar.gz（纯标准库 Python + Markdown，无构建步骤），保留 xteam/ 前缀。
+- 真实域名实测：脚本 origin 正确显示 https://xteam.xcodex.vip，本机双宿主各装一份成功；tarball 结构完整。
+- README.md「在开发者终端使用 Skill」与 skills/xteam/SKILL.md 补一行命令全局安装说明；docs/ARCHITECTURE.md 同步通知渠道（email 已接入）、登录模式（XT-107 为正式路径、凭据登录退出 UI）与自审规则（第六轮撤销「初审与验收不可同一人」后文档漏改，本轮补上）。
+- app/page.tsx「让 AI 安装」话术重写：原话术只点名 Claude Code、Codex 与通用目录，改为要求 agent 探测本机所有已安装的 Agent 工具（Cursor、Copilot、Gemini CLI、OpenCode、Qwen CLI、Windsurf 等），按各自约定的全局 skills 目录建符号链接指向 ~/.local/share/xteam-skill/xteam 唯一实体，未安装的跳过；URL 仍动态取 window.location.origin，话术不含令牌。「自己安装」的 curl 命令、app/skill/install 脚本与 README/SKILL.md 的安装说明不受影响，无需改动。验证：pnpm build 通过（仅文案改动，未跑 pnpm test）。未验收项：真机走查「让 AI 安装」复制后的新话术效果。
+
+**验证**
+- pnpm test 111/111（原 107 + tl-includes-dev 4 例；XT-107 的 14 例未破坏）；pnpm build 通过。
+- 真实链路 E2E（xteam.xcodex.vip，Resend 已验证域名 xteam@xcodex.vip 发件）：申请加入匿名 200（失效 Cookie 场景修复前后对比 401→200）、TL 邀请 example2@gmail.com roles:["tl"] 后该成员设密登录即以 TL 身份进入、业务通知按成员邮箱分发（无邮箱成员 skipped）。
+- Skill 分发端点走真实域名 HTTPS 实测通过（install 脚本 origin 注入、tarball 下载解包、双宿主安装）。
+
+**未验收项**　真实 Agent 宿主加载全局 Skill 后的自然语言联调；XT-306 三宿主复测。浏览器交互已于 2026-12-17 经无头 Chromium 实测通过（成员台角色编辑、Agent 接入两种方式、窄屏菜单入口与无横向溢出 14 项），TL 已于 2026-12-17 验收本记录所列改动。

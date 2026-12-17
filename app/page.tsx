@@ -10,7 +10,7 @@ import {
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 type User = { name: string; id: string; role: string; roles: string[] };
-type Me = User & { orgName: string };
+type Me = User & { org: string; orgName: string };
 type Spec = {
   title: string;
   project: string;
@@ -814,6 +814,16 @@ export default function Page() {
     [outbox, setOutbox] = useState<OutboxItem[]>([]),
     // XT-107 邀请：TL 填收件邮箱直接开通，受邀者点链接设密码即注册成功
     [inviteEmail, setInviteEmail] = useState(""),
+    // 成员管理台：待审入组申请列表（TL/admin 在「成员」里审核，不再只靠邮件链接）
+    [signups, setSignups] = useState<
+      Array<{ id: number; email: string; name: string; status: string; created: string }>
+    >([]),
+    // Agent 安装方式：self（自己复制命令）/ agent（把话术交给 AI 安装）
+    [agentInstall, setAgentInstall] = useState<"self" | "agent">("self"),
+    // 成员管理台：正在编辑角色的成员 id（null 表示未进入编辑态）
+    // 成员管理台：按成员各自记录编辑中的角色，避免点 A 的角色开关时
+    // 把 B 的行也套上同一份（旧实现单一共享状态导致整列表跳动）
+    [editRoles, setEditRoles] = useState<Record<string, string[]>>({}),
     [planResult, setPlanResult] = useState<{
       reqId: number;
       candidates: {
@@ -836,9 +846,7 @@ export default function Page() {
     [attachs, setAttachs] = useState<Attachment[]>([]),
     [attachReq, setAttachReq] = useState<number | null>(null),
     [reqDetail, setReqDetail] = useState<Requirement | null>(null),
-    // XT-107：邮箱登录相关。authView 切换令牌/邮箱两种登录方式；
-    // emailAuth 标记当前是邮箱会话（HttpOnly Cookie 登录态），key 此时为空。
-    [authView, setAuthView] = useState<"token" | "email">("token"),
+    // XT-107：emailAuth 标记当前是邮箱会话（HttpOnly Cookie 登录态），key 此时为空。
     [email, setEmail] = useState(""),
     [password, setPassword] = useState(""),
     [emailAuth, setEmailAuth] = useState(false),
@@ -1104,6 +1112,17 @@ export default function Page() {
             .then((o) => setOutbox(o as OutboxItem[]))
             .catch(() => setOutbox([]))
         : Promise.resolve(setOutbox([])),
+      // 成员管理台：待审入组申请仅 TL 可读；非 TL 静默清空
+      isTl
+        ? request("/api/requests")
+            .then((r) =>
+              setSignups(
+                (r as Array<{ id: number; email: string; name: string; status: string; created: string }>)
+                  .filter((s) => s.status === "pending"),
+              ),
+            )
+            .catch(() => setSignups([]))
+        : Promise.resolve(setSignups([])),
     ]);
     return next;
   }
@@ -1176,6 +1195,18 @@ export default function Page() {
     setAttachReq(null);
     setStdResult(null);
     setAgentResult(null);
+    setEditRoles({});
+    setAgentInstall("self");
+  }
+  // 复制纯文本：navigator.clipboard 仅在安全上下文（HTTPS/localhost）可用，
+  // 失败（权限被拒或不可用）就提示用户手动复制，不静默吞掉错误。
+  async function copyText(text: string, okMsg: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(okMsg);
+    } catch {
+      toast("复制失败（当前环境不支持剪贴板），请手动选中复制");
+    }
   }
   function go(n: number, p = -1) {
     setPage(n);
@@ -1947,7 +1978,9 @@ export default function Page() {
     if (!restored) return;
     setEmailAuth(true);
     void guarded(() => refresh(), (e) => {
-      // 会话已失效（被退出、被撤销、被移除）：清除标记，回到登录页
+      // 会话已失效（被退出、被撤销、被移除）：清除标记，回到登录页。
+      // 恢复失败是静默状态，不是错误——不能把「缺少身份凭据，请先登录」
+      // 甩给准入页（申请加入的人本来就没有账号，这正是死循环的来源）
       if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
         try {
           sessionStorage.removeItem("xteam.emailAuth");
@@ -1956,7 +1989,7 @@ export default function Page() {
         }
         setEmailAuth(false);
         setLoadError(undefined);
-        error(message(e));
+        error("");
       } else {
         setLoadError(loadFailure(e));
       }
@@ -2088,7 +2121,6 @@ export default function Page() {
     setAuthPage("none");
     setNewPass("");
     setNewName("");
-    setAuthView("email");
   }
   // XT-107：提交申请加入。成功后停留本页提示等待审批，不跳转。
   async function submitRegister() {
@@ -2123,6 +2155,42 @@ export default function Page() {
         if (res.reinvited) toast("已补发邀请邮件（此前已开通未设密）");
         else toast("已发送邀请邮件，对方设密码即完成注册");
         setInviteEmail("");
+        void refresh();
+      },
+      (er) => setFormError(message(er)),
+    );
+  }
+  // 成员管理台：在「成员」弹窗里批准/拒绝待审入组申请，复用现有 decide 接口。
+  // 批准者以开发者身份开通并收到设密邮件；拒绝者可附原因。审核成功后刷新列表。
+  function decideSignup(id: number, email: string, created: string, approve: boolean) {
+    void guarded(
+      async () => {
+        await request("/api/decide", { email, requestedAt: created, approve });
+        toast(approve ? "已批准入组，对方将收到设密邮件" : "已拒绝该申请");
+        await refresh();
+      },
+      (er) => setFormError(message(er)),
+    );
+  }
+  // 移除成员：服务端立即生效，被移除者现有凭据失效、通知停止投递
+  function removeMember(member: string, name: string) {
+    if (!window.confirm(`确定移除成员「${name}」？其凭据立即失效。`)) return;
+    void guarded(
+      async () => {
+        await request("/api/members/remove", { org: board!.me.org, member });
+        toast(`已移除 ${name}`);
+        await refresh();
+      },
+      (er) => setFormError(message(er)),
+    );
+  }
+  // 改角色：roles 是勾选后的数组，提交后刷新成员角色
+  function changeRoles(member: string, roles: string[]) {
+    void guarded(
+      async () => {
+        await request("/api/members/roles", { org: board!.me.org, member, roles });
+        toast("角色已更新");
+        await refresh();
       },
       (er) => setFormError(message(er)),
     );
@@ -3923,40 +3991,210 @@ export default function Page() {
           ),
         };
       }
-      case "members":
+      case "members": {
+        // 成员管理台：邀请、审核待审申请、调整角色、移除成员，统一在这里操作，
+        // 不再只靠邮件链接才能审批。管理权归 TL 与 admin（组织管理员）。
+        const meRoles = board?.me.roles ?? [];
+        const canManage = meRoles.includes("tl") || meRoles.includes("admin");
+        const roleOptions = [
+          ["admin", "管理员"],
+          ["tl", "负责人"],
+          ["dev", "开发者"],
+          ["review", "独立审核"],
+        ] as const;
+        // 按成员分别记录编辑中的角色：展开时取 editRoles[成员]，缺省回落到本人当前角色，
+        // 点 A 的勾选不会连带改 B 的行
+        const toggleRole = (member: string, current: string[], r: string) => {
+          const cur = editRoles[member] ?? current;
+          setEditRoles({
+            ...editRoles,
+            [member]: cur.includes(r)
+              ? cur.filter((x) => x !== r)
+              : [...cur, r],
+          });
+        };
         return {
-          label: "团队成员",
-          title: "团队成员",
-          body: users.map((u) => {
-            const open = visible.filter(
-              (t) => t.spec.assignee === u.id && t.status !== 3,
-            ).length;
-            return (
-              <div className="option" key={u.id}>
-                <Avatar user={u} users={users} />
-                <span className="txt">
-                  <b>{u.name}</b>
-                  <small className="role">{roleLabel(u.roles)}</small>
-                </span>
-                <small>
-                  {u.roles.includes("dev")
-                    ? `${open} 项未完成`
-                    : u.roles.includes("tl")
-                      ? "团队负责人"
-                      : u.roles.includes("review")
-                        ? "独立审核"
-                        : ""}
+          label: "成员管理",
+          title: "成员管理",
+          body: (
+            <>
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
                 </small>
-              </div>
-            );
-          }),
+              )}
+              {canManage ? (
+                <>
+                  <form
+                    id="inviteform"
+                    onSubmit={submitInvite}
+                    className="row"
+                    style={{ marginBottom: 6 }}
+                  >
+                    <input
+                      type="email"
+                      name="invite-email"
+                      required
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      placeholder="对方@example.com 直接邀请入组"
+                      style={{ flex: 1 }}
+                    />
+                    <button disabled={busy} className="btn">
+                      发送邀请
+                    </button>
+                  </form>
+                  <small style={{ display: "block", marginBottom: 14 }}>
+                    受邀者点邮件链接设密码即完成注册，无需申请审批。
+                  </small>
+
+                  <h3 style={{ marginTop: 6 }}>待审申请 · {signups.length}</h3>
+                  {signups.length ? (
+                    signups.map((s) => (
+                      <div className="option" key={s.id}>
+                        <span className="txt" style={{ overflowWrap: "anywhere" }}>
+                          <b>{s.name}</b>
+                          <small>
+                            {s.email} · {new Date(s.created).toLocaleString()}
+                          </small>
+                        </span>
+                        <button
+                          className="tiny"
+                          disabled={busy}
+                          onClick={() => decideSignup(s.id, s.email, s.created, false)}
+                        >
+                          拒绝
+                        </button>
+                        <button
+                          className="tiny primary"
+                          disabled={busy}
+                          onClick={() => decideSignup(s.id, s.email, s.created, true)}
+                        >
+                          批准
+                        </button>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="empty">暂无待审申请</p>
+                  )}
+
+                  <h3 style={{ marginTop: 16 }}>成员 · {users.length}</h3>
+                  {users.map((u) => {
+                    const open = visible.filter(
+                      (t) => t.spec.assignee === u.id && t.status !== 3,
+                    ).length;
+                    const editing = u.id in editRoles;
+                    const active = editRoles[u.id] ?? u.roles;
+                    const changed = JSON.stringify(active) !== JSON.stringify(u.roles);
+                    return (
+                      <div className="option" key={u.id}>
+                        <Avatar user={u} users={users} />
+                        <span className="txt">
+                          <b>{u.name}</b>
+                          <small className="role">{roleLabel(active)}</small>
+                        </span>
+                        <small>{open > 0 ? `${open} 项未完成` : ""}</small>
+                        {!editing ? (
+                          <button
+                            className="tiny"
+                            disabled={busy}
+                            onClick={() => setEditRoles({ ...editRoles, [u.id]: u.roles })}
+                          >
+                            改角色
+                          </button>
+                        ) : (
+                          <div className="row">
+                            {roleOptions.map(([r, label]) => (
+                              <button
+                                key={r}
+                                type="button"
+                                className={"tiny" + (active.includes(r) ? " on" : "")}
+                                disabled={busy}
+                                onClick={() => toggleRole(u.id, u.roles, r)}
+                                title={`切换「${label}」`}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div className="row">
+                          {editing && changed && (
+                            <button
+                              className="tiny primary"
+                              disabled={busy}
+                              onClick={() => {
+                                changeRoles(u.id, active);
+                                const next = { ...editRoles };
+                                delete next[u.id];
+                                setEditRoles(next);
+                              }}
+                            >
+                              保存
+                            </button>
+                          )}
+                          {editing && (
+                            <button
+                              className="tiny"
+                              disabled={busy}
+                              onClick={() => {
+                                const next = { ...editRoles };
+                                delete next[u.id];
+                                setEditRoles(next);
+                              }}
+                            >
+                              取消
+                            </button>
+                          )}
+                          {u.id !== board?.me.id && (
+                            <button
+                              className="tiny danger"
+                              disabled={busy}
+                              onClick={() => removeMember(u.id, u.name)}
+                            >
+                              移除
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </>
+              ) : (
+                <p className="empty">当前身份无成员管理权限（需 TL 或管理员）。</p>
+              )}
+            </>
+          ),
           footer: (
             <button className="btn" onClick={close}>
               关闭
             </button>
           ),
         };
-      case "connect":
+      }
+      case "connect": {
+        // 安装方式选择界面：origin 取当前页面地址（服务挂在 nginx HTTPS 后，
+        // 用户浏览器里的 URL 就是正确的服务地址，客户端直拼，无需服务端下发）。
+        const origin = window.location.origin;
+        const installCmd = `curl -fsSL ${origin}/skill/install | bash`;
+        const agentPrompt = `请帮我全局安装 Xteam Skill（一次安装，本机所有 Agent 工具可用）：
+
+1. 下载 ${origin}/skill/xteam.tar.gz。
+2. 解压到 ~/.local/share/xteam-skill/xteam 作为唯一实体，确认该目录下直接存在 SKILL.md。若该目录已存在，先解压到临时目录再整体替换，不要留下新旧混合的文件。
+3. 检测本机已安装的 Agent 工具，在各自的用户级 skills 目录下建立名为 xteam 的符号链接指向上述实体（目录不存在就创建）：
+   - Claude Code → ~/.claude/skills/xteam
+   - Codex → ~/.codex/skills/xteam
+   - Qoder → ~/.qoder/skills/xteam
+   - OpenCode → ~/.config/opencode/skill/xteam（注意是单数 skill）
+   - Cursor → ~/.cursor/skills/xteam
+   - Gemini CLI → ~/.gemini/skills/xteam
+   - 通用约定目录（始终创建）→ ~/.agents/skills/xteam
+   判断"已安装"的依据是对应配置目录（如 ~/.claude、~/.codex）或命令是否存在；你自己所属的工具也在清单内，不要漏掉。遇到清单外的工具先问我，不要猜路径。
+   若某个位置已有同名条目但不是指向实体的软链接（例如旧的拷贝），先备份为 xteam.bak 再替换。若系统不支持软链接或该工具不跟随软链接，改为复制并明确告诉我。
+4. 完成后用 ls -l 列出全部已建链接和实体路径作为验证，并确认通过任一链接都能读到 SKILL.md。
+5. 以后升级只需重新下载并整体替换 ~/.local/share/xteam-skill/xteam，路径保持不变，所有链接自动生效。
+
+安装完成后，告诉我下一步如何配置：把 export XTEAM_BASE_URL=${origin} 和 export XTEAM_TOKEN=... 写入我的 shell 配置（~/.zshrc）并重新打开终端。令牌由我自己填写，不要让我在对话里提供；安装过程不写入任何令牌。`;
         return {
           label: "Agent 接入",
           title: "Agent 接入",
@@ -3964,9 +4202,58 @@ export default function Page() {
             <>
               <h2>使用 Xteam Skill</h2>
               <p style={{ margin: "12px 0" }}>
-                在 Claude Code、Codex 或 DSH 中加载同一份 Skill（skills/xteam），使用本人的访问凭据。凭据只经环境变量
-                XTEAM_TOKEN 传递，不要贴入聊天、日志或配置文件。
+                在 Claude Code、Codex 或 DSH 中加载同一份 Skill（skills/xteam），使用本人的访问凭据。
               </p>
+              <div className="switch" role="group" aria-label="安装方式">
+                {([
+                  ["self", "自己安装"],
+                  ["agent", "让 AI 安装"],
+                ] as const).map(([k, v]) => (
+                  <button
+                    key={k}
+                    className={agentInstall === k ? "on" : ""}
+                    aria-pressed={agentInstall === k}
+                    onClick={() => setAgentInstall(k)}
+                  >
+                    {v}
+                  </button>
+                ))}
+              </div>
+              {agentInstall === "self" ? (
+                <>
+                  <small>在本机终端执行下面这条命令（脚本会自动下载并解压 Skill）：</small>
+                  <div className="row" style={{ justifyContent: "space-between", margin: "8px 0 4px" }}>
+                    <code>{installCmd}</code>
+                    <button
+                      className="tiny primary"
+                      disabled={busy}
+                      onClick={() => void copyText(installCmd, "安装命令已复制")}
+                    >
+                      复制
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <small>把下面这段话直接复制给 AI，让它替你完成安装：</small>
+                  <div className="proof">“{agentPrompt}”</div>
+                  <div className="row" style={{ justifyContent: "flex-end", margin: "4px 0" }}>
+                    <button
+                      className="tiny primary"
+                      disabled={busy}
+                      onClick={() => void copyText(agentPrompt, "话术已复制")}
+                    >
+                      复制
+                    </button>
+                  </div>
+                </>
+              )}
+              <div className="proof">
+                <small>
+                  令牌与命令分离：上面的命令与话术都不含 token。访问凭据 XTEAM_TOKEN
+                  请在「个人令牌」里单独申领，经环境变量提供，不要贴入聊天、日志或配置文件。
+                </small>
+              </div>
               <div className="proof">
                 “
                 {devScoped
@@ -3974,7 +4261,7 @@ export default function Page() {
                   : "把移动端的登录回跳需求派给项目负责人，遇到阻塞时提醒我。"}
                 ”
               </div>
-              <h3>开发者可用的命令</h3>
+              <h3>可用的命令</h3>
               <div className="proof">
                 <p>
                   list · get · claim · progress · submit
@@ -3984,7 +4271,7 @@ export default function Page() {
                 </p>
                 <small>
                   领取、同步进度与提交验收由开发者（或其
-                  Agent）执行；初审与打回/验收需人工独立审核或 TL
+                  Agent）执行；TL 也可被派发并操作自己的任务。初审与打回/验收需人工独立审核或 TL
                   身份，派发需求需 TL 身份。
                 </small>
               </div>
@@ -4001,6 +4288,7 @@ export default function Page() {
             </button>
           ),
         };
+      }
       case "search":
         return {
           label: "搜索任务",
@@ -5852,7 +6140,7 @@ export default function Page() {
                 className="card"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (mode === "local" && authView === "email") void emailLogin();
+                  if (mode === "local") void emailLogin();
                   else reload();
                 }}
               >
@@ -5874,87 +6162,51 @@ export default function Page() {
                   </button>
                 ) : mode === "local" ? (
                   <>
-                    <div className="row authview" role="tablist">
-                      <button
-                        type="button"
-                        className={"chip" + (authView === "email" ? " on" : "")}
-                        onClick={() => setAuthView("email")}
+                    <label>
+                      邮箱
+                      <input
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="you@example.com"
+                        autoComplete="username"
+                      />
+                    </label>
+                    <label>
+                      密码
+                      <input
+                        type="password"
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="登录密码"
+                        autoComplete="current-password"
+                      />
+                    </label>
+                    <button disabled={busy} className="btn primary">
+                      进入工作台 →
+                    </button>
+                    <div className="row authlinks">
+                      <a
+                        href="#/forgot"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setAuthPage("forgot");
+                        }}
                       >
-                        邮箱登录
-                      </button>
-                      <button
-                        type="button"
-                        className={"chip" + (authView === "token" ? " on" : "")}
-                        onClick={() => setAuthView("token")}
+                        忘记密码？
+                      </a>
+                      <a
+                        href="#/register"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setAuthPage("register");
+                        }}
                       >
-                        访问凭据
-                      </button>
+                        还没有账号？申请加入
+                      </a>
                     </div>
-                    {authView === "email" ? (
-                      <>
-                        <label>
-                          邮箱
-                          <input
-                            type="email"
-                            required
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                            placeholder="you@example.com"
-                            autoComplete="username"
-                          />
-                        </label>
-                        <label>
-                          密码
-                          <input
-                            type="password"
-                            required
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            placeholder="登录密码"
-                            autoComplete="current-password"
-                          />
-                        </label>
-                        <button disabled={busy} className="btn primary">
-                          进入工作台 →
-                        </button>
-                        <div className="row authlinks">
-                          <a
-                            href="#/forgot"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              setAuthPage("forgot");
-                            }}
-                          >
-                            忘记密码？
-                          </a>
-                          <a
-                            href="#/register"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              setAuthPage("register");
-                            }}
-                          >
-                            还没有账号？申请加入
-                          </a>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <label>
-                          个人访问凭据
-                          <input
-                            type="password"
-                            required
-                            value={key}
-                            onChange={(e) => setKey(e.target.value)}
-                            placeholder="输入本地演示凭据或 API Key"
-                          />
-                        </label>
-                        <button disabled={busy} className="btn primary">
-                          进入工作台 →
-                        </button>
-                      </>
-                    )}
                   </>
                 ) : (
                   <p>正在连接…</p>
@@ -6128,7 +6380,7 @@ export default function Page() {
                     <Icon name="user" />
                     成员
                   </button>
-                  {isTl ? (
+                  {isTl && (
                     <button
                       className="btn primary"
                       onClick={() => setDialog({ kind: "edit" })}
@@ -6136,12 +6388,20 @@ export default function Page() {
                       <Icon name="plus" />
                       新建需求
                     </button>
+                  )}
+                  {isTl ? (
+                    <button
+                      className="btn"
+                      onClick={() => setDialog({ kind: "connect" })}
+                    >
+                      用 Agent 派发任务
+                    </button>
                   ) : devScoped ? (
                     <button
                       className="btn"
                       onClick={() => setDialog({ kind: "connect" })}
                     >
-                      Agent 接入
+                      用 Agent 领取任务
                     </button>
                   ) : null}
                 </div>

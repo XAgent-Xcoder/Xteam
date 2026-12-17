@@ -1,14 +1,18 @@
 import { logoCid, logoPng } from "./account-email.ts";
+import { resendEnabled, resendSend } from "./notify.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { store } from "./store.ts";
 
-// XT-107：邮件投递。两条轨道：
-// 1. SMTP（.local/smtp.json 存在时）：nodemailer 真实投递。
-// 2. 本地模拟（未配置 SMTP）：不联网，把邮件写进 mail_outbox 表，
+// XT-107：邮件投递。三条轨道，优先级从上到下：
+// 1. Resend（RESEND_API_KEY 已配置）：经 lib/notify.ts 的 resendSend 同步
+//    真实外发，与业务通知共用同一套配置与发信引擎。模板里的 CID logo
+//    转成 data URI 内嵌（Resend 不支持附件），其余正文不变。
+// 2. SMTP（.local/smtp.json 存在且未配 Resend）：nodemailer 真实投递。
+// 3. 本地模拟（两者都未配置）：不联网，把邮件写进 mail_outbox 表，
 //    一次性链接可在回执与「我的凭据」页查看。仅限非生产环境。
 //
-// 安全边界：正式环境（NODE_ENV=production）未配置 SMTP 时禁止展示链接，
-// 也不返回邮件正文——避免重置链接通过接口成为后门。
+// 安全边界：正式环境（NODE_ENV=production）未配置任何真实通道时禁止展示
+// 链接，也不返回邮件正文——避免重置链接通过接口成为后门。
 
 export type SmtpConfig = {
   host: string;
@@ -39,11 +43,12 @@ export function canRevealLinks(): boolean {
 }
 
 export type SendResult =
+  | { channel: "resend"; sent: true }
   | { channel: "smtp"; sent: true }
   | { channel: "simulated"; sent: true; outboxId: number }
-  | { channel: "smtp" | "simulated"; sent: false; error: string; outboxId: number };
+  | { channel: "resend" | "smtp" | "simulated"; sent: false; error: string; outboxId: number };
 
-// 发送一封邮件。SMTP 配置存在则真实投递，失败或无配置则落 mail_outbox。
+// 发送一封邮件。Resend 配置存在则真实外发，其次 SMTP，再落 mail_outbox 模拟。
 // 失败不抛异常——审批结果与链接签发仍成立，调用方决定是否补发。
 export async function sendMail(args: {
   org: string;
@@ -52,6 +57,51 @@ export async function sendMail(args: {
   text: string;
   html?: string;
 }): Promise<SendResult> {
+  // Resend 优先：配置了 key 即真实外发，准入邮件与业务通知同一引擎。
+  // 失败不抛异常，落 mail_outbox 的 failed 行留 error 供补发，与 SMTP 轨道同语义
+  if (resendEnabled()) {
+    try {
+      const result = resendSend({
+        to: [args.to],
+        subject: args.subject,
+        html:
+          args.html?.replaceAll(
+            `cid:${logoCid}`,
+            `data:image/png;base64,${logoPng}`,
+          ) ?? args.text,
+      });
+      if (result.error)
+        return {
+          channel: "resend",
+          sent: false,
+          error: result.error,
+          outboxId: recordSimulatedMail({
+            org: args.org,
+            to: args.to,
+            subject: args.subject,
+            text: args.text,
+            status: "failed",
+            error: result.error,
+          }),
+        };
+      return { channel: "resend", sent: true };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        channel: "resend",
+        sent: false,
+        error: message,
+        outboxId: recordSimulatedMail({
+          org: args.org,
+          to: args.to,
+          subject: args.subject,
+          text: args.text,
+          status: "failed",
+          error: message,
+        }),
+      };
+    }
+  }
   const smtp = loadSmtp();
   if (smtp) {
     try {

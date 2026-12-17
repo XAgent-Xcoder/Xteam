@@ -253,8 +253,12 @@ export function dispatch(
         db
           .prepare("SELECT * FROM projects WHERE org=? AND id=?")
           .get(me.org, key)) as Project | undefined;
+    // 负责人校验：TL 与 dev 是包含关系——TL 也能领任务、开发、被派发。
+    // 故有效负责人为「角色含 dev 或 tl」的成员，纯 review/admin 仍不可被派发
     const validDev = (id: string) =>
-      me.users.some((u) => u.id === id && u.roles.includes("dev"));
+      me.users.some(
+        (u) => u.id === id && (u.roles.includes("dev") || u.roles.includes("tl")),
+      );
     // 需求归属项目：名称命中即归属已有项目；未命中则以该名新建项目并归属。
     // 新建项目的默认负责人留空（owner=null），派发时必须显式指定负责人，
     // 绝不猜测或随机指定；ID 沿用 `<org>/<name>` 约定，与项目治理保持一致
@@ -430,6 +434,7 @@ export function dispatch(
           name: me.name,
           role: me.role,
           roles: me.roles,
+          org: me.org,
           orgName: me.orgName,
         },
         projects: projectsOf(),
@@ -1943,8 +1948,10 @@ export function dispatch(
       if (path.length === 3) {
         const input = scheduleApply.parse(body);
         check(row.version === input.version, 409, "任务已更新，请重新读取");
+        // TL 包含 dev 逻辑：负责人（dev 或被派发给 TL 本人）均可申请工期
         check(
-          me.roles.includes("dev") && spec.assignee === me.id,
+          (me.roles.includes("dev") || me.roles.includes("tl")) &&
+            spec.assignee === me.id,
           403,
           "仅任务负责人可申请调整工期",
         );
@@ -2061,8 +2068,10 @@ export function dispatch(
         const input = designCreate.parse(body);
         check(row.version === input.version, 409, "任务已更新，请重新读取");
         check(row.status === 1, 409, "仅开发中的任务可提交技术方案");
+        // TL 包含 dev 逻辑：负责人（dev 或被派发给 TL 本人）均可提交方案
         check(
-          me.roles.includes("dev") && spec.assignee === me.id,
+          (me.roles.includes("dev") || me.roles.includes("tl")) &&
+            spec.assignee === me.id,
           403,
           "仅任务负责人可提交技术方案",
         );
@@ -2227,25 +2236,38 @@ export function dispatch(
         "请提供进度内容：note 或已完成/下一步/阻塞/预期日期/风险至少一项",
       );
     }
+    // 开发动作（claim/progress/submit）由任务负责人执行：TL 与 dev 是包含关系，
+    // TL 也能领任务、报进度、提交交付，故 role 校验放宽为「dev 或 tl」。
     // 初审通过/打回（pass/fail）由独立审核角色与 TL 共同承担：TL 是当前最终把关人，
-// 拥有全部任务权限；独立审核角色保留初审职责（产品承诺「初审独立于 TL」不撤销）。
-// 两者都不能对自己交付的任务做初审，独立性校验见下方 assignee 判断
+    // 拥有全部任务权限；独立审核角色保留初审职责（产品承诺「初审独立于 TL」不撤销）。
+    // 两者都不能对自己交付的任务做初审，独立性校验见下方 assignee 判断
     const allowed: Record<string, [string | string[], number, number]> = {
-      claim: ["dev", 0, 1],
-      progress: ["dev", 1, 1],
-      submit: ["dev", 1, 2],
+      // 开发动作：负责人可执行。TL 与 dev 是包含关系（TL 也能领任务/开发），
+      // 故角色放宽为 dev 或 tl；归属约束见下方 assignee 校验
+      claim: [["dev", "tl"], 0, 1],
+      progress: [["dev", "tl"], 1, 1],
+      submit: [["dev", "tl"], 1, 2],
       pass: [["review", "tl"], 2, 2],
       fail: [["review", "tl"], 2, 1],
       reject: ["tl", 2, 1],
       accept: ["tl", 2, 3],
     };
     check(Object.hasOwn(allowed, kind), 404, "操作不存在");
+    // 结构为 [role, from, to]；role 是单角色字符串或角色数组（多角色任一即可）
     const [role, from, to] = allowed[kind];
+    const roleSpec = Array.isArray(role) ? role : [role];
     // 权限判定只在服务端：客户端（含 Skill）只需发起操作，不得自行推断谁有权
-    const permitted = Array.isArray(role)
-      ? role.some((r) => me.roles.includes(r))
-      : me.roles.includes(role);
+    const permitted = roleSpec.some((r) => me.roles.includes(r));
     check(permitted, 403, "无权执行此操作");
+    // 开发动作（claim/progress/submit）要求操作者是任务负责人：dev 天然如此，
+    // TL 以负责人身份执行时只能操作派发给自己本人的任务，不得越权领/提交他人任务
+    if ((kind === "claim" || kind === "progress" || kind === "submit") &&
+        me.roles.includes("tl") && !me.roles.includes("dev"))
+      check(
+        JSON.parse(row.spec).assignee === me.id,
+        403,
+        "TL 只能操作派发给自己本人的任务",
+      );
     // 交付人不能对本人交付的任务做独立审核或最终验收，即使兼任审核或 TL
     if (kind !== "claim" && kind !== "progress" && kind !== "submit")
       check(

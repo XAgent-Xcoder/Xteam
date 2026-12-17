@@ -20,10 +20,10 @@ pnpm run init
 pnpm dev
 ```
 
-打开 http://127.0.0.1:3100 。初始化只执行一次，已有凭据时会拒绝覆盖。使用本机终端复制指定演示身份的凭据，在网页粘贴登录。以下命令适用于 macOS，将 tl 替换为 lin、chen 或 review 可切换身份。
+打开 http://127.0.0.1:3100 。初始化只执行一次，已有凭据时会拒绝覆盖。网页登录只保留邮箱密码入口：首个 TL 可用初始化生成的演示凭据登录（终端复制后以 Bearer 方式调用 API，或见「在开发者终端使用 Skill」），再经「成员」管理台邀请真实成员入组，受邀者点邮件链接设密码后即以邮箱登录。演示凭据是恢复入口，不是常规登录方式。
 
 ```sh
-node -p "require('./.local/keys.json').tl" | tr -d '\n' | pbcopy
+node -p "require('./.local/keys.json').tl"   # 首个 TL 的演示凭据（恢复入口，勿外发）
 ```
 
 | 身份 | 演示操作 |
@@ -36,6 +36,14 @@ node -p "require('./.local/keys.json').tl" | tr -d '\n' | pbcopy
 用不同浏览器标签页分别登录，操作后点刷新。登录凭据只在当前页面内存中保存。演示密钥和 SQLite 数据存放于 .local，勿提交、共享或部署到公网。拥有本机目录读取权限的人能够获取所有演示角色。
 
 ## 在开发者终端使用 Skill
+
+远程团队可一行命令安装，无需克隆仓库：
+
+```sh
+curl -fsSL https://<你的服务域名>/skill/install | bash
+```
+
+脚本做全局安装：实体只放一份在 ~/.local/share/xteam-skill/xteam，再为本机已装的每个 Agent 工具建符号链接指向它——Claude Code（~/.claude/skills/xteam）、Codex（~/.codex/skills/xteam）、Qoder（~/.qoder/skills/xteam）、OpenCode（~/.config/opencode/skill/xteam，注意单数 skill）、Cursor（~/.cursor/skills/xteam）、Gemini CLI（~/.gemini/skills/xteam），以及始终创建的通用约定目录（~/.agents/skills/xteam）；XTEAM_SKILL_DIRS 可追加自定义。已装判定为对应配置目录或命令存在，遇旧的实体拷贝会先备份为 xteam.bak 再换软链。一次安装，所有工具共享同一份；重跑同一命令即升级，链接自动指向新版本，永远与服务端同版本。令牌不拼进安装命令，装完另行申领个人令牌后配置 `export XTEAM_TOKEN=<你的令牌>` 与 `export XTEAM_BASE_URL=<你的服务域名>`（令牌签发见[个人令牌](#个人令牌)，地址与安全约束见[远程接入](#远程接入)）。
 
 仅在本机演示环境，使用以下命令给当前终端配置林青的身份。只向开发 Agent 提供自己的 XTEAM_TOKEN。将 skills/xteam 作为完整目录交给支持该格式的 Agent，或直接调用脚本。
 

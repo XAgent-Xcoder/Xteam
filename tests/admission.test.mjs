@@ -195,3 +195,30 @@ test("待审邮件定位单次申请，仅 TL 可处理，过期申请不能误�
   assert.equal((await decide(keys.tl, requestedAt)).status, "removed");
   await assert.rejects(decide(keys.tl, requestedAt), {status:404});
 });
+
+test("公开端点容忍失效会话 Cookie：匿名申请不 401，受保护端点仍被拒", async (t) => {
+  const { keys } = sandbox(t);
+  await resetAuth();
+  const a = await import("../lib/admission.ts");
+  // 浏览器残留的过期会话 Cookie 不能让公开端点变 401（否则「没账号才能申请、
+  // 申请却要登录」死循环）；受保护端点照旧拒绝失效会话
+  const stale = "stale-session-0000";
+  assert.deepEqual(
+    await a.admissionDispatch(["register"], "POST", "", { name: "匿名甲", email: "anon@x.com" }, stale),
+    { accepted: true, status: "pending" },
+  );
+  assert.deepEqual(
+    await a.admissionDispatch(["forgot-password"], "POST", "", { email: "anon@x.com" }, stale),
+    { ok: true },
+  );
+  // 反例：失效会话不能当 TL 看待审列表，401
+  await assert.rejects(
+    () => a.admissionDispatch(["requests"], "GET", "", null, stale),
+    { status: 401 },
+  );
+  // 对照组：完全匿名（无令牌、无会话）是 403 不是 401，证明受保护端点没被放开
+  await assert.rejects(
+    () => a.admissionDispatch(["requests"], "GET", "", null),
+    { status: 403 },
+  );
+});

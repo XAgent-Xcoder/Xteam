@@ -54,16 +54,20 @@ const memberRoles = z
   .object({ org: idField, member: idField, roles: rolesField })
   .strict();
 
-function requireAdmin(
+// 成员管理权：TL 与 admin 均可（与前端「成员」台的 canManage 一致）。
+// 早期只有 admin，导致纯 TL 账号看得见管理台、每个操作却 403
+function requireMemberManager(
   db: ReturnType<typeof store>,
   member: string,
   org: string,
 ) {
   const row = membership(db, member, org);
   check(
-    row && row.status === "active" && row.roles.includes("admin"),
+    row &&
+      row.status === "active" &&
+      (row.roles.includes("admin") || row.roles.includes("tl")),
     403,
-    "仅组织管理员可管理成员",
+    "仅团队负责人或组织管理员可管理成员",
   );
 }
 
@@ -158,7 +162,7 @@ function createInvitation(
   body: unknown,
 ) {
   const input = inviteCreate.parse(body);
-  requireAdmin(db, me.id, input.org);
+  requireMemberManager(db, me.id, input.org);
   check(
     db.prepare("SELECT id FROM organizations WHERE id=?").get(input.org),
     404,
@@ -317,7 +321,7 @@ export function dispatch(
         path[1] === "remove"
           ? memberRemove.parse(body)
           : memberRoles.parse(body);
-      requireAdmin(db, actor.id, input.org);
+      requireMemberManager(db, actor.id, input.org);
       const row = membership(db, input.member, input.org);
       check(row, 404, "成员不存在");
       if (path[1] === "roles") {

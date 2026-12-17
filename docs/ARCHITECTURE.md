@@ -8,7 +8,7 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 ## 注册登录与退出
 
-环境变量驱动：SUPABASE_URL 与 SUPABASE_ANON_KEY 齐备时启用 Supabase Auth（另需 SUPABASE_JWT_SECRET，服务端据此自行验签 HS256 访问令牌），未配置时回落本地演示身份，既有行为与测试不变。服务端从已验证会话取人：lib/auth.ts 校验签名、过期时间与签发方，再查 revoked_sessions 撤销名单，最后按邮箱匹配 team.json 成员（lib/identity.ts 的 resolveMember），无匹配成员返回 403"尚未加入组织"。GET /api/auth/config 下发客户端初始化配置（anon key 为公开凭据），POST /api/auth/logout 服务端撤销当前会话（按 jti 或令牌摘要记录，随过期自动清理），退出后旧凭据立即失效，未验证身份的任意字段不被采信。前端使用 supabase-js：Google 登录的 redirectTo 保留登录前页面地址，刷新后经 INITIAL_SESSION 恢复同一身份，访问令牌过期先续期再重试一次，退出或换账号时整体重置看板状态，避免残留前一账号缓存。
+三种登录模式由环境变量切换：XT-107 邮箱登录（XTEAM_EMAIL_AUTH=1 或配置 BETTER_AUTH_SECRET）为正式路径——Better Auth 签发 HttpOnly 会话 Cookie，服务端按会话查 user→members 映射取人，准入（申请/批准/直接邀请/首次设密/重置）走 lib/admission.ts 与 lib/betterauth.ts，一次性链接 24 小时用后即焚；SUPABASE_URL 与 SUPABASE_ANON_KEY 齐备时为可选的 Supabase Auth 模式（另需 SUPABASE_JWT_SECRET，服务端自行验签 HS256 访问令牌），网页登录墙仅保留邮箱登录入口，凭据粘贴登录不再出现在 UI；两者都未配置时回落本地演示身份（keys.json），既有行为与测试不变。服务端从已验证会话取人：lib/auth.ts 校验签名、过期时间与签发方，再查 revoked_sessions 撤销名单，最后按邮箱匹配 team.json 成员（lib/identity.ts 的 resolveMember），无匹配成员返回 403"尚未加入组织"。GET /api/auth/config 下发客户端初始化配置（anon key 为公开凭据），POST /api/auth/logout 服务端撤销当前会话（按 jti 或令牌摘要记录，随过期自动清理），退出后旧凭据立即失效，未验证身份的任意字段不被采信。前端使用 supabase-js：Google 登录的 redirectTo 保留登录前页面地址，刷新后经 INITIAL_SESSION 恢复同一身份，访问令牌过期先续期再重试一次，退出或换账号时整体重置看板状态，避免残留前一账号缓存。
 
 ## 组织与成员管理
 
@@ -22,7 +22,7 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 | POST /api/members/remove | 组织 admin | 移除成员，所有请求重查状态，现有凭据立即失效 |
 | POST /api/members/roles | 组织 admin | 变更角色，多角色即时生效；已移除成员须先重新邀请 |
 
-关键规则：过期或已使用的邀请被拒（403/409）；已移除成员凭据立即失效（403）；跨组织读写与成员管理被拒，任务归属继续按 task_orgs 过滤；兼任 TL 或审核的交付人不能对本人交付的任务 pass/fail/reject/accept（lib/workflow.ts 在角色校验后做独立性校验）。同一凭据属于多个组织时暂不支持切换（409），组织切换留给团队看板任务（XT-106）。400 参数错误，404 邀请或成员不存在，409 编号或邀请重复。
+关键规则：过期或已使用的邀请被拒（403/409）；已移除成员凭据立即失效（403）；跨组织读写与成员管理被拒，任务归属继续按 task_orgs 过滤；交付人不能对本人交付的任务 pass/fail/reject/accept（lib/workflow.ts 在角色校验后做独立性校验）；初审与最终验收可由同一人完成（第六轮：TL 为最终把关人），自审约束仅剩「不能审本人交付」。同一凭据属于多个组织时暂不支持切换（409），组织切换留给团队看板任务（XT-106）。400 参数错误，404 邀请或成员不存在，409 编号或邀请重复。
 
 ## 个人令牌
 
@@ -233,11 +233,11 @@ request_keys 表结构（任务 spec 与批次映射不重复落库）：
 
 通知队列落在 lib/store.ts 的 notifications 表（XT-304）：派发（assign，含批量派发 batch_key）、打回（reject/fail）与日报发送（daily_report）在各自业务事务内落一条 pending 待发行（payload 只存任务或日报摘要，不含令牌等敏感信息；收件人为空不落行），发送端独立于业务事务。POST /api/notifications/send（仅 TL，可选 channel 按渠道过滤）批量投递本组织的 pending 与 failed 行：发送前重查 memberships（收件人已移除或非 active 置 skipped，不投任何内容），按 (event_kind, recipient, channel, task) 去重（同一任务的同一事件同键已有 sent 记录置 skipped，不同任务的派发各自送达）；不挂任务的事件（如日报）按 payload 摘要去重（日报 payload 含幂等键，不同报告日各自送达），每次投递 attempts+1，成功置 sent 并记 sent_at，失败置 failed 并把可读原因写入 last_error；通知失败不回滚已派任务，failed 行随下次 send 重试。GET /api/notifications（仅 TL，按组织隔离）列出本组织全部行，GET /api/notifications/inbox 供成员查看本人已送达的摘要（联调用模拟收件箱）。
 
-渠道适配器在 lib/notify.ts：每个渠道实现同步的 send(payload, recipient)，返回成功或失败原因；发送端按行上的 channel 选择适配器，未登记的渠道按「未接入」模拟失败。内置渠道：inbox 为模拟收件箱，投递恒成功且不联网，是缺省渠道；webhook 为通用 Webhook，投递内容为 JSON POST `{ event, recipient, payload }`（event 即事件类型，payload 即任务或日报摘要），外发前剔除 token、secret、password、authorization、api_key、cookie、credential 等键名的字段（含嵌套），不含令牌。
+渠道适配器在 lib/notify.ts：每个渠道实现同步的 send(payload, recipient)，返回成功或失败原因；发送端按行上的 channel 选择适配器，未登记的渠道按「未接入」模拟失败。内置渠道：inbox 为模拟收件箱，投递恒成功且不联网，是缺省渠道；webhook 为通用 Webhook；email 为 Resend 邮件渠道（XTEAM_NOTIFY_CHANNEL=email 启用，RESEND_API_KEY 必填，经 lib/notify.ts 的 resendSend 同步 REST 投递，与业务通知和 XT-107 准入邮件共用同一发信引擎）；投递内容为 JSON POST `{ event, recipient, payload }`（event 即事件类型，payload 即任务或日报摘要），外发前剔除 token、secret、password、authorization、api_key、cookie、credential 等键名的字段（含嵌套），不含令牌。
 
 Webhook 配置（环境变量，默认关闭）：新通知行的渠道由 XTEAM_NOTIFY_CHANNEL 决定，缺省 inbox，设为 webhook 时改走 Webhook 渠道，其他取值一律按 inbox；接收地址由 XTEAM_NOTIFY_WEBHOOK_URL 提供（仅 http/https）。未配置地址时该渠道投递失败并在 last_error 注明「未配置」，配置后重试即可送达，不影响已派任务。投递在 send 请求内同步执行（curl 子进程，单条上限 5 秒，不跟随重定向，并忽略本机 curlrc，避免其中的 location 等选项改写上述行为），仅 2xx 视为送达；连接被拒绝、超时、TLS 失败与非 2xx 均置 failed，原因按 curl 退出码或 HTTP 状态码归类且不含地址（地址可能含凭据，不写入 last_error、事件或日志），供下次 send 重试。因同步阻塞，待发行较多时按 channel 分批调用 send。
 
-最终渠道定为邮件：正式接入时新增 email 适配器（SMTP/邮件服务商），通知渠道默认走邮件；当前 inbox 模拟收件箱与 webhook 保留为演示手段，行为不变。时区固定中国时间（UTC+8，分钟偏移 480），暂不强制组织可配。
+邮件渠道已正式接入（第七轮，2026-12-17）：Resend REST API 为唯一发信引擎——业务通知（派发/打回/日报）经 notifications 表的 email 渠道按被通知成员的真实邮箱动态分发（发送端查 members.email，无邮箱的成员置 skipped 并注明，不投兜底地址）；XT-107 准入邮件（申请提醒/设密/邀请/拒绝/重置）在 lib/mailer.ts 里同样优先走 Resend（HTML 模板的 CID logo 转 data URI），未配 RESEND_API_KEY 时回落本地模拟收件箱（mail_outbox）。inbox 与 webhook 保留为演示手段，行为不变。时区固定中国时间（UTC+8，分钟偏移 480），暂不强制组织可配。
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|
