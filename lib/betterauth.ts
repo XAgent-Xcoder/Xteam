@@ -122,6 +122,17 @@ export async function provisionUser(args: {
   return user.id;
 }
 
+// 更新 Better Auth 账号的显示名。受邀者首次设密时填的名字用在这里；
+// 申请批准后设密的成员已在审批时落名，不需要再改。
+export async function updateUserName(args: {
+  userId: string;
+  name: string;
+}): Promise<void> {
+  const { auth } = await getAuthAsync();
+  const ctx = await auth.$context;
+  await ctx.internalAdapter.updateUser(args.userId, { name: args.name });
+}
+
 // 为已开通账号写入/覆写密码。凭据行的 providerId 恒为 'credential'、
 // accountId 即 userId——这是 Better Auth 邮箱密码登录的凭据行，
 // 只写 user 表密码登录会查不到。

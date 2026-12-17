@@ -1,3 +1,4 @@
+import { logoCid, logoPng } from "./account-email.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { store } from "./store.ts";
 
@@ -49,6 +50,7 @@ export async function sendMail(args: {
   to: string;
   subject: string;
   text: string;
+  html?: string;
 }): Promise<SendResult> {
   const smtp = loadSmtp();
   if (smtp) {
@@ -65,6 +67,13 @@ export async function sendMail(args: {
         to: args.to,
         subject: args.subject,
         text: args.text,
+        ...(args.html ? {
+          html: args.html,
+          attachments: [{
+            filename: "xteam.png", cid: logoCid, contentType: "image/png",
+            content: Buffer.from(logoPng, "base64"), contentDisposition: "inline" as const,
+          }],
+        } : {}),
       });
       return { channel: "smtp", sent: true };
     } catch (error) {

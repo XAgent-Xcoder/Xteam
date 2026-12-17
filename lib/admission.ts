@@ -1,9 +1,10 @@
+import { accountEmail } from "./account-email.ts";
 import { randomBytes, createHash } from "node:crypto";
 import { z } from "zod";
 import { check, Failure } from "./identity.ts";
 import { store } from "./store.ts";
 import { sendMail, canRevealLinks, readSimulatedInbox } from "./mailer.ts";
-import { provisionUser, setCredential, authEnabled } from "./betterauth.ts";
+import { provisionUser, setCredential, authEnabled, updateUserName } from "./betterauth.ts";
 import { authenticate } from "./auth.ts";
 
 // XT-107：单组织邮箱准入。本模块只负责「谁可以进来」这件事——
@@ -30,6 +31,7 @@ export const decideInput = z
   .object({
     email: z.string().trim().toLowerCase().pipe(z.email().max(200)),
     approve: z.boolean(),
+    requestedAt: z.string().optional(),
     note: z.string().trim().max(500).optional(),
   })
   .strict();
@@ -42,10 +44,18 @@ export const passwordInput = z
   .object({
     token: z.string().trim().min(20).max(200),
     password: z.string().min(8).max(200),
+    // 受邀者首次设密时可填显示名；申请批准后设密的成员已存名字，不必再填
+    name: z.string().trim().min(1).max(120).optional(),
   })
   .strict();
 
 export const forgotInput = z
+  .object({ email: z.string().trim().toLowerCase().pipe(z.email().max(200)) })
+  .strict();
+
+// 管理员直接邀请：TL 填收件邮箱即可，跳过「申请→审批」。对方点链接设密码
+// （可顺便填显示名）即完成注册，账号就是该邮箱。
+export const inviteInput = z
   .object({ email: z.string().trim().toLowerCase().pipe(z.email().max(200)) })
   .strict();
 
@@ -137,6 +147,8 @@ export function register(
     // removed → 允许重新申请，落到下方建记录
   }
   const member = memberIdOf(email);
+  const created = nowIso();
+  let requestId: number;
   const db = store();
   try {
     db.exec("BEGIN");
@@ -148,10 +160,11 @@ export function register(
       "INSERT INTO memberships(member, org, roles, status) VALUES(?,?,?,?) " +
         "ON CONFLICT(member, org) DO UPDATE SET status=excluded.status",
     ).run(member, ADMISSION_ORG, JSON.stringify([]), "pending");
-    db.prepare(
+    const signup = db.prepare(
       "INSERT INTO signup_requests(org, member, email, name, status, created) VALUES(?,?,?,?,?,?) " +
-        "ON CONFLICT(org, email) DO UPDATE SET status='pending', name=excluded.name, created=excluded.created",
-    ).run(ADMISSION_ORG, member, email, input.name, "pending", nowIso());
+        "ON CONFLICT(org, email) DO UPDATE SET status='pending', name=excluded.name, created=excluded.created RETURNING id",
+    ).get(ADMISSION_ORG, member, email, input.name, "pending", created) as { id: number };
+    requestId = signup.id;
     db.exec("COMMIT");
   } catch (e) {
     try { db.exec("ROLLBACK"); } catch { /* already rolled back */ }
@@ -159,12 +172,14 @@ export function register(
   } finally {
     db.close();
   }
-  // 通知 TL（本地模拟落库，SMTP 真实投递）
+  // 重新申请会复用行号，链接同时标识申请时间，不携带邮箱和授权凭据。
+  const base = process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100";
+  const link = base + "#/admission/" + requestId + "?at=" + encodeURIComponent(created);
+  const recipient = z.email().safeParse(process.env.XTEAM_TL_EMAIL?.trim());
   void sendMail({
     org: ADMISSION_ORG,
-    to: `${member}@tl-notify.local`,
-    subject: `新成员申请：${input.name} <${email}>`,
-    text: `有人申请加入组织「${ADMISSION_ORG}」：\n\n姓名：${input.name}\n邮箱：${email}\n\n请在工作台「待审申请」中批准或拒绝。`,
+    to: recipient.success ? recipient.data : `${member}@tl-notify.local`,
+    ...accountEmail({ kind: "request", name: input.name, email, org: ADMISSION_ORG, link }),
   });
   return { accepted: true, status: "pending" };
 }
@@ -182,6 +197,11 @@ export async function decide(
     throw new Failure(404, "申请不存在或已被处理");
   const db = store();
   try {
+    if (input.requestedAt !== undefined) {
+      check(db.prepare(
+        "SELECT 1 FROM signup_requests WHERE org=? AND email=? AND created=? AND status='pending'",
+      ).get(ADMISSION_ORG, input.email, input.requestedAt), 409, "申请已更新，请打开最新邮件");
+    }
     if (input.approve) {
       // 分配 dev 角色，置为 unclaimed（等待设密）
       db.prepare(
@@ -204,8 +224,7 @@ export async function decide(
       await sendMail({
         org: ADMISSION_ORG,
         to: input.email,
-        subject: "设置你的 Xteam 登录密码",
-        text: `你好 ${row.name}，\n\n你的申请已通过。请在 24 小时内点击以下链接设置密码：\n\n${link}\n\n过期或已使用后需联系 TL 补发。`,
+        ...accountEmail({ kind: "setup", name: row.name, link }),
       });
       void authUserId; void expires;
       return { ok: true, status: "unclaimed" };
@@ -219,11 +238,72 @@ export async function decide(
       await sendMail({
         org: ADMISSION_ORG,
         to: input.email,
-        subject: "Xteam 申请未通过",
-        text: `你好 ${row.name}，\n\n很遗憾你的申请未通过审核。如有异议请联系组织 TL。\n\n${input.note ? `备注：${input.note}` : ""}`,
+        ...accountEmail({ kind: "rejected", name: row.name, note: input.note }),
       });
       return { ok: true, status: "removed" };
     }
+  } finally {
+    db.close();
+  }
+}
+
+// 管理员直接邀请：TL 给收件邮箱发邀请，跳过「申请→审批」。对方点链接设密码
+// （可顺便填显示名）即完成注册，账号就是该邮箱。受邀者设密前是 unclaimed
+// 状态，不能调用业务 API，与申请批准的 unclaimed 一致。
+// 已激活（active）邮箱再邀请会被拒（不重建账号、不覆盖角色）；
+// 待审 / unclaimed 状态直接补发邀请邮件（不重复开通）。
+export async function invite(
+  input: z.infer<typeof inviteInput>,
+  actor: { id: string; org: string; roles: string[]; name: string },
+): Promise<{ ok: true; status: "unclaimed" | "active"; reinvited?: boolean }> {
+  check(actor.roles.includes("tl"), 403, "仅 TL 可邀请成员");
+  const email = input.email.toLowerCase();
+  const existing = findByEmail(email);
+  const db = store();
+  try {
+    // 已激活：不重建账号、不覆盖角色，明确告知
+    if (existing?.status === "active")
+      throw new Failure(409, "该邮箱已是激活成员，无需重复邀请");
+    if (existing && existing.status === "unclaimed") {
+      // 已有未设密资格：补发邀请邮件，不重复开通
+      const { token } = issueLink(existing.member, ADMISSION_ORG, "setup");
+      const link = `${process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100"}#/set-password?token=${token}`;
+      await sendMail({
+        org: ADMISSION_ORG,
+        to: email,
+        ...accountEmail({ kind: "invite", email, inviterName: actor.name, link }),
+      });
+      return { ok: true, status: "unclaimed", reinvited: true };
+    }
+    if (existing && existing.status === "pending")
+      throw new Failure(409, "该邮箱已在等待审批，请直接审批而不是重复邀请");
+    // 新邮箱或 removed：建成员（显示名先用邮箱兜底，受邀者设密时可改）、
+    // unclaimed 资格、dev 角色、开通 Better Auth 账号
+    const member = memberIdOf(email);
+    db.prepare(
+      "INSERT OR IGNORE INTO members(id, name, email) VALUES(?,?,?)",
+    ).run(member, email, email);
+    db.prepare(
+      "INSERT INTO memberships(member, org, roles, status) VALUES(?,?,?,?) " +
+        "ON CONFLICT(member, org) DO UPDATE SET status=excluded.status, roles=excluded.roles",
+    ).run(member, ADMISSION_ORG, JSON.stringify(["dev"]), "unclaimed");
+    let authUserId: string | null = null;
+    if (authEnabled()) {
+      authUserId = await provisionUser({ name: email, email });
+      db.prepare("UPDATE members SET auth_user_id=? WHERE id=?").run(
+        authUserId,
+        member,
+      );
+    }
+    const { token, expires } = issueLink(member, ADMISSION_ORG, "setup");
+    const link = `${process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100"}#/set-password?token=${token}`;
+    await sendMail({
+      org: ADMISSION_ORG,
+      to: email,
+      ...accountEmail({ kind: "invite", email, inviterName: actor.name, link }),
+    });
+    void authUserId; void expires;
+    return { ok: true, status: "unclaimed" };
   } finally {
     db.close();
   }
@@ -268,6 +348,21 @@ export async function consumeLinkAndSetPassword(
     const row = db
       .prepare("SELECT member, purpose FROM auth_links WHERE token=?")
       .get(input.token) as { member: string; purpose: "setup" | "reset" } | undefined;
+    // 受邀者首次设密时填的显示名回填到 members 与 Better Auth 账号。
+    // 申请批准的成员 members.name 已是真实名字，这里只补 invited 场景。
+    if (input.name && row.purpose === "setup") {
+      db.prepare("UPDATE members SET name=? WHERE id=?").run(
+        input.name,
+        row.member,
+      );
+      if (authEnabled()) {
+        const authRow = db
+          .prepare("SELECT auth_user_id FROM members WHERE id=?")
+          .get(row.member) as { auth_user_id: string | null } | undefined;
+        if (authRow?.auth_user_id)
+          await updateUserName({ userId: authRow.auth_user_id, name: input.name });
+      }
+    }
     // 设密码：走 Better Auth（缓存的另一条连接），不再包在我的事务里，避免锁冲突
     if (authEnabled()) {
       const authRow = db
@@ -305,8 +400,7 @@ export async function forgotPassword(input: z.infer<typeof forgotInput>): Promis
     await sendMail({
       org: ADMISSION_ORG,
       to: input.email,
-      subject: "重置你的 Xteam 密码",
-      text: `你好，\n\n点击以下链接重置密码（24 小时内有效）：\n\n${link}\n\n如非本人操作请忽略此邮件。`,
+      ...accountEmail({ kind: "reset", link }),
     });
   }
   // 不暴露邮箱是否存在
@@ -380,6 +474,11 @@ export async function admissionDispatch(path: string[], method: string, token: s
     check(isTl, 403, "仅 TL 可审批申请");
     const input = decideInput.parse(body);
     return decide(input, me!);
+  }
+  if (method === "POST" && seg[0] === "invite") {
+    check(isTl, 403, "仅 TL 可邀请成员");
+    const input = inviteInput.parse(body);
+    return invite(input, me!);
   }
   if (method === "POST" && seg[0] === "forgot-password") {
     const input = forgotInput.parse(body);

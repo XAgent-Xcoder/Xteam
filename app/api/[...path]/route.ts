@@ -20,6 +20,7 @@ async function handle(
     if (path[0] === "register" ||
         path[0] === "requests" ||
         path[0] === "decide" ||
+        path[0] === "invite" ||
         path[0] === "forgot-password" ||
         path[0] === "set-password" ||
         path[0] === "outbox")

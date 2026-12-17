@@ -165,3 +165,33 @@ test("权限与并发：非 TL 不能审批；链接只能成功消费一次", a
   assert.equal(ok, 1, "并发消费应只有一次成功");
   assert.equal(failed, 1);
 });
+test("待审邮件定位单次申请，仅 TL 可处理，过期申请不能误批", async (t) => {
+  const { keys } = sandbox(t);
+  await resetAuth();
+  const a = await import("../lib/admission.ts");
+  const mail = await import("../lib/mailer.ts");
+  const email = "applicant@example.org";
+  const saved = process.env.XTEAM_TL_EMAIL;
+  process.env.XTEAM_TL_EMAIL = "lead@example.org";
+  t.after(() => {
+    if (saved === undefined) delete process.env.XTEAM_TL_EMAIL;
+    else process.env.XTEAM_TL_EMAIL = saved;
+  });
+  a.register({ name: "测试申请", email });
+  const [item] = mail.readSimulatedInbox({ org: "demo" });
+  assert.equal(item.recipient, "lead@example.org");
+  const link = item.body.match(/#\/admission\/(\d+)\?at=(\S+)/);
+  assert.ok(link);
+  const requestedAt = decodeURIComponent(link[2]);
+  const [entry] = await a.admissionDispatch(["requests"], "GET", keys.tl, null);
+  assert.equal(entry.id, Number(link[1]));
+  assert.equal(entry.created, requestedAt);
+  assert.equal(entry.status, "pending");
+  const decide = (key, stamp) => a.admissionDispatch(["decide"], "POST", key, {
+    email, approve: false, requestedAt: stamp,
+  });
+  await assert.rejects(decide(keys.lin, requestedAt), {status:403});
+  await assert.rejects(decide(keys.tl, "expired"), {status:409});
+  assert.equal((await decide(keys.tl, requestedAt)).status, "removed");
+  await assert.rejects(decide(keys.tl, requestedAt), {status:404});
+});

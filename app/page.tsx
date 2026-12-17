@@ -249,6 +249,7 @@ type Dialog =
   | { kind: "detail"; id: number }
   | { kind: "action"; id: number; type: string }
   | { kind: "edit"; draft?: Draft }
+  | { kind: "signupReview"; row?: { name: string; email: string; created: string }; notice?: string }
   | { kind: "members" }
   | { kind: "connect" }
   | { kind: "search" }
@@ -631,10 +632,12 @@ function AuthCard({
   err,
   token,
   newPass,
+  newName,
   regName,
   regEmail,
   forgotEmail,
   onNewPass,
+  onNewName,
   onRegName,
   onRegEmail,
   onForgotEmail,
@@ -648,10 +651,12 @@ function AuthCard({
   err: string;
   token: string;
   newPass: string;
+  newName: string;
   regName: string;
   regEmail: string;
   forgotEmail: string;
   onNewPass: (v: string) => void;
+  onNewName: (v: string) => void;
   onRegName: (v: string) => void;
   onRegEmail: (v: string) => void;
   onForgotEmail: (v: string) => void;
@@ -687,9 +692,19 @@ function AuthCard({
         <>
           {!token && (
             <p className="hint">
-              未从链接读到设置凭据。请确认你打开的是 TL 批准后的那封邮件里的链接；本地演示可在已登录工作台「凭据」里查看模拟收件箱。
+              未从链接读到设置凭据。请确认你打开的是邀请或批准邮件里的链接；本地演示可在已登录工作台「凭据」里查看模拟收件箱。
             </p>
           )}
+          <label>
+            显示名（可选）
+            <input
+              type="text"
+              maxLength={120}
+              value={newName}
+              onChange={(e) => onNewName(e.target.value)}
+              placeholder="不填则默认用邮箱"
+            />
+          </label>
           <label>
             新密码
             <input
@@ -704,7 +719,7 @@ function AuthCard({
             />
           </label>
           <button disabled={busy || !token} className="btn primary">
-            设置密码 →
+            设置密码并加入 →
           </button>
         </>
       )}
@@ -797,6 +812,8 @@ export default function Page() {
     [tokens, setTokens] = useState<Token[]>([]),
     // XT-107：本地模拟收件箱（无 SMTP 时邮件+链接落库），在「个人令牌」里供 TL 查看
     [outbox, setOutbox] = useState<OutboxItem[]>([]),
+    // XT-107 邀请：TL 填收件邮箱直接开通，受邀者点链接设密码即注册成功
+    [inviteEmail, setInviteEmail] = useState(""),
     [planResult, setPlanResult] = useState<{
       reqId: number;
       candidates: {
@@ -831,6 +848,8 @@ export default function Page() {
       "none" | "set-password" | "register" | "forgot"
     >("none"),
     [setPassToken, setSetPassToken] = useState(""),
+    // 受邀者首次设密时填的显示名（可选，不填则默认用邮箱）
+    [newName, setNewName] = useState(""),
     [regName, setRegName] = useState(""),
     [regEmail, setRegEmail] = useState(""),
     [forgotEmail, setForgotEmail] = useState(""),
@@ -1148,6 +1167,8 @@ export default function Page() {
     );
   }
   function close() {
+    if (dialog?.kind === "signupReview" && location.hash.startsWith("#/admission/"))
+      history.replaceState(null, "", location.pathname + location.search);
     setDialog(undefined);
     setFormError("");
     setReqDetail(null);
@@ -1877,6 +1898,41 @@ export default function Page() {
     return () => window.removeEventListener("hashchange", syncAuthPage);
   }, []);
 
+  // 保留邮件片段直至登录完成。打开链接只读，不执行审批。
+  useEffect(() => {
+    if (!board) return;
+    let generation = 0;
+    async function openSignup() {
+      const current = ++generation;
+      const match = /^#\/admission\/(\d+)\?(.+)$/.exec(location.hash);
+      if (!match) return;
+      const at = new URLSearchParams(match[2]).get("at");
+      const done = (notice: string) => {
+        if (current === generation) setDialog({ kind: "signupReview", notice });
+      };
+      setFormError("");
+      if (!isTl) return done("仅团队负责人可审核。请使用 TL 账号登录。");
+      try {
+        const list = await request("/api/requests") as Array<{
+          id: number; email: string; name: string; status: string; created: string;
+        }>;
+        if (current !== generation) return;
+        const row = list.find((item) => item.id === Number(match[1]));
+        if (!row || row.created !== at) return done("申请已更新或不存在，请打开最新的申请邮件。");
+        if (row.status !== "pending") return done(row.status === "approved" ? "该申请已批准。" : "该申请已拒绝。");
+        setDialog({ kind: "signupReview", row });
+      } catch (e) {
+        done(message(e));
+      }
+    }
+    void openSignup();
+    window.addEventListener("hashchange", openSignup);
+    return () => {
+      generation++;
+      window.removeEventListener("hashchange", openSignup);
+    };
+  }, [board?.me.id, isTl, key]);
+
   // XT-107：刷新页面后恢复邮箱登录会话。HttpOnly Cookie 自动随请求发送，
   // 前端只需标记"我是邮箱登录态"并重新拉数据即可。用 sessionStorage 持久化
   // 这个标记（隐私模式不可用时忽略）。
@@ -2012,10 +2068,15 @@ export default function Page() {
   async function submitSetPassword() {
     setBusy(true);
     error("");
+    const bodyObj: { token: string; password: string; name?: string } = {
+      token: setPassToken,
+      password: newPass,
+    };
+    if (newName.trim()) bodyObj.name = newName.trim();
     const res = await fetch("/api/set-password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: setPassToken, password: newPass }),
+      body: JSON.stringify(bodyObj),
     });
     const body = await res.json().catch(() => null);
     setBusy(false);
@@ -2026,6 +2087,7 @@ export default function Page() {
     toast("密码已设置，请登录");
     setAuthPage("none");
     setNewPass("");
+    setNewName("");
     setAuthView("email");
   }
   // XT-107：提交申请加入。成功后停留本页提示等待审批，不跳转。
@@ -2049,6 +2111,22 @@ export default function Page() {
   }
   // XT-107：忘记密码。无论邮箱是否存在都返回 ok:true（不泄露），
   // 已激活成员会收到重置邮件，本地模拟时链接可在工作台「我的凭据」查。
+  // XT-107 邀请：TL 填收件邮箱直接发邀请，对方点链接设密码即注册成功，
+  // 账号就是该邮箱。受邀者可顺便填显示名（不填则默认用邮箱）。
+  function submitInvite(e: FormEvent) {
+    e.preventDefault();
+    void guarded(
+      async () => {
+        const res = (await request("/api/invite", {
+          email: inviteEmail.trim(),
+        })) as { ok: boolean; reinvited?: boolean };
+        if (res.reinvited) toast("已补发邀请邮件（此前已开通未设密）");
+        else toast("已发送邀请邮件，对方设密码即完成注册");
+        setInviteEmail("");
+      },
+      (er) => setFormError(message(er)),
+    );
+  }
   async function submitForgot() {
     setBusy(true);
     error("");
@@ -3801,6 +3879,50 @@ export default function Page() {
           ),
         };
       }
+      case "signupReview": {
+        const row = d.row;
+        function decideSignup(approve: boolean) {
+          if (!row || busy) return;
+          const note = (document.getElementById("signup-note") as HTMLTextAreaElement | null)?.value.trim();
+          void guarded(async () => {
+            await request("/api/decide", {
+              email: row.email, requestedAt: row.created, approve,
+              ...(!approve && note ? { note } : {}),
+            });
+            close();
+            toast(approve ? "已批准入组申请" : "已拒绝入组申请");
+            await refresh();
+          }, (e) => setFormError(message(e)));
+        }
+        return {
+          label: "成员管理",
+          title: "入组申请",
+          body: row ? (
+            <>
+              <div className="option">
+                <span className="txt" style={{ overflowWrap: "anywhere" }}>
+                  <b>{row.name}</b><small>{row.email}</small>
+                </span>
+              </div>
+              <p>申请时间 · {new Date(row.created).toLocaleString()}</p>
+              <p>批准后将以开发者身份加入团队，并收到设置密码的邮件。</p>
+              <label>拒绝原因（可选，仅拒绝时发送）
+                <textarea key={row.created} id="signup-note" maxLength={500} />
+              </label>
+              {formError && <p role="alert">{formError}</p>}
+            </>
+          ) : <p>{d.notice}</p>,
+          footer: (
+            <>
+              <button className="btn" onClick={close}>关闭</button>
+              {row && <>
+                <button className="btn danger" disabled={busy} onClick={() => decideSignup(false)}>拒绝</button>
+                <button className="btn primary" disabled={busy} onClick={() => decideSignup(true)}>批准加入</button>
+              </>}
+            </>
+          ),
+        };
+      }
       case "members":
         return {
           label: "团队成员",
@@ -5519,6 +5641,34 @@ export default function Page() {
               ) : (
                 <p className="empty">暂无令牌</p>
               )}
+              {/* XT-107 邀请：TL 填收件邮箱直接开通，对方点链接设密码即注册成功，
+                  账号就是该邮箱。比「申请→审批」更快，适合 TL 主动拉人。 */}
+              {board?.me.roles.includes("tl") && (
+                <>
+                  <h3 style={{ marginTop: 16 }}>邀请成员</h3>
+                  <small>
+                    填对方邮箱发送邀请。对方点邮件里的链接设置密码后，账号即为该邮箱，无需再申请审批。
+                  </small>
+                  <form id="inviteform" onSubmit={submitInvite} style={{ marginTop: 8 }}>
+                    <div className="grid">
+                      <label>
+                        收件邮箱
+                        <input
+                          type="email"
+                          name="invite-email"
+                          required
+                          value={inviteEmail}
+                          onChange={(e) => setInviteEmail(e.target.value)}
+                          placeholder="对方@example.com"
+                        />
+                      </label>
+                      <button disabled={busy} className="btn">
+                        发送邀请
+                      </button>
+                    </div>
+                  </form>
+                </>
+              )}
               {formError && (
                 <small className="danger" role="alert">
                   {formError}
@@ -5672,10 +5822,12 @@ export default function Page() {
                 err={err}
                 token={setPassToken}
                 newPass={newPass}
+                newName={newName}
                 regName={regName}
                 regEmail={regEmail}
                 forgotEmail={forgotEmail}
                 onNewPass={setNewPass}
+                onNewName={setNewName}
                 onRegName={setRegName}
                 onRegEmail={setRegEmail}
                 onForgotEmail={setForgotEmail}
