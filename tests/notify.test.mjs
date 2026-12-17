@@ -49,10 +49,11 @@ function sandbox(t) {
         { id: "beta", name: "组织乙", projects: [{ name: "平台", owner: "b-dev" }] },
       ],
       members: [
-        { id: "a-tl", name: "甲负责人", role: "tl", org: "alpha", token: token.aTl },
-        { id: "a-lin", name: "甲移动", role: "dev", org: "alpha", token: token.aLin },
-        { id: "a-chen", name: "甲服务", role: "dev", org: "alpha", token: token.aChen },
-        { id: "b-tl", name: "乙负责人", role: "tl", org: "beta", token: token.bTl },
+        { id: "a-tl", name: "甲负责人", role: "tl", org: "alpha", token: token.aTl, email: "atl@example.com" },
+        { id: "a-lin", name: "甲移动", role: "dev", org: "alpha", token: token.aLin, email: "alin@example.com" },
+        { id: "a-chen", name: "甲服务", role: "dev", org: "alpha", token: token.aChen, email: "achen@example.com" },
+        { id: "b-tl", name: "乙负责人", role: "tl", org: "beta", token: token.bTl, email: "btl@example.com" },
+        // b-dev 故意无邮箱，用于验证 email 渠道动态分发时按成员邮箱缺失而跳过
         { id: "b-dev", name: "乙开发", role: "dev", org: "beta", token: token.bDev },
       ],
     }),
@@ -302,9 +303,9 @@ test("模拟渠道失败不回滚已派任务，failed 行可重试且 attempts 
 
   const task = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin" }));
 
-  // 模拟路由到未接入渠道：inbox 之外的渠道在模拟发送端必失败
+  // 模拟路由到未接入渠道：inbox/webhook/email 之外的渠道在模拟发送端必失败
   const db = store();
-  db.prepare("UPDATE notifications SET channel='email' WHERE status='pending'").run();
+  db.prepare("UPDATE notifications SET channel='sms' WHERE status='pending'").run();
   db.close();
 
   let summary = post("aTl", ["notifications", "send"], {});
@@ -640,4 +641,337 @@ test("Webhook 不读取本机 curlrc：带 location 与自定义头的配置不�
   const requests = seen();
   assert.deepEqual(requests.map((r) => r.url), ["/redirect"]);
   assert.equal(requests[0].curlrc, null);
+});
+
+// 本地模拟 Resend 接收端（仅监听 127.0.0.1，测试不外发、不烧真实 key）：与
+// Webhook 同款同步 curl 投递，同线程 http 服务无法在阻塞期间响应，故接收端
+// 跑在独立 Worker。按路径分流：/emails 返回 200 且响应体是含 id 的对象（送达
+// 判定）；/unauth 401、/bad 422、/fail 500、/hang 收下请求不响应（触发超时）、
+// /nonjson 200 但响应体非含 id 的 JSON（不得视为送达）。每个请求在响应前先
+// 追加写入日志，主线程同步读取即可确定地拿到已到达的请求
+async function emailHook(t) {
+  const log = join(process.cwd(), "email-requests.log");
+  writeFileSync(log, "");
+  const worker = new Worker(
+    `
+    (async () => {
+      const { createServer } = await import("node:http");
+      const { appendFileSync } = await import("node:fs");
+      const { parentPort } = await import("node:worker_threads");
+      const server = createServer((req, res) => {
+        let raw = "";
+        req.setEncoding("utf8");
+        req.on("data", (chunk) => (raw += chunk));
+        req.on("end", () => {
+          try {
+            appendFileSync(
+              ${JSON.stringify(log)},
+              JSON.stringify({
+                method: req.method,
+                url: req.url,
+                auth: req.headers["authorization"] ?? null,
+                raw,
+              }) + "\\n",
+            );
+          } catch {}
+          if (req.url.startsWith("/hang")) return;
+          if (req.url.startsWith("/unauth"))
+            return res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ message: "invalid api key" }));
+          if (req.url.startsWith("/bad"))
+            return res.writeHead(422, { "content-type": "application/json" }).end(JSON.stringify({ message: "from address not verified" }));
+          if (req.url.startsWith("/nonjson"))
+            return res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+          if (req.url.startsWith("/fail"))
+            return res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ message: "internal" }));
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "mock-email-id" }));
+        });
+      });
+      server.listen(0, "127.0.0.1", () =>
+        parentPort.postMessage(server.address().port),
+      );
+    })();
+    `,
+    { eval: true },
+  );
+  const port = await new Promise((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+  });
+  t.after(async () => {
+    await worker.terminate();
+  });
+  const seen = () =>
+    readFileSync(log, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  return { seen, base: `http://127.0.0.1:${port}` };
+}
+
+test("Resend 邮件渠道默认关闭：inbox 行为不变，开启后同步投递置 sent", async (t) => {
+  const token = sandbox(t);
+  const { seen, base } = await emailHook(t);
+  const post = (user, path, body) => dispatch(path, "POST", token[user], body);
+  const rows = () => dispatch(["notifications"], "GET", token.aTl, null);
+
+  // 默认：未配置 Resend，待发行仍走 inbox 模拟收件箱
+  channelEnv(t, {
+    XTEAM_NOTIFY_CHANNEL: undefined,
+    RESEND_API_KEY: undefined,
+    RESEND_API_ENDPOINT: undefined,
+    XTEAM_NOTIFY_EMAIL_TO: undefined,
+  });
+  post("aTl", ["tasks"], itemSpec({ assignee: "a-chen", title: "收件箱任务" }));
+  assert.equal(rows()[0].channel, "inbox");
+
+  // 开启邮件渠道：派发通知与日报发送的新行都路由到 email。
+  // 收件人按成员真实邮箱动态分发；固定 XTEAM_NOTIFY_EMAIL_TO 仅作兜底
+  channelEnv(t, {
+    XTEAM_NOTIFY_CHANNEL: "email",
+    RESEND_API_KEY: "re_mock_test_key",
+    RESEND_API_ENDPOINT: `${base}/emails`,
+    XTEAM_NOTIFY_EMAIL_TO: "example@qq.com",
+  });
+  const task = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin" }));
+  post("aTl", ["reports", "daily"], { date: "2027-01-01", send: true });
+  const emailRows = rows().filter((r) => r.channel === "email");
+  assert.deepEqual(emailRows.map((r) => r.event_kind).sort(), ["assign", "daily_report"]);
+
+  // 摘要里混入敏感键（落库内容不动），外发时必须被剔除
+  const target = rows().find((r) => r.task === task.id);
+  const db = store();
+  db.prepare("UPDATE notifications SET payload=? WHERE id=?").run(
+    JSON.stringify({ ...target.payload, token: "leak-me-token", auth: { password: "leak-me-pass" } }),
+    target.id,
+  );
+  db.close();
+
+  // 按渠道过滤只投 email 行：inbox 行保持 pending 不受影响
+  assert.deepEqual(post("aTl", ["notifications", "send"], { channel: "email" }), {
+    ok: true, total: 2, sent: 2, skipped: 0, failed: 0,
+  });
+  const list = rows();
+  const assign = list.find((r) => r.task === task.id);
+  assert.equal(assign.status, "sent");
+  assert.equal(assign.attempts, 1);
+  assert.equal(assign.last_error, null);
+  assert.ok(assign.sent_at);
+  assert.equal(list.find((r) => r.event_kind === "daily_report").status, "sent");
+  assert.equal(list.find((r) => r.channel === "inbox").status, "pending");
+
+  // 投递内容：JSON POST 到 /emails，Authorization 为 Bearer mock key，
+  // 收件人为成员真实邮箱（动态分发，assign → a-lin 的 alin@example.com），
+  // 敏感键已剔除，不含任何令牌
+  assert.equal(seen().length, 2);
+  const sent = seen().find((r) => JSON.parse(r.raw).to.join(",") === "alin@example.com");
+  assert.ok(sent, "assign 通知应发到成员 a-lin 自己的邮箱");
+  assert.equal(sent.method, "POST");
+  assert.equal(sent.url, "/emails");
+  assert.equal(sent.auth, "Bearer re_mock_test_key");
+  const body = JSON.parse(sent.raw);
+  assert.deepEqual(body.to, ["alin@example.com"]);
+  assert.match(body.subject, /登录/);
+  assert.ok(typeof body.html === "string" && body.html.includes("登录"));
+  const dump = JSON.stringify(seen());
+  for (const secret of Object.values(token))
+    assert.ok(!dump.includes(secret), "通知内容不得包含令牌");
+  assert.ok(!dump.includes("token-"));
+  assert.ok(!dump.includes("leak-me"));
+
+  // 不带渠道过滤时补投 inbox 行：模拟收件箱行为不变，仍不发起网络请求
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true, total: 1, sent: 1, skipped: 0, failed: 0,
+  });
+  assert.equal(seen().length, 2);
+
+  // 越权：成员不能触发邮件投递
+  assert.throws(() => post("aLin", ["notifications", "send"], { channel: "email" }), { status: 403 });
+});
+
+test("Resend 凭据无效、参数校验与非 2xx 置 failed 可重试，错误信息不泄露地址", async (t) => {
+  const token = sandbox(t);
+  const { seen, base } = await emailHook(t);
+  const port = await closedPort();
+  // 端点先指向已关闭端口（避免缺省生产地址被触网），后续按用例改写；
+  // 敏感串只出现在端点上，用于校验错误信息不泄露地址
+  channelEnv(t, {
+    XTEAM_NOTIFY_CHANNEL: "email",
+    RESEND_API_KEY: "re_mock_test_key",
+    RESEND_API_ENDPOINT: `http://127.0.0.1:${port}?token=secret-path-value`,
+    XTEAM_NOTIFY_EMAIL_TO: "example@qq.com",
+  });
+  const post = (user, path, body) => dispatch(path, "POST", token[user], body);
+  const rows = () => dispatch(["notifications"], "GET", token.aTl, null);
+  const noLeak = (row) => {
+    assert.ok(!row.last_error.includes("secret-path-value"));
+    assert.ok(!/https?:\/\//.test(row.last_error));
+    assert.ok(!row.last_error.includes("re_mock_test_key"));
+  };
+  const task = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin" }));
+
+  // 连接被拒绝（指向已关闭端口）
+  post("aTl", ["notifications", "send"], {});
+  let row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 1);
+  assert.match(row.last_error, /连接|无法连接|不可达/);
+  noLeak(row);
+  assert.equal(dispatch(["tasks", String(task.id)], "GET", token.aTl, null).stage, "待办");
+
+  // 凭据无效（401），端点携带敏感串，错误信息不得回显
+  process.env.RESEND_API_ENDPOINT = `${base}/unauth?token=secret-path-value`;
+  process.env.RESEND_API_ENDPOINT = `${base}/unauth?token=secret-path-value`;
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 2);
+  assert.match(row.last_error, /凭据|无权/);
+  noLeak(row);
+
+  // 参数校验失败（422）
+  process.env.RESEND_API_ENDPOINT = `${base}/bad`;
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 3);
+  assert.match(row.last_error, /校验发信参数/);
+
+  // 接收端 5xx（500）
+  process.env.RESEND_API_ENDPOINT = `${base}/fail`;
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 4);
+  assert.match(row.last_error, /HTTP 500/);
+
+  // 恢复后重试送达，清除错误（此前 4 次均未真正到达接收端）
+  process.env.RESEND_API_ENDPOINT = `${base}/emails`;
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true, total: 1, sent: 1, skipped: 0, failed: 0,
+  });
+  row = rows()[0];
+  assert.equal(row.status, "sent");
+  assert.equal(row.attempts, 5);
+  assert.equal(row.last_error, null);
+  assert.equal(seen().length, 4);
+});
+
+test("Resend 动态分发：按成员邮箱投递、无邮箱成员跳过、未配置 key 失败可重试", async (t) => {
+  const token = sandbox(t);
+  const { seen, base } = await emailHook(t);
+  // 端点指向 mock 的未配置分支路径：缺 key/收件人时不触网，
+  // 也保证不落到缺省生产地址；固定 XTEAM_NOTIFY_EMAIL_TO 设为非法值，
+  // 验证动态分发不依赖兜底、无邮箱成员确实被跳过而非误投
+  channelEnv(t, {
+    XTEAM_NOTIFY_CHANNEL: "email",
+    RESEND_API_KEY: undefined,
+    RESEND_API_ENDPOINT: `${base}/emails`,
+    XTEAM_NOTIFY_EMAIL_TO: "not-an-email",
+  });
+  const post = (user, path, body) => dispatch(path, "POST", token[user], body);
+  const rows = () => dispatch(["notifications"], "GET", token.aTl, null);
+
+  // 派发给有邮箱的成员 a-lin（alin@example.com）：未配置 key 时置 failed，
+  // 注明「未配置」与所需环境变量，不发起网络请求
+  const task = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin" }));
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true, total: 1, sent: 0, skipped: 0, failed: 1,
+  });
+  let row = rows()[0];
+  assert.equal(row.channel, "email");
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 1);
+  assert.equal(row.sent_at, null);
+  assert.match(row.last_error, /未配置/);
+  assert.ok(row.last_error.includes("RESEND_API_KEY"));
+  assert.equal(seen().length, 0);
+  assert.equal(dispatch(["tasks", String(task.id)], "GET", token.aTl, null).stage, "待办");
+
+  // 重试反例：仍缺 key，只累加 attempts，不误判送达
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 2);
+  assert.equal(seen().length, 0);
+
+  // 补 key 后重试：a-lin 有邮箱，按成员邮箱动态投递到 mock 并送达
+  process.env.RESEND_API_KEY = "re_mock_test_key";
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true, total: 1, sent: 1, skipped: 0, failed: 0,
+  });
+  row = rows()[0];
+  assert.equal(row.status, "sent");
+  assert.equal(row.attempts, 3);
+  assert.equal(row.last_error, null);
+  assert.equal(seen().length, 1);
+  assert.deepEqual(JSON.parse(seen()[0].raw).to, ["alin@example.com"]);
+
+  // 动态分发优先于兜底：用组织乙的 bTl 派发给无邮箱的成员 b-dev，
+  // 补 key 后仍跳过（不投到 XTEAM_NOTIFY_EMAIL_TO 的非法/兜底地址），
+  // 跳过不触网、不计入 attempts；跨组织隔离，须用 bTl 查询
+  post("bTl", ["tasks"], itemSpec({ assignee: "b-dev", project: "平台" }));
+  assert.deepEqual(post("bTl", ["notifications", "send"], { channel: "email" }), {
+    ok: true, total: 1, sent: 0, skipped: 1, failed: 0,
+  });
+  const bRows = dispatch(["notifications"], "GET", token.bTl, null);
+  const bRow = bRows.find((r) => r.recipient === "b-dev");
+  assert.equal(bRow.status, "skipped");
+  assert.match(bRow.last_error, /无邮箱/);
+  assert.equal(seen().length, 1);
+
+  // 直接调用 deliverEmail：显式传邮箱优先，缺邮箱时回落兜底，兜底也缺才报未配置
+  const { deliverEmail } = await import("../lib/notify.ts");
+  assert.deepEqual(
+    deliverEmail("x", { title: "t" }, "assign", "x@example.com"),
+    { error: null },
+  );
+  assert.match(deliverEmail("x", { title: "t" }, "assign").error, /未配置/);
+});
+
+test("Resend 200 但响应体非含 id 的 JSON 不视为送达，非 http/https 端点按未配置", async (t) => {
+  const token = sandbox(t);
+  const { seen, base } = await emailHook(t);
+  channelEnv(t, {
+    XTEAM_NOTIFY_CHANNEL: "email",
+    RESEND_API_KEY: "re_mock_test_key",
+    RESEND_API_ENDPOINT: `${base}/nonjson`,
+    XTEAM_NOTIFY_EMAIL_TO: "example@qq.com",
+  });
+  const post = (user, path, body) => dispatch(path, "POST", token[user], body);
+  const rows = () => dispatch(["notifications"], "GET", token.aTl, null);
+  const task = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin" }));
+
+  // 200 但无 id：不得置 sent，按失败记录并计入 attempts
+  post("aTl", ["notifications", "send"], {});
+  let row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 1);
+  assert.ok(row.last_error);
+  assert.equal(seen().length, 1);
+
+  // 非 http/https 端点：按未配置处理，不尝试投递
+  process.env.RESEND_API_ENDPOINT = "file:///dev/null";
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 2);
+  assert.equal(seen().length, 1);
+
+  // 端点含空白或控制字符：按未配置处理
+  process.env.RESEND_API_ENDPOINT = `${base}/emails bad`;
+  post("aTl", ["notifications", "send"], {});
+  row = rows()[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.attempts, 3);
+  assert.equal(seen().length, 1);
+
+  // 合法端点后重试送达
+  process.env.RESEND_API_ENDPOINT = `${base}/emails`;
+  assert.deepEqual(post("aTl", ["notifications", "send"], {}), {
+    ok: true, total: 1, sent: 1, skipped: 0, failed: 0,
+  });
+  row = rows()[0];
+  assert.equal(row.status, "sent");
+  assert.equal(row.attempts, 4);
+  assert.equal(seen().length, 2);
 });

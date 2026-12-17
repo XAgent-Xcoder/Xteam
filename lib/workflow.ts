@@ -1504,6 +1504,23 @@ export function dispatch(
           summary.skipped += 1;
           continue;
         }
+        // email 渠道按成员真实邮箱动态分发：先查该成员的 email，查不到就跳过，
+        // 不把任务通知误投到固定回退地址（宁可留待成员补邮箱，也不发错人）。
+        // attempts 只在真正尝试投递时递增，无邮箱的跳过不污染重试计数
+        let memberEmail: string | null = null;
+        if (row.channel === "email") {
+          const emailRow = db
+            .prepare("SELECT email FROM members WHERE id=?")
+            .get(row.recipient) as { email: string | null } | undefined;
+          memberEmail = emailRow?.email?.trim() || null;
+          if (!memberEmail) {
+            db.prepare(
+              "UPDATE notifications SET status='skipped', last_error=? WHERE id=?",
+            ).run("收件人成员无邮箱，跳过投递（补全邮箱后重试）", row.id);
+            summary.skipped += 1;
+            continue;
+          }
+        }
         db.prepare("UPDATE notifications SET attempts=attempts+1 WHERE id=?").run(
           row.id,
         );
@@ -1512,6 +1529,7 @@ export function dispatch(
           channel: row.channel,
           payload: JSON.parse(row.payload),
           event_kind: row.event_kind,
+          email: memberEmail,
         });
         if (result.error)
           db.prepare(
