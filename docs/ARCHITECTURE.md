@@ -29,9 +29,9 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 个人令牌供脚本与 Agent 长期代表本人调用 API。lib/store.ts 新增 personal_tokens 表（id、member、org、hash=SHA-256 摘要、purpose 用途标记、prefix 掩码前缀、issued/expires、revoked），lib/auth.ts 的 handleTokens 提供三个服务端接口：POST /api/tokens 签发（已登录成员即可，purpose 可选 64 字符内标记，expires_in 60 秒至 30 天，默认 30 天）、GET /api/tokens 列表（只含前缀掩码与元数据，不含摘要与明文）、POST /api/tokens/revoke 撤销（仅限本人令牌）。明文只在签发响应出现一次，服务端库表、日志、错误与列表都不含明文。认证链上 Bearer 先按摘要匹配 personal_tokens（lib/identity.ts 的 tokenIdentity，数据库文件不存在时跳过以保持缺配置 401 语义），命中后校验未撤销、未过期，再重查该成员在签发组织的 membership 当前角色与状态；未命中回落 Supabase 会话验证或演示凭据。令牌不携带角色声明，签发与撤销请求经 Zod strict 校验拒绝未知字段（含 roles），角色只来自服务端 membership，移除成员后其全部令牌立即失效。
 ## XT-107
 
-**邮箱注册与准入 · 单组织，设计已确认，待开发**
+**邮箱注册与准入 · 单组织，已实现（真实 SMTP、Supabase 回归与跨设备联调待验收）**
 
-采用 [Better Auth](https://better-auth.com/docs/integrations/next) 作为应用内认证库，使用现有 Next.js 和 SQLite。Xteam 保留页面、成员准入、组织角色、任务权限、审计与个人令牌管理。此流程不依赖 Supabase，也无需单独部署认证服务。
+采用 [Better Auth](https://better-auth.com/docs/integrations/next) 作为应用内认证库，复用现有 Next.js 与 node:sqlite 库。Xteam 保留页面、成员准入、组织角色、任务权限、审计与个人令牌管理。此流程不依赖 Supabase，也无需单独部署认证服务。实现落在 lib/betterauth.ts、lib/admission.ts、lib/mailer.ts，前端入口在 app/page.tsx 与 app/api/auth/core/[...all]/route.ts。
 
 ### 申请与激活
 
@@ -42,7 +42,7 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 ### 身份与凭据
 
-- Better Auth 用户 ID 与 Xteam 成员 ID 显式绑定。保留现有成员 ID、任务归属和历史记录。使用独立的 `/api/auth/*` 路由，避免与现有业务路由冲突。
+- Better Auth 用户 ID 通过 `members.auth_user_id` 与 Xteam 成员 ID 显式绑定，保留现有成员 ID、任务归属和历史记录。使用独立的 `/api/auth/core/*` 路由，避免与现有业务路由冲突。
 - Web 邮箱登录后使用 HttpOnly 会话 Cookie，写操作校验请求来源。服务端验证会话后即可处理授权操作，包括首次申领个人令牌。浏览器无需保存长期 API Key。
 - Agent 使用现有 `personal_tokens` 和 `XTEAM_TOKEN`，以 Bearer 方式调用业务 API。保留 `keys.json` 静态令牌兼容路径。显式提供 Bearer 时按原令牌规则处理，校验失败不回退到 Cookie，也不把静态令牌自动绑定到同名邮箱。
 - 每次业务请求统一检查组织、成员状态及当前角色。移除成员时撤销会话和个人令牌，并阻断静态凭据的业务访问。退出 Web 仅结束对应会话，撤销单个 Agent Key 不影响其他凭据。

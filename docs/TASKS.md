@@ -122,7 +122,7 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 
 ## XT-107
 
-**邮箱注册与准入** · 单组织 · 依赖 XT-103、XT-104 · 待认领
+**邮箱注册与准入** · 单组织 · 依赖 XT-103、XT-104 · 已实现待验收
 
 成员提交名字和邮箱，TL 批准后，成员通过邮件设置密码并登录 Web。只有需要接入 Agent 的成员才需在「我的凭据」申领个人 API Key。详见[认证设计](ARCHITECTURE.md#xt-107)。
 
@@ -458,3 +458,37 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 - cli-smoke 与 skill-contract 通过（fixture 已补 project）。
 
 **未验收项**　浏览器真机走查（本机无 Playwright）、真实邮件、真实 Supabase、跨设备与多 Agent 联调。下一步：TL 复验后移索引。
+
+## XT-107 邮箱注册与准入 · 实现（2026-12-16）
+
+**按 XT-107 设计落地：邮箱登录、准入、一次性链接、本地模拟收件箱**　未 commit/push。
+
+- 2026-12-16　负责人：主会话（Joseph 授权）　基线 0.1（c3634ed）
+
+**依赖**
+- pnpm 新增 `better-auth`、`nodemailer`。Better Auth 复用现有 node:sqlite 库（经 `lib/betterauth.ts` 单例，`PRAGMA busy_timeout` 与 store 一致），不引入 better-sqlite3 或额外 ORM；关闭公开注册 `disableSignUp`。
+
+**后端**
+- `lib/store.ts` 新增 `signup_requests`、`auth_links`、`mail_outbox` 表，`members` 增加 `auth_user_id` 绑定与邮箱唯一索引（syncMemberEmail / syncMemberAuth 迁移）。
+- `lib/admission.ts`：`register`（五态分流）、`decide`（approve 开通 unclaimed + 签发设密链接；reject 标 removed）、`issueLink`（一次性链接，用后即焚、补发作废旧）、`inspectLink` / `consumeLinkAndSetPassword`（原子消费）、`forgotPassword`（不泄露账号存在性）、`admissionDispatch`（路由分发，register/forgot/set 公开，requests/decide/outbox 需 TL）。
+- `lib/mailer.ts`：`sendMail` 双轨——配 `.local/smtp.json` 走 nodemailer，未配则落 `mail_outbox`（status=simulated，失败留 error 可补发）；`readSimulatedInbox` / `canRevealLinks`（仅未配 SMTP 时展示链接，生产环境禁用）。
+- `lib/betterauth.ts`：封装 provisionUser / setCredential / verifyCredential / sessionOf / revokeSession / revokeAllSessions / emailOf，全部按 @better-auth/core 的 internalAdapter 实测签名。`trustedOrigins` 信任 localhost/127.0.0.1/[::1] 的 3100 端口，修复 IP 访问登录被 403「Invalid origin」拦截。
+- `lib/identity.ts`：新增 `sessionIdentity(cookieToken)`，把 Better Auth HttpOnly 会话 Cookie 解析回成员身份（剥离签名、查 session→user→members.auth_user_id）。
+- `lib/auth.ts`：`authenticate` 扩展第二参 `sessionToken`（无 Bearer 时尝试会话 Cookie），`handleAuth` 改为 async 并在邮箱登录态 `await revokeAuthSession`（登出后旧 Cookie 立即 401），`handleTokens` 也支持会话 Cookie 申领 API Key。
+- `app/api/[...path]/route.ts`：路由提取 Cookie 并透传给 dispatch / orgDispatch / handleTokens / handleAuth；新增 admissionDispatch 的 6 个路径分支。
+- `app/api/auth/core/[...all]/route.ts`：Better Auth 挂载路由，比上层 catch-all 更具体，不拦截 `/api/auth/config` 与 `/api/auth/logout`；未启用邮箱登录时 503。
+
+**前端（app/page.tsx）**
+- 登录卡片加「邮箱登录 / 访问凭据」双标签；邮箱登录后端写 sessionStorage 标记，刷新后自动恢复会话。
+- `AuthCard` 组件承载三个准入页：`#/set-password`（消费一次性链接设密码）、`#/register`（申请加入）、`#/forgot`（忘记密码）。无 token 时设密页按钮禁用、提示文案引导去模拟收件箱。
+- 登录失败统一中文「邮箱或密码不正确」（不暴露 Better Auth 英文原文）。
+- 令牌弹窗加「模拟收件箱」区块：仅 TL 可见，展开显示邮件全文与一次性链接。
+
+**验证**
+- `pnpm build` 通过（无 secret 静态模式零影响）；类型检查全过，无遗留调试代码。
+- 后端集成 97/97（新增 admission.test.mjs 4 例：申请→审批→设密→激活、重复申请 409、拒绝可重申请、忘记密码不泄露、并发消费只成功一次）。
+- skill-remote 18/18、cli-smoke 通过、skill-contract 通过。
+- 真实服务（next start + Better Auth）端到端 HTTP 验证：注册→审批→设密邮件落库→消费设密→登录→Cookie 鉴权→登出→旧 Cookie 立即 401。
+- 无头浏览器 CDP 实测（本机 Chrome 159 headless）：登录页双标签、邮箱登录错误密码显示中文提示、三个 hash 路由页渲染正常、无崩溃/空白/Error boundary。修复 IP 访问 403「Invalid origin」（trustedOrigins）与英文错误文案后复测通过。
+
+**未验收项**　真实 SMTP 投递（nodemailer 预留，需 .local/smtp.json）；Supabase 模式回归（本轮未跑真实 OAuth）；跨设备联调。
