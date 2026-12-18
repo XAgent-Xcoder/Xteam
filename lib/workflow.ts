@@ -70,6 +70,9 @@ const projectUpdate = z
     id: field.max(200),
     name: z.string().trim().min(1).max(120).optional(),
     owner: field.max(64).optional(),
+    // 项目信息：自由文本，修改须带当前 info_version，过期返回 409
+    info: z.string().max(20000).optional(),
+    info_version: z.number().int().nonnegative().optional(),
   })
   .strict();
 const action = z
@@ -243,7 +246,9 @@ export function dispatch(
       db.prepare("SELECT * FROM tasks WHERE id=?").get(id) as Task | undefined;
     const projectsOf = () =>
       db
-        .prepare("SELECT id,name,owner FROM projects WHERE org=? ORDER BY id")
+        .prepare(
+          "SELECT id,name,owner,info,info_version,info_by,info_at FROM projects WHERE org=? ORDER BY id",
+        )
         .all(me.org);
     // 项目解析：先按名称（兼容旧 API），再按稳定 ID
     const projectRow = (key: string) =>
@@ -475,6 +480,30 @@ export function dispatch(
         input.owner ?? row.owner,
         input.id,
       );
+      let info:
+        | { info: string; info_version: number; info_by: string; info_at: string }
+        | undefined;
+      if (input.info !== undefined) {
+        check(
+          input.info_version !== undefined,
+          400,
+          "修改项目信息须提供当前 info_version",
+        );
+        check(
+          input.info_version === (row.info_version ?? 0),
+          409,
+          "项目信息已被他人更新，请重新读取后在最新内容基础上修改",
+        );
+        info = {
+          info: input.info,
+          info_version: (row.info_version ?? 0) + 1,
+          info_by: me.id,
+          info_at: new Date().toISOString(),
+        };
+        db.prepare(
+          "UPDATE projects SET info=?, info_version=?, info_by=?, info_at=? WHERE id=?",
+        ).run(info.info, info.info_version, info.info_by, info.info_at, input.id);
+      }
       return {
         ok: true,
         project: {
@@ -482,6 +511,7 @@ export function dispatch(
           name: input.name ?? row.name,
           owner: input.owner ?? row.owner,
         },
+        ...(info ? { info } : {}),
       };
     }
     // 组织规则开关（XT-205）：T+N 方案评审天数，0=关闭（默认，不拦截 submit）。

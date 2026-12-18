@@ -216,10 +216,19 @@ type AgentReview = {
   items: AgentReviewItem[];
   questions: string[];
 };
+type ProjectRow = {
+  id: string;
+  name: string;
+  owner: string | null;
+  info?: string;
+  info_version?: number;
+  info_by?: string | null;
+  info_at?: string | null;
+};
 type Board = {
   me: Me;
   users: User[];
-  projects: { id: string; name: string; owner: string | null }[];
+  projects: ProjectRow[];
   tasks: TaskView[];
 };
 type Draft = { id: number; spec: Partial<Spec>; task: number | null };
@@ -272,7 +281,7 @@ type Dialog =
   | { kind: "notifications" }
   | { kind: "report" }
   | { kind: "tokens"; showPlain?: { id: string; token: string; purpose: string } }
-  | { kind: "projectedit"; p: { id: string; name: string; owner: string | null } }
+  | { kind: "projectedit"; p: ProjectRow }
   | { kind: "design"; id: number; action: "submit" | "approve" | "reject" }
   | { kind: "schedule"; id: number; action: "apply" | "approve" | "reject" | "cancel" }
   | { kind: "agentreview"; id: number; submission: number }
@@ -1748,7 +1757,7 @@ export default function Page() {
 
   function updateProject(
     e: FormEvent<HTMLFormElement>,
-    p: { id: string; name: string; owner: string | null },
+    p: ProjectRow,
   ) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
@@ -1758,15 +1767,30 @@ export default function Page() {
     const name = f.name?.trim() || p.name;
     // owner 必填且为有效成员 ID；未选择时保留当前负责人
     const owner = f.owner?.trim() || p.owner || "";
+    // 项目信息仅在改动时提交，带上打开时的版本，他人已更新则服务端返回 409
+    const info = f.info ?? p.info ?? "";
+    const infoChanged = info !== (p.info ?? "");
     void runReq(
       "/api/projects",
       {
         id: p.id,
         ...(name !== p.name ? { name } : {}),
         ...(owner && owner !== p.owner ? { owner } : {}),
+        ...(infoChanged ? { info, info_version: p.info_version ?? 0 } : {}),
       },
       `已更新项目「${name}」`,
-      () => setDialog({ kind: "projectedit", p: { ...p, name, owner: owner || null } }),
+      () =>
+        setDialog({
+          kind: "projectedit",
+          p: {
+            ...p,
+            name,
+            owner: owner || null,
+            ...(infoChanged
+              ? { info, info_version: (p.info_version ?? 0) + 1 }
+              : {}),
+          },
+        }),
     );
   }
 
@@ -2482,7 +2506,7 @@ export default function Page() {
                     onClick={() => setDialog({ kind: "projectedit", p })}
                   >
                     <Icon name="box" />
-                    改名/换人
+                    编辑项目
                   </button>
                 )}
               </div>
@@ -5549,6 +5573,21 @@ export default function Page() {
                       ))}
                   </select>
                 </label>
+                <label>
+                  项目信息（要做什么、进度、背景和约定等，格式不限，可随时补充）
+                  <textarea
+                    name="info"
+                    rows={8}
+                    defaultValue={p.info ?? ""}
+                    placeholder="全组共享，派发任务时 Agent 会先读这里"
+                  />
+                </label>
+                {p.info_at && (
+                  <small>
+                    项目信息最后由 {p.info_by} 更新于{" "}
+                    {new Date(p.info_at).toLocaleString()}
+                  </small>
+                )}
                 <small>
                   改名与换人不重写已派发任务：历史任务保留派发时的负责人与项目快照。
                 </small>

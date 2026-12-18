@@ -169,6 +169,17 @@ def build_parser():
     daily.add_argument('--send', action='store_true',
                        help='同时落一条待发送通知，按组织、日期、接收人幂等去重')
     daily.add_argument('--recipient', help='通知接收人，缺省本人；仅在 --send 时有效')
+
+    # 项目信息：远端共享的自由文本，全员可读，TL/admin 可改；
+    # 修改须带当前 info_version，他人已更新时服务端返回 409
+    projects = commands.add_parser('projects', help='项目：列表、查看与更新项目信息')
+    sub = projects.add_subparsers(dest='sub', required=True)
+    sub.add_parser('list', help='列出本组织项目（含项目信息）')
+    show = sub.add_parser('show', help='查看单个项目，按项目 ID 或名称')
+    show.add_argument('project')
+    update = sub.add_parser('update', help='更新项目信息，正文从 stdin 读取（纯文本）')
+    update.add_argument('project', help='项目 ID 或名称')
+    update.add_argument('version', type=int, help='当前 info_version（先 show 读取）')
     return parser
 
 
@@ -554,6 +565,32 @@ def main(argv=None):
                     file=sys.stderr)
                 print('结果未确认：两次请求均未收到服务端回执', file=sys.stderr)
                 raise SystemExit(3)
+    elif action == 'projects':
+        def find(rows, key):
+            for row in rows if isinstance(rows, list) else []:
+                if row.get('id') == key or row.get('name') == key:
+                    return row
+            raise SystemExit(f'未找到项目：{key}（可用 projects list 查看）')
+
+        if args.sub == 'list':
+            emit(call('GET', '/api/projects'))
+        elif args.sub == 'show':
+            emit(find(call('GET', '/api/projects'), args.project))
+        else:
+            if args.version < 0:
+                parser.error('info_version 不能为负数')
+            text = sys.stdin.read()
+            if not text.strip():
+                parser.error('请从标准输入传入项目信息正文')
+            row = find(call('GET', '/api/projects'), args.project)
+            emit(write('POST', '/api/projects',
+                       {'id': row['id'], 'info': text.strip(),
+                        'info_version': args.version},
+                       '/api/projects',
+                       {'expected_info_version': args.version + 1,
+                        'hint': '请求超时或连接中断；请核对回读中该项目的 info_version '
+                                '是否已变为 expected_info_version 且 info 为本次内容，'
+                                '已生效则勿重复提交'}))
     else:  # pragma: no cover - argparse 已限定子命令
         parser.error(f'未知命令 {action}')
 

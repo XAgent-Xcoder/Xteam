@@ -28,6 +28,9 @@
 | design approve ID V [NOTE] 或 design reject ID V [NOTE] | POST /tasks/{id}/design/approve 或 /tasks/{id}/design/reject | TL 评审（不能评审本人方案），只改方案状态，version 不变 |
 | design list ID | GET /tasks/{id} | 只输出 id、version 与 design_reviews（stale=true 表示需求版本已变需重提） |
 | report daily [--date DATE] [--tz-offset MIN] [--send] [--recipient ID] | POST /reports/daily | 仅 TL；缺省昨日与 UTC+8。不带 --send 为只读；带 --send 才落一条通知（幂等），--recipient 仅随 --send 使用 |
+| projects list | GET /projects | 本组织项目：id、name、owner、info、info_version、info_by、info_at |
+| projects show 项目 | GET /projects | 按项目 ID 或名称输出单个项目，找不到时报错 |
+| projects update 项目 V | POST /projects | 仅 TL/admin；stdin 纯文本整体替换项目信息，V 为当前 info_version，成功后加 1；他人已更新返回 409，重读合并后再提交。超时回读 /projects 核对 expected_info_version |
 | requirements create | POST /requirements | stdin 至少 goal 与 project，返回需求编号与当前版本 |
 | requirements version ID | POST /requirements/{id}/versions | stdin 提交要改字段，合并当前版本生成新版本，旧版本只读保留 |
 | requirements publish ID [--deliverable D] [--request-key K] | POST /requirements/{id}/publish | 派发当前版本并冻结版本号进任务快照；deliverable（交付项 ID，字符串）与 request_key 仅在提供时进入请求体 |

@@ -147,3 +147,53 @@ test("修改默认人与改名不重写历史任务，项目 ID 保持稳定", a
     status: 400,
   });
 });
+
+test("项目信息远端共享：全员可读、TL 可改、版本防覆盖", async (t) => {
+  const keys = sandbox(t);
+  const govern = (user, body) => dispatch(["projects"], "POST", keys[user], body);
+  const read = (user) =>
+    dispatch(["projects"], "GET", keys[user], null).find(
+      (p) => p.id === "demo/移动端",
+    );
+
+  // 初始为空、版本 0；成员都能读到
+  assert.equal(read("lin").info, "");
+  assert.equal(read("lin").info_version, 0);
+
+  // TL 写入项目信息：版本 +1，记录修改人
+  const first = govern("tl", {
+    id: "demo/移动端",
+    info: "目标：Android 登录改造\n进度：Google 登录联调中",
+    info_version: 0,
+  });
+  assert.equal(first.info.info_version, 1);
+  assert.equal(first.info.info_by, "tl");
+  assert.deepEqual(first.project, { id: "demo/移动端", name: "移动端", owner: "lin" });
+  const seen = read("chen");
+  assert.equal(seen.info, "目标：Android 登录改造\n进度：Google 登录联调中");
+  assert.equal(seen.info_version, 1);
+
+  // 旧版本提交（模拟另一位 TL 基于旧内容修改）被拒，内容不被覆盖
+  assert.throws(
+    () => govern("tl", { id: "demo/移动端", info: "覆盖", info_version: 0 }),
+    { status: 409 },
+  );
+  // 缺版本号被拒
+  assert.throws(() => govern("tl", { id: "demo/移动端", info: "无版本" }), {
+    status: 400,
+  });
+  // 非 TL 不能改
+  assert.throws(
+    () => govern("lin", { id: "demo/移动端", info: "dev 改", info_version: 1 }),
+    { status: 403 },
+  );
+  assert.equal(read("tl").info_version, 1);
+
+  // 基于最新版本合并后提交成功；只改负责人不影响项目信息与版本
+  govern("tl", { id: "demo/移动端", info: seen.info + "\n约定：仅 Android", info_version: 1 });
+  govern("tl", { id: "demo/移动端", owner: "chen" });
+  const last = read("lin");
+  assert.equal(last.info_version, 2);
+  assert.match(last.info, /约定：仅 Android/);
+  assert.equal(last.owner, "chen");
+});

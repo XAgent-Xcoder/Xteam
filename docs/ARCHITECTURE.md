@@ -62,6 +62,8 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 项目以稳定 ID 落库在 lib/store.ts 的 projects 表（属组织，名称组织内唯一，初始 ID 形如 `组织编号/项目名`）。组织配置（team.json、演示预置、建组织时的初始项目）在打开数据库时只补缺迁移入库，不覆盖库内的改名与负责人变更。派发时按名称或稳定 ID 解析本组织项目，未显式指定负责人时解析项目当前有效默认负责人（成员状态有效且具有开发角色）；默认人已离职或被移除时返回 400 要求重新选择，绝不随机或静默换人；TL 可显式指定 assignee 覆盖。任务 spec 在派发时固化解析出的负责人与项目 ID 快照：之后变更默认负责人或项目改名不重写历史任务，改名后按新名称派发仍归属同一项目 ID，旧任务保留派发时的名称快照。GET /api/projects 返回本组织项目列表；POST /api/projects（TL 或 admin）接受 `{id, name?, owner?}` 改名或变更默认负责人，改名与组织内既有名称重复返回 409，新负责人须为有效开发成员。
 
+项目另有一段「项目信息」（projects.info，自由文本、不规定格式，上限 20000 字符），记录项目要做什么、进度、背景与约定，存在服务端供多位 TL 与成员共享，供派发前 Agent 补全上下文（见 [ADR-006](adr/README.md#adr-006-项目信息远端共享与派发前补全上下文)）。配套列 info_version（初始 0）、info_by、info_at；旧库打开时只补列不改数据。GET /api/projects 一并返回这四项；POST /api/projects 可额外携带 `info` 与必填的当前 `info_version` 整体替换项目信息，缺版本 400，版本过期 409（他人已更新，须重读合并），成功后版本加 1 并记录修改人与时间，响应在 `info` 字段返回新值。仅改名或换人不影响项目信息及其版本。
+
 ## API
 
 统一使用 Authorization 头的 Bearer 个人凭据。根路径 /api/tasks。POST 请求使用 JSON。创建字段为 title、goal、acceptance、project、assignee、priority、difficulty、days、due、deliverable。project 可传项目名称或稳定项目 ID；assignee 可省略，此时解析项目默认负责人（见「项目与默认负责人」）；deliverable 为交付项 ID，省略且引用需求时默认取交付项标题去首尾空白（见「派发唯一性、交付项与请求幂等」）。任务动作均需 version 和非空 note。
@@ -69,8 +71,8 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|
 | GET 根路径 | 全部 | 返回 me、users、projects、tasks。TL 看全部，开发者看本人，审核者看验收中 |
-| GET /api/projects | 全部 | 返回本组织项目：稳定 ID、名称、默认负责人 |
-| POST /api/projects | TL 或 admin | 按 id 改名或变更默认负责人，不影响历史任务 |
+| GET /api/projects | 全部 | 返回本组织项目：稳定 ID、名称、默认负责人、项目信息及其版本、修改人与时间 |
+| POST /api/projects | TL 或 admin | 按 id 改名或变更默认负责人，不影响历史任务；带 info 与当前 info_version 更新项目信息，版本过期 409 |
 | GET /{id} | 同上 | 详情及历史 |
 | POST 根路径 | TL | 创建并派发，初始版本 0 |
 | POST /{id}/claim | 本人 | 待办进入开发中 |

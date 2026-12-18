@@ -16,6 +16,7 @@ description: 在 Xteam 代本人管理研发任务。TL 通过自然语言记需
 | 场景 | 阅读和执行 |
 |---|---|
 | TL 记录、拆解、评估、派发 | [需求与分派](references/planning.md) |
+| 派发前补全背景、维护项目信息 | [需求与分派](references/planning.md)「补全上下文」 |
 | AI 能力分工、难度与工期、交付项去重 | 本文「AI 能力分工与本地评估」 |
 | 开发者领单、进度、交付，TL 查询团队 | [执行与汇总](references/work.md) |
 | 审核、打回、重新提交和最终确认 | [验收](references/review.md) |
@@ -83,6 +84,7 @@ description: 在 Xteam 代本人管理研发任务。TL 通过自然语言记需
 - 结构化进度上报：`progress ID VERSION [NOTE]` 支持可选字段 `--done`（已完成事项）、`--next`（下一步计划）、`--blocked`（阻塞说明，服务端日报据此汇总）、`--eta`（预期完成日期，YYYY-MM-DD）、`--risk`（风险说明），字段名与服务端一致。NOTE 可缺省，至少提供 note 或一项结构化内容（缺内容由服务端报 400）；未提供的字段保持缺席，服务端落 null。示例：`progress 12 3 --done "已完成 A1" --blocked "等待测试账号" --next "验证取消"`。只带 note 的旧用法（`progress 12 3 "文本"`）行为不变。
 - 工期申请（负责人申请、TL 审批）：`schedule apply ID VERSION REASON`，`--days N`（新估时）与 `--due YYYY-MM-DD`（新截止日）至少提供一项，未提供的字段保留原值，上限与格式由服务端校验。申请只落申请记录，任务版本不变；每个任务同时只有一个待审批申请，重复提交 409。TL 用 `schedule approve ID VERSION [NOTE]`（通过后写回 days/due 且 version+1）或 `schedule reject ID VERSION [NOTE]`（保留原日期）处理；申请人用 `schedule cancel ID VERSION` 撤回；`schedule list ID` 查看申请记录（含审批前后值）。审批通过前原工期不变，回报时须区分“已申请”与“已批准”。示例：`schedule apply 12 3 "联调环境排队" --days 3`。
 - 技术方案评审（负责人提交、TL 评审）：开发中由负责人 `design submit ID VERSION CONTENT`，可选 `--requirement-version N`（缺省取任务快照引用的需求版本）与 `--attachment REF`（附件引用）；TL 用 `design approve ID VERSION [NOTE]` 或 `design reject ID VERSION [NOTE]` 评审（不能评审本人方案）；`design list ID` 查看方案记录，stale=true 表示需求版本已变需重提。批准或退回只改方案状态：任务仍在开发中，version 与打回数不变，方案退回不等于交付被打回。示例：`design submit 12 3 "方案正文" --attachment docs/design.md`。
+- 项目信息（全员可读，TL/admin 可改）：`projects list` 列出项目；`projects show 项目`（ID 或名称）查看名称、默认负责人、项目信息正文与 `info_version`；`projects update 项目 版本` 从 stdin 读纯文本整体替换项目信息，版本须为当前 `info_version`，他人已更新时返回 409，需重新读取并在最新内容上合并后再提交。项目信息不限格式。
 - TL 日报（仅 TL）：`report daily` 按组织时区自然日汇总状态变化、阻塞、临期、延期、未更新与待审事项；`--date YYYY-MM-DD` 缺省为昨日，`--tz-offset` 为分钟偏移（默认 480 即 UTC+8），回答时注明统计窗口与时区。报告每次实时计算、零写入，可安全重试；加 `--send`（可配 `--recipient ID`，缺省本人；`--recipient` 不能单独使用）才落一条待发送通知，按组织、日期与接收人幂等去重。落通知不等于已送达，送达状态以服务端为准。示例：`report daily --date 2026-12-15 --send`。
 
 以上新命令的字段结构见服务端文档；[当前接口](references/api.md) 的字段说明与恢复规则对既有任务命令仍然适用，其中"脚本仅连接本机地址"的描述已被 XTEAM_BASE_URL 取代。

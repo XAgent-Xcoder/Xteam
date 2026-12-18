@@ -14,6 +14,10 @@ export type Project = {
   org: string;
   name: string;
   owner: string | null;
+  info?: string;
+  info_version?: number;
+  info_by?: string | null;
+  info_at?: string | null;
 };
 
 export type Requirement = {
@@ -326,6 +330,7 @@ export function store() {
       error TEXT,
       created TEXT DEFAULT CURRENT_TIMESTAMP);`);
   syncProjects(db);
+  syncProjectInfo(db);
   syncBatches(db);
   syncRequirements(db);
   syncMemberEmail(db);
@@ -377,6 +382,22 @@ function syncBatches(db: DatabaseSync) {
   }[];
   if (!cols.some((c) => c.name === "request"))
     db.exec("ALTER TABLE batches ADD COLUMN request TEXT");
+}
+
+// 项目信息：远端共享的自由文本（要做什么、进度、背景约定等），不规定格式。
+// info_version 防多人同时修改互相覆盖；旧库只补列，不改既有数据
+function syncProjectInfo(db: DatabaseSync) {
+  const cols = db.prepare("PRAGMA table_info(projects)").all() as {
+    name: string;
+  }[];
+  const add = (name: string, ddl: string) => {
+    if (!cols.some((c) => c.name === name))
+      db.exec(`ALTER TABLE projects ADD COLUMN ${ddl}`);
+  };
+  add("info", "info TEXT NOT NULL DEFAULT ''");
+  add("info_version", "info_version INTEGER NOT NULL DEFAULT 0");
+  add("info_by", "info_by TEXT");
+  add("info_at", "info_at TEXT");
 }
 
 // 组织 JSON 锚点中的项目迁移到稳定 ID 的 projects 表：只补缺，

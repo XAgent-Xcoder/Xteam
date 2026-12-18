@@ -534,3 +534,23 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 - Skill 分发端点走真实域名 HTTPS 实测通过（install 脚本 origin 注入、tarball 下载解包、双宿主安装）。
 
 **未验收项**　真实 Agent 宿主加载全局 Skill 后的自然语言联调；XT-306 三宿主复测。浏览器交互已于 2026-12-17 经无头 Chromium 实测通过（成员台角色编辑、Agent 接入两种方式、窄屏菜单入口与无横向溢出 14 项），TL 已于 2026-12-17 验收本记录所列改动。
+
+## 第八轮 · 项目信息与派发前补全上下文（2026-12-17）
+
+**项目信息远端共享 + Skill 派发前补全上下文**　未提交，待 TL 验收后移索引。决策见 [ADR-006](adr/README.md#adr-006-项目信息远端共享与派发前补全上下文)。
+
+- 2026-12-17　负责人：主会话（Joseph 授权）　基线 main（58b5550）　决策依据：真人试用反馈「TL 派发时默认了此前线上线下聊过的背景，AI 没有上下文导致任务描述偏差和乱补」；Joseph 拍板「Skill 里让 AI 自己去补全，方法列举示例但不限于此」「不知道就问，不要编」「项目基础信息可不断补全，且要存远端，解决多 TL 信息差」「格式不做严格规范」「只在原 Skill 基础上新增，不重写」。
+
+**实际变化**
+- lib/store.ts：projects 表新增 info（自由文本，默认空）、info_version（默认 0）、info_by、info_at，经 syncProjectInfo 对旧库只补列。
+- lib/workflow.ts：GET /api/projects 返回上述四项；POST /api/projects 新增可选 info 与 info_version（info 上限 20000 字符）。带 info 时必须提供当前 info_version，缺失 400、过期 409，成功后版本加 1 并记录修改人与时间，响应以独立 `info` 字段返回；原 `project` 响应结构不变，仅改名或换人不影响项目信息。
+- skills/xteam/scripts/team.py：新增 `projects list`、`projects show 项目`、`projects update 项目 V`（stdin 纯文本，项目可用 ID 或名称），超时回读 /api/projects 并给出 expected_info_version。
+- skills/xteam/references/planning.md：在「整理模板」前新增「补全上下文」一节；skills/xteam/SKILL.md 新增一行场景索引与 projects 命令说明；skills/xteam/references/api.md 新增三条命令契约。原有 Skill 内容未改。
+- app/page.tsx：项目卡入口「改名/换人」改为「编辑项目」，弹窗新增项目信息文本框，显示最后修改人与时间，仅改动时携带打开时的版本提交，409 沿用既有冲突提示与刷新。
+- tests/project.test.mjs：新增 1 例，覆盖全员可读、TL 写入、旧版本 409、缺版本 400、开发者越权 403、基于最新版本合并成功、仅换人不影响项目信息版本。
+
+**验证**　pnpm test 115/115 通过；pnpm build 通过（类型检查与产物）。
+
+**未验证项**　CLI 冒烟与 Skill 契约回放未运行：3100 端口被 12/16 启动的现有服务占用，按规则不覆盖运行中服务。浏览器手测项目编辑弹窗与窄屏未做。真实 Agent 按新 Skill 搜本机记录、提问确认与写回项目信息的联调未做。运行中服务需重启后才会补列并加载新接口。
+
+**下一步**　空闲端口后运行 python3 tests/cli-smoke.py 与 tests/xteam-skill-contract.py；重启服务后 TL 在工作台填写一个项目的信息，并用本地 Agent 走一次派发，确认会先读项目信息、找记录、对不确定处提问；验收通过后将 TODO 索引行移入 DONE。
