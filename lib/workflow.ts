@@ -24,7 +24,8 @@ import {
   type Task,
 } from "./store.ts";
 
-const stages = ["待办", "开发中", "验收中", "已完成"];
+const WITHDRAWN = 4;
+const stages = ["待办", "开发中", "验收中", "已完成", "已撤回"];
 const field = z.string().trim().min(1).max(5000);
 const create = z
   .object({
@@ -439,7 +440,15 @@ export function dispatch(
         },
         projects: projectsOf(),
         users: me.users,
-        tasks: rows.filter(visible).map(view),
+        tasks: rows.filter((r) => r.status !== WITHDRAWN && visible(r)).map(view),
+        withdrawn: rows.filter((r) => r.status === WITHDRAWN && visible(r)).map((r) => {
+          const e = db.prepare(
+            "SELECT actor,at,detail FROM events WHERE task=? AND kind='withdraw' ORDER BY id DESC LIMIT 1",
+          ).get(r.id) as { actor: string; at: string; detail: string };
+          const spec = JSON.parse(r.spec);
+          return { id: r.id, title: spec.title, project: spec.project, assignee: spec.assignee,
+            actor: e.actor, at: e.at, note: JSON.parse(e.detail).note };
+        }),
       };
     }
     // 项目治理：全部成员可读项目列表，TL/admin 可改名与变更默认负责人（不影响历史任务）
@@ -892,7 +901,7 @@ export function dispatch(
         (t) => {
           const s = JSON.parse(t.spec);
           return (
-            s.requirement === reqId &&
+            t.status !== WITHDRAWN && mine(t) && s.requirement === reqId &&
             (s.assignee === me.id ||
               (me.roles.includes("review") && t.status === 2))
           );
@@ -1110,7 +1119,7 @@ export function dispatch(
           : null;
         // 负载：建议负责人在本组织未完成（未到已完成）的任务数，无建议人不统计
         const load = assignee
-          ? (db.prepare("SELECT spec,status FROM tasks").all() as Task[]).filter(
+          ? (db.prepare("SELECT id,spec,status FROM tasks").all() as Task[]).filter(
               (t) => {
                 const s = JSON.parse(t.spec);
                 return s.assignee === assignee && t.status < 3 && mine(t);
@@ -1608,8 +1617,8 @@ export function dispatch(
           db
             .prepare(
               me.teamMode
-                ? "SELECT e.task AS task, e.kind AS kind, e.at AS at FROM events e JOIN task_orgs g ON g.task=e.task AND g.org=? WHERE e.at<? AND e.kind IN ('assign','batch_assign','claim','submit','pass','fail','reject','accept') ORDER BY e.at, e.id"
-                : "SELECT task, kind, at FROM events WHERE at<? AND kind IN ('assign','batch_assign','claim','submit','pass','fail','reject','accept') ORDER BY at, id",
+                ? "SELECT e.task AS task, e.kind AS kind, e.at AS at FROM events e JOIN task_orgs g ON g.task=e.task AND g.org=? WHERE e.at<? AND e.kind IN ('assign','batch_assign','claim','submit','pass','fail','reject','accept','withdraw') ORDER BY e.at, e.id"
+                : "SELECT task, kind, at FROM events WHERE at<? AND kind IN ('assign','batch_assign','claim','submit','pass','fail','reject','accept','withdraw') ORDER BY at, id",
             )
             .all(...scopeArgs, to) as { task: number; kind: string; at: string }[]
         ).reduce((m, e) => {
@@ -1630,6 +1639,8 @@ export function dispatch(
           case "submit":
           case "pass":
             return 2;
+          case "withdraw":
+            return WITHDRAWN;
           case "accept":
             return 3;
           default:
@@ -1936,6 +1947,26 @@ export function dispatch(
     const row = get(id);
     check(row && visible(row), 404, "任务不存在或不可见");
     if (method === "GET" && path.length === 2) return view(row);
+    check(row.status !== WITHDRAWN, 409, "任务已撤回");
+    if (path[0] === "tasks" && path[2] === "withdraw" && path.length === 3 && method === "POST") {
+      const input = action.pick({ version: true, note: true }).parse(body);
+      const assigned = db.prepare(
+        "SELECT actor FROM events WHERE task=? AND kind IN ('assign','batch_assign') ORDER BY id LIMIT 1",
+      ).get(id);
+      check(me.roles.includes("tl") && assigned?.actor === me.id, 403, "仅原派发 TL 可撤回任务");
+      check(row.version === input.version, 409, "任务已更新，请重新读取");
+      check(row.status === 0, 409, "只能撤回尚未领取的待办任务");
+      // 与领取共享 BEGIN IMMEDIATE 事务，状态、历史和待处理副作用一起提交。
+      db.prepare("UPDATE tasks SET status=?, version=version+1 WHERE id=?").run(WITHDRAWN, id);
+      db.prepare(
+        "UPDATE schedule_requests SET status='cancelled' WHERE task=? AND org=? AND status='pending'",
+      ).run(id, me.org);
+      db.prepare(
+        "UPDATE notifications SET status='skipped', last_error='任务已撤回' WHERE org=? AND task=? AND event_kind='assign' AND status IN ('pending','failed')",
+      ).run(me.org, id);
+      event(id, "withdraw", { note: input.note });
+      return view(get(id)!);
+    }
     // 工期申请（XT-203）：/{id}/schedule 提交申请，/{id}/schedule/{approve|reject|cancel}
     // 审批、驳回或撤回。每个任务同时只允许一个 pending 申请（重复提交 409，
     // 显式冲突而非自动取消，撤回/驳回后可重新申请）；只有审批通过才以审批时

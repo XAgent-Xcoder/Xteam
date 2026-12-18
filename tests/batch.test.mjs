@@ -25,6 +25,7 @@ function sandbox(t) {
   writeFileSync(".local/keys.json", JSON.stringify(keys), { mode: 0o600 });
   const token = {
     aTl: "token-a-tl-0123456789abcdef",
+    otherTl: "token-other-tl-0123456789abcdef",
     aLin: "token-a-lin-0123456789abcdef",
     aChen: "token-a-chen-0123456789abcdef",
     bTl: "token-b-tl-0123456789abcdef",
@@ -46,6 +47,7 @@ function sandbox(t) {
       ],
       members: [
         { id: "a-tl", name: "甲负责人", role: "tl", org: "alpha", token: token.aTl },
+        { id: "other-tl", name: "另一负责人", role: "tl", org: "alpha", token: token.otherTl },
         { id: "a-lin", name: "甲移动", role: "dev", org: "alpha", token: token.aLin },
         { id: "a-chen", name: "甲服务", role: "dev", org: "alpha", token: token.aChen },
         { id: "b-tl", name: "乙负责人", role: "tl", org: "beta", token: token.bTl },
@@ -236,4 +238,39 @@ test("批内同项目缺省派发仍解析项目默认负责人", async (t) => {
     assert.equal(task.assignee, "a-lin");
     assert.equal(task.projectId, "alpha/移动端");
   }
+});
+
+test("仅原派发 TL 可撤回待办，保留历史，阻止旧请求及重复通知", (t) => {
+  const keys = sandbox(t);
+  const post = (who, path, body) => dispatch(path, "POST", keys[who], body);
+  const list = (who) => dispatch(["tasks"], "GET", keys[who], null);
+  const batch = { batch_key: "withdraw-1", items: [itemSpec(), itemSpec({ title: "保留" })] };
+  const [a, b] = post("aTl", ["batches"], batch).tasks;
+  const action = (who, id, kind, version = 0, note = "范围变更") =>
+    post(who, ["tasks", String(id), kind], { version, note });
+  for (const [who, status] of [["aLin", 403], ["otherTl", 403], ["bTl", 404]])
+    assert.throws(() => action(who, a.id, "withdraw"), { status });
+  assert.throws(() => action("aTl", a.id, "withdraw", 1), { status: 409 });
+  assert.throws(() => action("aTl", a.id, "withdraw", 0, "  "), /./);
+  post("aLin", ["tasks", String(a.id), "schedule"], {version: 0, reason: "审批", days: 2});
+  const out = action("aTl", a.id, "withdraw");
+  assert.equal(out.stage, "已撤回");
+  assert.equal(out.version, 1);
+  assert.equal(out.schedule_requests[0].status, "cancelled");
+  assert.equal(out.history.at(-1).detail.note, "范围变更");
+  assert.equal(out.history.at(-1).actor, "a-tl");
+  assert.equal(post("aTl", ["batches"], batch).replayed, true);
+  for (const who of ["aTl", "aLin"]) {
+    assert.deepEqual(list(who).tasks.map(t => t.id), [b.id]);
+    assert.deepEqual(list(who).withdrawn.map(t => t.id), [a.id]);
+  }
+  assert.equal(list("bTl").withdrawn.length, 0);
+  assert.equal(list("aChen").withdrawn.length, 0);
+  for (const [who, kind, v] of [["aTl","withdraw",0],["aTl","withdraw",1],["aLin","claim",0],["aLin","schedule",1]])
+    assert.throws(() => action(who, a.id, kind, v), { status: 409 });
+  assert.equal(dispatch(["tasks", String(a.id)], "GET", keys.aLin, null).history.filter(e => e.kind === "withdraw").length, 1);
+  action("aLin", b.id, "claim");
+  assert.throws(() => action("aTl", b.id, "withdraw", 1), { status: 409 });
+  const notes = dispatch(["notifications"], "GET", keys.aTl, null).filter(n => n.task === a.id);
+  assert.equal(notes.find(n => n.event_kind === "assign").status, "skipped");
 });

@@ -1,7 +1,8 @@
-"""Run against an isolated local production build with port 3100 free."""
+"""Run against an isolated local production build on a dedicated loopback port."""
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -14,13 +15,17 @@ with tempfile.TemporaryDirectory() as directory:
     shutil.copytree(root / '.next', work / '.next', ignore=shutil.ignore_patterns('cache'))
     subprocess.run(['node', root / 'init.mjs'], cwd=work, check=True)
     keys = json.loads((work / '.local/keys.json').read_text())
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = str(probe.getsockname()[1])
     server = subprocess.Popen(['node', root / 'node_modules/next/dist/bin/next', 'start',
-                               '-H', '127.0.0.1', '-p', '3100'], cwd=work)
+                               '-H', '127.0.0.1', '-p', port], cwd=work)
 
     def cli(role, *args, body=None):
         return json.loads(subprocess.check_output(
             ['python3', root / 'skills/xteam/scripts/team.py', *args],
-            input=json.dumps(body).encode(), env={**os.environ, 'XTEAM_TOKEN': keys[role]}))
+            input=json.dumps(body).encode(), env={**os.environ, 'XTEAM_TOKEN': keys[role],
+                'XTEAM_BASE_URL': 'http://127.0.0.1:' + port}))
 
     try:
         time.sleep(1)
@@ -67,6 +72,10 @@ with tempfile.TemporaryDirectory() as directory:
         # TL 日报（XT-305）：指定日期与时区，服务端原样回显
         daily = cli('tl', 'report', 'daily', '--date', '2027-01-04', '--tz-offset', '480')
         assert (daily['date'], daily['tz_offset']) == ('2027-01-04', 480)
+        withdrawn = cli('tl', 'withdraw', str(task['id']), '0', '误派')
+        assert withdrawn['status'] == 4 and withdrawn['version'] == 1
+        assert cli('lin', 'list')['tasks'] == []
+        assert cli('lin', 'get', str(task['id']))['history'][-1]['kind'] == 'withdraw'
         print('CLI smoke OK')
     finally:
         server.terminate()

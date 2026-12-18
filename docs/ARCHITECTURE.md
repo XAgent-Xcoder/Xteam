@@ -73,6 +73,7 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 | POST /api/projects | TL 或 admin | 按 id 改名或变更默认负责人，不影响历史任务 |
 | GET /{id} | 同上 | 详情及历史 |
 | POST 根路径 | TL | 创建并派发，初始版本 0 |
+| POST /{id}/withdraw | 原派发 TL | 仅待办可撤回。version、note 必填，版本加 1，归档为 4。取消待审工期、跳过未发送派发通知。根列表分列 tasks 和 withdrawn，详情保留。 |
 | POST /{id}/claim | 本人 | 待办进入开发中 |
 | POST /{id}/progress | 本人 | 开发中追加进度：note 兼容，可选 done/next/blocked/eta/risk 与 submission 关联；拒绝 days/due/status |
 | POST /{id}/submit | 本人 | 提供 revision 和 tests（可选 evidence），进入验收中并生成新轮提交 |
