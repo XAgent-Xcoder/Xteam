@@ -214,6 +214,20 @@ def build_parser():
     tr_cancel.add_argument('version', type=int)
     tr_list = sub.add_parser('list', help='查看任务的转接申请记录')
     tr_list.add_argument('id', type=int)
+
+    # 外部通知渠道绑定（平台无关，如 telegram）
+    channels = commands.add_parser('channels', help='外部通知渠道：查看已挂载插件与绑定地址')
+    sub = channels.add_subparsers(dest='sub', required=True)
+    sub.add_parser('list', help='列出已注册外部渠道及当前绑定')
+    cbind = sub.add_parser('bind', help='绑定个人或组织默认外部通知地址')
+    cbind.add_argument('channel', help='渠道标识，如 telegram')
+    cbind.add_argument('address', help='目标地址（如 Telegram Chat ID）')
+    cbind.add_argument('--org', action='store_true', help='绑定为组织默认群组地址（仅 TL/admin）')
+    cbind.add_argument('--member', help='为指定成员绑定（仅 TL/admin）')
+    cunbind = sub.add_parser('unbind', help='解绑个人或组织默认外部通知地址')
+    cunbind.add_argument('channel', help='渠道标识，如 telegram')
+    cunbind.add_argument('--org', action='store_true', help='解绑组织默认群组地址（仅 TL/admin）')
+    cunbind.add_argument('--member', help='为指定成员解绑（仅 TL/admin）')
     return parser
 
 
@@ -527,18 +541,19 @@ def main(argv=None):
                        '/api/requirements',
                        {'hint': '需求创建无幂等键，请比对回读列表确认是否已创建，'
                                 '确认未创建才可重发，避免重复需求'}))
+        elif args.sub == 'delete':
+            ident = str(check_id(args.id))
+            body = {}
+            if args.confirm:
+                body['confirm'] = True
+            if args.reason:
+                body['reason'] = args.reason
+            emit(write('DELETE', f'/api/requirements/{ident}', body,
+                       '/api/requirements',
+                       {'hint': '请求超时或连接中断；请核对回读需求列表确认是否已删除'}))
         else:
             ident = str(check_id(args.id))
-            if args.sub == 'delete':
-                body = {}
-                if args.confirm:
-                    body['confirm'] = True
-                if args.reason:
-                    body['reason'] = args.reason
-                emit(write('DELETE', f'/api/requirements/{ident}', body,
-                           '/api/requirements',
-                           {'hint': '请求超时或连接中断；请核对回读需求列表确认是否已删除'}))
-            elif args.sub == 'publish':
+            if args.sub == 'publish':
                 # 服务端把 request_key 视为独立信封字段（不进入任务 spec），
                 # deliverable 是任务字段；两者都只在显式提供时加入请求体。
                 # 既有的 publish 仍要求从 stdin 传入字段（可传 {}）；只带新参数
@@ -677,6 +692,17 @@ def main(argv=None):
                 body['note'] = args.note
             emit(write('POST', f'{view_path}/transfer/{args.sub}', body, view_path,
                        {'hint': '请求超时或连接中断；请回读 transfer_requests 与任务 assignee/version 确认状态'}))
+    elif action == 'channels':
+        if args.sub == 'list':
+            emit(call('GET', '/api/channels'))
+        else:
+            scope = 'org' if args.org else 'member'
+            body = {'scope': scope, 'channel': args.channel,
+                    'address': args.address if args.sub == 'bind' else None}
+            if args.member:
+                body['member'] = args.member
+            emit(write('POST', '/api/channels/bindings', body, '/api/channels',
+                       {'hint': '请求超时或连接中断；请回读 /api/channels 确认绑定状态'}))
     else:  # pragma: no cover - argparse 已限定子命令
         parser.error(f'未知命令 {action}')
 

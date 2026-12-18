@@ -255,9 +255,9 @@ request_keys 表结构（任务 spec 与批次映射不重复落库）：
 
 渠道适配器在 lib/notify.ts：每个渠道实现同步的 send(payload, recipient, event?, email?)，返回成功或失败原因；发送端按行上的 channel 选择适配器，未登记的渠道按「未接入」模拟失败。内置渠道：inbox 为模拟收件箱，投递恒成功且不联网，是缺省渠道；webhook 为通用 Webhook；email 为 Resend 邮件渠道（RESEND_API_KEY 必填，经 lib/notify.ts 的 resendSend 同步 REST 投递，与业务通知和 XT-107 准入邮件共用同一发信引擎）；投递内容为 JSON POST `{ event, recipient, payload }`（event 即事件类型，payload 即任务或日报摘要），外发前剔除 token、secret、password、authorization、api_key、cookie、credential 等键名的字段（含嵌套），不含令牌。
 
-活跃渠道解析（`activeChannels`）与自动外发（第九轮，2026-12-17）：
-- 显式设置 `XTEAM_NOTIFY_CHANNEL`（支持逗号分隔多渠道，如 `email,webhook`，仅识别 `inbox`/`webhook`/`email`）时严格按配置落库；未设置时，若配置了 `RESEND_API_KEY` 则自动启用 `email`，均未配置则回落 `["inbox"]`，保持单机演示与既有测试行为不变。
-- 写操作（`POST` / `DELETE`）在 `app/api/[...path]/route.ts` 成功提交后，异步触发 `flushAutoNotifications()` 自动外发 `pending` 状态的真实外发渠道（`email` / `webhook`），不阻塞请求响应，不触碰 `inbox`（保留给演示收件箱与手动 `/notifications/send`）；单条投递前重查成员 active 状态与邮箱（无邮箱置 `skipped`），失败记录 `failed` + `last_error` 且不抛异常、不影响业务结果，可经 `/api/notifications/send` 重试。设置 `XTEAM_NOTIFY_AUTO_SEND=0` 可关闭自动外发。
+活跃渠道解析（`activeChannels`）与自动外发（第九轮，2026-12-17；第十轮扩展外部插件，2026-12-18）：
+- 显式设置 `XTEAM_NOTIFY_CHANNEL`（支持逗号分隔多渠道，如 `email,telegram`，识别内置 `inbox`/`webhook`/`email` 及所有已注册外部插件）时严格按配置落库；未设置时，自动检测已配置的真实外发通道（`RESEND_API_KEY` 对应 `email`，以及所有 `enabled() === true` 的外部插件），均未配置则回落 `["inbox"]`，保持单机演示与既有测试行为不变。
+- 写操作（`POST` / `DELETE`）及外部渠道交互 Webhook 在 `app/api/[...path]/route.ts` 成功处理后，异步触发 `flushAutoNotifications()` 自动外发 `pending` 状态的非 `inbox` 渠道（`email` / `webhook` 及已注册外部插件），不阻塞请求响应，不触碰 `inbox`（保留给演示收件箱与手动 `/notifications/send`）；单条投递前先原子抢占为 `sending` 防并发重发，再重查成员 active 状态（无邮箱的 `email` 行置 `skipped`，外部插件按地址解析优先级取目标地址），失败记录 `failed` + `last_error` 且不抛异常、不影响业务结果，可经 `/api/notifications/send` 重试。设置 `XTEAM_NOTIFY_AUTO_SEND=0` 可关闭自动外发。
 
 Webhook 配置（环境变量，默认关闭）：接收地址由 XTEAM_NOTIFY_WEBHOOK_URL 提供（仅 http/https）。未配置地址时该渠道投递失败并在 last_error 注明「未配置」，配置后重试即可送达，不影响已派任务。投递通过 curl 子进程同步执行（单条上限 5 秒，不跟随重定向，并忽略本机 curlrc，避免其中的 location 等选项改写上述行为），仅 2xx 视为送达；连接被拒绝、超时、TLS 失败与非 2xx 均置 failed，原因按 curl 退出码或 HTTP 状态码归类且不含地址（地址可能含凭据，不写入 last_error、事件或日志），供下次 send 重试。因同步阻塞，待发行较多时按 channel 分批调用 send。
 
@@ -268,6 +268,25 @@ Webhook 配置（环境变量，默认关闭）：接收地址由 XTEAM_NOTIFY_W
 | POST /api/notifications/send | TL | 批量投递本组织 pending/failed 行（可选 channel 过滤），返回 total/sent/skipped/failed |
 | GET /api/notifications | TL | 本组织通知行（渠道、状态、attempts、last_error、sent_at） |
 | GET /api/notifications/inbox | 全部 | 本人已送达通知摘要（模拟收件箱） |
+| GET /api/channels | 全部 | 返回已注册外部通知插件元信息与当前成员绑定；TL 或 admin 另返回 `org_bindings` 与 `member_bindings` |
+| POST /api/channels/bindings | 全部（按 scope 鉴权） | 绑定或解绑外部渠道地址（`address` 为空/null 时解绑）；成员仅可改本人，TL/admin 可改组织默认（`scope=org`）与任意本组织 active 成员 |
+| POST /api/channels/{name}/webhook | 外部平台回调 | 平台无关转发至已注册插件的 `handleWebhook(req, channelActionBridge)`，完成后异步触发 `flushAutoNotifications()`；未注册或未实现返回 404 |
+
+### 可插拔外部通知渠道协议
+
+为避免核心代码与第三方聊天平台耦合，外部通知渠道按插件协议解耦（第十轮，2026-12-18）：
+
+- **契约与注册表**：`lib/channels/types.ts` 定义平台无关的 `NotifyChannelPlugin`、`ChannelSendContext` 与 `ChannelActionBridge` 接口；`lib/channels/registry.ts` 维护插件注册表（`registerChannelPlugin`、`getChannelPlugin`、`listChannelPlugins`、`enabledChannelPlugins`）。主系统只依赖注册表，不直接引入具体平台实现；新增飞书、Slack、钉钉等平台时，只需在 `modules/notify-<name>/` 实现接口并在注册表单行挂载。
+- **通用绑定表与地址解析**：`lib/store.ts` 新增 `channel_bindings` 表（`org, scope, target_id, channel, address, updated_at`，主键 `(org, scope, target_id, channel)`，`scope` 取 `member` 或 `org`）。`lib/notify.ts` 的 `resolvePluginAddress` 按优先级解析投递目标：成员个人绑定（`scope="member"`，私聊） > 组织默认绑定（`scope="org"`，群组/频道） > 插件环境变量兜底（`scope="env"`），并将命中的 `addressScope` 传给子模块决定是否附带交互控件。
+- **交互回调桥**：`lib/channels/bridge.ts` 实现 `channelActionBridge`（`findMemberByAddress`、`listTasksForMember`、`claimTask`、`decideTransfer`），供支持 Webhook 交互的子模块反查 Xteam 成员身份并执行业务操作。所有成员状态、角色、归属校验与事务版本递增均在服务端完成，子模块不绕过任何业务规则。
+
+### Telegram 通知子模块（modules/notify-telegram/）
+
+首个外部通知子模块落在 `modules/notify-telegram/index.ts`，基于开源框架 `grammy`（`Api` 与 `InlineKeyboard`）实现 `NotifyChannelPlugin`（`name="telegram"`）并挂载至注册表：
+
+- **环境变量**：`TELEGRAM_BOT_TOKEN`（必填，决定插件 `enabled()` 状态）；`TELEGRAM_CHAT_ID`（可选，全局兜底群组/频道 Chat ID）；`TELEGRAM_WEBHOOK_SECRET`（可选，配置后校验 Webhook 请求头 `X-Telegram-Bot-Api-Secret-Token`，不匹配返回 401）；`TELEGRAM_API_ROOT`（可选，默认 `https://api.telegram.org`，便于本地 mock 测试）。
+- **投递与按钮策略**：私聊优先、群组兜底，外发前剔除敏感键名。仅当命中成员个人绑定（`addressScope === "member"`，即私聊）时附带内联交互按钮——任务派发（`assign`/`batch_assign`）附「领取任务」（`tk:claim:<id>`），转接待审批（`transfer_request`）附「批准转接」（`tr:approve:<id>`）与「驳回转接」（`tr:reject:<id>`）；群组或环境变量兜底消息保持只读以防误点。异步自动推送经 grammY `Api` 执行，同步重推（`/api/notifications/send`）经 `curl`（5 秒超时）执行。
+- **交互式 Webhook**：挂载于 `POST /api/channels/telegram/webhook`。支持 `/start`（及 `/id`）自助返回个人或群组 Chat ID 与绑定指引；`/tasks` 按已绑定个人 Chat ID 查询本人未完成任务清单（最多 15 项，TL/admin 看本组织全部未完成）；内联按钮回调经 `channelActionBridge` 执行快捷领取（仅指派人本人）或转接审批/驳回（仅 TL/admin），并回传 `answerCallbackQuery` 弹窗与操作回执消息。
 
 ## TL 日报
 

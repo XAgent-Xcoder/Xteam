@@ -44,6 +44,9 @@
 | transfer cancel ID V | POST /tasks/{id}/transfer/cancel | 仅申请人；撤回 pending 转接申请，version 不变 |
 | transfer list ID | GET /tasks/{id} | 只输出 id、version 与 transfer_requests |
 | batches create [--batch-key K] [--request-key K] | POST /batches | 仅 TL；stdin 含 items（1–100 项，每项可含 deliverable）；整批有效才建单；batch_key 与 request_key 语义等同 |
+| channels list | GET /channels | 返回已注册外部通知渠道元信息与本人绑定（TL/admin 另含组织默认与全员绑定） |
+| channels bind 渠道 地址 [--org] [--member ID] | POST /channels/bindings | 绑定外部通知地址（如 `telegram` 的 Chat ID）；默认绑本人（`scope=member`），`--org` 绑组织默认群组、`--member` 为指定成员绑定（均限 TL/admin） |
+| channels unbind 渠道 [--org] [--member ID] | POST /channels/bindings | 解绑外部通知地址（`address: null`）；默认解绑本人，`--org` 与 `--member` 均限 TL/admin |
 
 - 工期与方案命令的可选参数未提供时不进入请求体（服务端保留原值或按缺省处理），请求体只含 version 与实际提供的字段；days 上限、日期格式、需求版本是否存在由服务端校验（400）。
 
@@ -68,4 +71,4 @@
 
 assign 用 show-draft.task 确认后再 get。直接 create 用 list 比对负责人、日期、项目及完整 spec，draft 用 drafts 核对。相同内容不证明由这次请求创建。任务动作用 get 比对原 version、操作者、事件与提交版本。无法确定时保留不确定性，停止自动重发。不得改用其他账号、改用 create 绕过草稿冲突或手工修改数据库。
 
-工期与方案动作只有 schedule approve 让 version 加 1，其余动作 version 不变，超时回执只在 schedule approve 带 `expected_version`。核对时看回读的 schedule_requests 或 design_reviews 中目标记录的 status 与 history 对应事件，不能因 version 未变就认定操作未生效。任务转接中 TL/admin 发起 `transfer apply` 或执行 `transfer approve` 会让 version 加 1，开发发起申请与 `reject`/`cancel` 不改变 version，超时后统一回读 `transfer_requests` 与任务 `spec.assignee`/version 确认。`projects create/edit/delete` 与 `requirements delete` 超时后分别回读 `/projects` 与 `/requirements` 确认实际状态再决定是否重试。schedule list 与 design list 遇到服务端未返回对应字段时报错，不把空数组当作“没有记录”。report daily 不带 --send 可直接重试；带 --send 超时后查 notifications（event_kind=daily_report、recipient 与 payload.date 匹配），按相同参数重发安全，服务端按组织、日期与接收人幂等去重。
+工期与方案动作只有 schedule approve 让 version 加 1，其余动作 version 不变，超时回执只在 schedule approve 带 `expected_version`。核对时看回读的 schedule_requests 或 design_reviews 中目标记录的 status 与 history 对应事件，不能因 version 未变就认定操作未生效。任务转接中 TL/admin 发起 `transfer apply` 或执行 `transfer approve` 会让 version 加 1，开发发起申请与 `reject`/`cancel` 不改变 version，超时后统一回读 `transfer_requests` 与任务 `spec.assignee`/version 确认。`projects create/edit/delete` 与 `requirements delete` 超时后分别回读 `/projects` 与 `/requirements` 确认实际状态再决定是否重试。`channels bind` 与 `channels unbind` 超时后回读 `/channels` 核对 `my_bindings`/`org_bindings`/`member_bindings` 实际状态再决定是否重试（同键覆盖，按目标状态核对即可）。schedule list 与 design list 遇到服务端未返回对应字段时报错，不把空数组当作“没有记录”。report daily 不带 --send 可直接重试；带 --send 超时后查 notifications（event_kind=daily_report、recipient 与 payload.date 匹配），按相同参数重发安全，服务端按组织、日期与接收人幂等去重。

@@ -583,3 +583,37 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 - 真实 Agent 加载更新后的 Xteam Skill 走查 `projects`、`requirements delete` 与 `transfer` 新命令。
 
 **下一步**　完成本轮 `pnpm test`、`pnpm build` 及上述人工验收项后，将 TODO 第九轮索引行移入 DONE。
+
+## 第十轮：可插拔外部通知渠道架构与 Telegram 子模块（2026-12-18）
+
+**平台无关通知插件协议 + 通用渠道绑定 + 独立 Telegram 通知与交互子模块**　未提交，待 TL 验收后移索引。
+
+- 2026-12-18　负责人：主会话与协作代理（Joseph 授权）　基线 main（c186662，第九轮之后）
+
+**实际变化**
+- `lib/channels/types.ts`、`lib/channels/registry.ts`、`lib/channels/bridge.ts`（新增）：建立平台无关外部通知渠道协议（`NotifyChannelPlugin`、`ChannelSendContext`、`ChannelActionBridge`）、插件注册表与服务端交互回调桥（`findMemberByAddress`、`listTasksForMember`、`claimTask`、`decideTransfer`，所有操作严格走服务端成员状态、角色与归属校验）。
+- `modules/notify-telegram/index.ts`（新增）：基于开源框架 `grammy` 实现独立 Telegram 子模块（`name="telegram"`）并挂载至注册表。支持私聊优先带内联按钮（派发「领取任务」、转接待审「批准/驳回」）、群组只读兜底、敏感字段脱敏，以及 Webhook 交互（`/start`、`/id`、`/tasks` 与按钮回调）。
+- `lib/store.ts`：新增通用 `channel_bindings` 表（`org, scope, target_id, channel, address, updated_at`，主键 `(org, scope, target_id, channel)`），不引入任何平台专用列。
+- `lib/notify.ts`：`activeChannels()` 纳入已启用的外部插件并支持 `XTEAM_NOTIFY_CHANNEL` 逗号分隔多渠道；新增 `resolvePluginAddress()`（成员个人绑定 > 组织默认绑定 > 环境变量兜底）；`deliver()` 与 `flushAutoNotifications()` 统一调度外部插件同步/异步投递。
+- `lib/workflow.ts` 与 `app/api/[...path]/route.ts`：新增 `GET /api/channels`、`POST /api/channels/bindings` 与平台无关 Webhook 转发 `POST /api/channels/{name}/webhook`（回调完成后异步触发 `flushAutoNotifications()`）。
+- `app/page.tsx`：新增「外部通知渠道」弹窗与绑定管理入口，动态渲染已注册插件元信息，支持成员绑定本人地址与 TL/admin 配置组织默认绑定。
+- `skills/xteam/scripts/team.py`、`SKILL.md`、`references/api.md`：补充 `channels list`、`channels bind`、`channels unbind` 命令与契约说明。
+- `docs/ARCHITECTURE.md`、`docs/TASKS.md`、`docs/TODO.md`：同步可插拔外部通知渠道协议、Telegram 子模块、环境变量与交接索引。
+
+**环境变量说明**
+- `TELEGRAM_BOT_TOKEN`：Telegram Bot Token（来自 `@BotFather`），配置后自动启用 `telegram` 插件。
+- `TELEGRAM_CHAT_ID`：可选，全局兜底群组/频道 Chat ID（成员未绑私聊且组织未绑默认群组时生效）。
+- `TELEGRAM_WEBHOOK_SECRET`：可选，配置后校验 Webhook 请求头 `X-Telegram-Bot-Api-Secret-Token`（不匹配返回 401）。
+- `TELEGRAM_API_ROOT`：可选，覆盖 Telegram Bot API 根地址（默认 `https://api.telegram.org`，便于本地 mock 测试）。
+- `XTEAM_NOTIFY_CHANNEL`：可选，显式指定逗号分隔渠道列表（如 `email,telegram`）；未设置时自动检测已配置的 `email` 与外部插件，均未配置回落 `inbox`。
+
+**验证范围**
+- 新增 `tests/channels-telegram.test.mjs`，覆盖：通用绑定权限（成员改本人、TL/admin 改组织默认与成员、越权 403、未知渠道 400）、Telegram 私聊优先带内联按钮、未绑定个人 ID 回退组织群组（不带按钮）、Webhook `/start` 与 `/tasks` 指令、以及快捷领取与转接审批回调（含权限校验）。自动化测试（`pnpm test`）与构建（`pnpm build`）由本轮主流程统一执行与核验。
+
+**待人工验收项**
+- 空闲 3100 端口后运行 `python3 tests/cli-smoke.py` 与 `tests/xteam-skill-contract.py`。
+- 浏览器桌面与窄屏手测「外部通知渠道」弹窗：个人绑定/解绑、TL/admin 组织默认绑定与未配置凭据时的状态提示。
+- 真实 Telegram Bot 联调：配置 `TELEGRAM_BOT_TOKEN` 与 Webhook（含 `TELEGRAM_WEBHOOK_SECRET`），实测私聊 `/start` 获取 Chat ID、绑定后收派发消息并点击「领取任务」、TL 点击「批准/驳回转接」、以及未绑定成员回退组织群组消息。
+- 真实 Agent 加载更新后的 Xteam Skill 走查 `channels list/bind/unbind` 命令。
+
+**下一步**　完成本轮 `pnpm test`、`pnpm build` 及上述人工验收项后，将 TODO 第十轮索引行移入 DONE。

@@ -8,6 +8,10 @@
 import { execFileSync } from "node:child_process";
 import { membership } from "./identity.ts";
 import { store, type Notification } from "./store.ts";
+import {
+  enabledChannelPlugins,
+  getChannelPlugin,
+} from "./channels/registry.ts";
 
 export type DeliveryResult = { error: string | null };
 
@@ -74,20 +78,50 @@ export function defaultChannel(): string {
 }
 
 // 解析当前生效的通知渠道列表（支持多渠道同时落库与投递）：
-// 1. 显式设置 XTEAM_NOTIFY_CHANNEL（支持逗号分隔，如 "email,webhook"）时严格按配置走；
-// 2. 未设置时，若配置了 RESEND_API_KEY 则自动启用 email；
+// 1. 显式设置 XTEAM_NOTIFY_CHANNEL（支持逗号分隔，如 "email,telegram"）时严格按配置走；
+// 2. 未设置时，自动检测已配置的真实外发通道（Resend 邮件 + 所有已启用的外部插件）；
 // 3. 均未配置时回落到 ["inbox"]，保持单机演示与既有测试行为不变。
 export function activeChannels(): string[] {
   const raw = process.env[CHANNEL_ENV]?.trim();
   if (raw) {
-    const valid = new Set(["inbox", "webhook", "email"]);
+    const builtin = new Set(["inbox", "webhook", "email"]);
     const picked = raw
       .split(",")
       .map((s) => s.trim().toLowerCase())
-      .filter((s) => valid.has(s));
+      .filter((s) => builtin.has(s) || !!getChannelPlugin(s));
     return picked.length > 0 ? [...new Set(picked)] : ["inbox"];
   }
-  return resendEnabled() ? ["email"] : ["inbox"];
+  const auto: string[] = [];
+  if (resendEnabled()) auto.push("email");
+  for (const plugin of enabledChannelPlugins()) auto.push(plugin.name);
+  return auto.length > 0 ? auto : ["inbox"];
+}
+
+// 通用外部渠道目标地址解析（平台无关）：
+// 优先级：成员个人绑定（私聊） > 组织默认绑定（群组/频道） > 插件环境变量兜底
+export function resolvePluginAddress(
+  db: ReturnType<typeof store>,
+  org: string,
+  recipient: string,
+  channelName: string,
+): { address: string | null; scope: "member" | "org" | "env" | null } {
+  const memberRow = db
+    .prepare(
+      "SELECT address FROM channel_bindings WHERE org=? AND scope='member' AND target_id=? AND channel=?",
+    )
+    .get(org, recipient, channelName) as { address: string } | undefined;
+  if (memberRow?.address?.trim())
+    return { address: memberRow.address.trim(), scope: "member" };
+  const orgRow = db
+    .prepare(
+      "SELECT address FROM channel_bindings WHERE org=? AND scope='org' AND target_id=? AND channel=?",
+    )
+    .get(org, org, channelName) as { address: string } | undefined;
+  if (orgRow?.address?.trim())
+    return { address: orgRow.address.trim(), scope: "org" };
+  const fallback = getChannelPlugin(channelName)?.fallbackAddress?.() ?? null;
+  if (fallback) return { address: fallback, scope: "env" };
+  return { address: null, scope: null };
 }
 
 // 外发前剔除敏感键名（含嵌套对象与数组）：摘要里本不应出现这些字段，这里
@@ -423,34 +457,57 @@ const channels = new Map<string, Channel>([
   ],
 ]);
 
-// 发送端入口（同步）：按行上的 channel 分派；未知渠道按未接入模拟失败
+// 发送端入口（同步）：内置渠道优先，其次查找已注册的外部插件
 export function deliver(row: {
+  org?: string;
   recipient: string;
   channel: string;
   payload: unknown;
   event_kind?: string;
   email?: string | null;
+  address?: string | null;
+  addressScope?: "member" | "org" | "env" | null;
 }): DeliveryResult {
   const channel = channels.get(row.channel);
-  if (!channel) return { error: `渠道 ${row.channel} 未接入，模拟发送失败` };
-  return channel.send(
-    row.payload,
-    row.recipient,
-    row.event_kind,
-    row.email,
-  );
+  if (channel)
+    return channel.send(row.payload, row.recipient, row.event_kind, row.email);
+  const plugin = getChannelPlugin(row.channel);
+  if (plugin?.sendSync) {
+    return plugin.sendSync({
+      org: row.org ?? "",
+      recipient: row.recipient,
+      event: row.event_kind,
+      payload: row.payload,
+      address: row.address ?? null,
+      addressScope: row.addressScope ?? null,
+    });
+  }
+  return { error: `渠道 ${row.channel} 未接入，模拟发送失败` };
 }
 
 // 异步外发（不阻塞 Node.js 事件循环，供 flushAutoNotifications 使用）：
-// email 走原生 fetch 调 Resend REST API，webhook 走原生 fetch POST，
-// 均禁止跟随重定向并设置 5 秒超时。
+// 内置 email/webhook 走原生 fetch，外部可插拔子模块委托给 plugin.sendAsync
 async function deliverAsync(row: {
+  org: string;
   recipient: string;
   channel: string;
   payload: unknown;
   event_kind?: string;
   email?: string | null;
+  address?: string | null;
+  addressScope?: "member" | "org" | "env" | null;
 }): Promise<DeliveryResult> {
+  const plugin = getChannelPlugin(row.channel);
+  if (plugin) {
+    return plugin.sendAsync({
+      org: row.org,
+      recipient: row.recipient,
+      event: row.event_kind,
+      payload: row.payload,
+      address: row.address ?? null,
+      addressScope: row.addressScope ?? null,
+    });
+  }
   if (row.channel === "webhook") {
     const url = webhookUrl();
     if (!url)
@@ -540,9 +597,9 @@ async function deliverAsync(row: {
   return deliver(row);
 }
 
-// 事务提交后的自动外发：自动推送所有 pending 的真实外发渠道（email/webhook），
+// 事务提交后的自动外发：自动推送所有 pending 的非 inbox 渠道（email/webhook 及所有外部插件），
 // 不触碰 inbox（保留给演示收件箱与既有测试手动 /notifications/send 验证）；
-// 先原子抢占状态为 sending 防止并发重复发信，再经非阻塞 fetch 异步投递；
+// 先原子抢占状态为 sending 防止并发重复发信，再经非阻塞异步投递；
 // 失败记录 failed + last_error，不抛异常、不影响业务响应。
 // 设置 XTEAM_NOTIFY_AUTO_SEND=0 可关闭自动推送。
 export async function flushAutoNotifications(org?: string): Promise<void> {
@@ -554,12 +611,12 @@ export async function flushAutoNotifications(org?: string): Promise<void> {
       org
         ? db
             .prepare(
-              "SELECT * FROM notifications WHERE org=? AND status='pending' AND channel IN ('email','webhook') ORDER BY id LIMIT 50",
+              "SELECT * FROM notifications WHERE org=? AND status='pending' AND channel<>'inbox' ORDER BY id LIMIT 50",
             )
             .all(org)
         : db
             .prepare(
-              "SELECT * FROM notifications WHERE status='pending' AND channel IN ('email','webhook') ORDER BY id LIMIT 50",
+              "SELECT * FROM notifications WHERE status='pending' AND channel<>'inbox' ORDER BY id LIMIT 50",
             )
             .all()
     ) as Notification[];
@@ -571,6 +628,8 @@ export async function flushAutoNotifications(org?: string): Promise<void> {
   for (const row of pending) {
     const db2 = store();
     let memberEmail: string | null = null;
+    let resolvedAddress: string | null = null;
+    let resolvedScope: "member" | "org" | "env" | null = null;
     let skipReason: string | null = null;
     let claimed = false;
     try {
@@ -593,6 +652,15 @@ export async function flushAutoNotifications(org?: string): Promise<void> {
         if (!memberEmail) {
           skipReason = "收件人成员无邮箱，跳过投递（补全邮箱后重试）";
         }
+      } else if (getChannelPlugin(row.channel)) {
+        const resolved = resolvePluginAddress(
+          db2,
+          row.org,
+          row.recipient,
+          row.channel,
+        );
+        resolvedAddress = resolved.address;
+        resolvedScope = resolved.scope;
       }
       if (skipReason) {
         db2
@@ -617,11 +685,14 @@ export async function flushAutoNotifications(org?: string): Promise<void> {
       payloadObj = row.payload;
     }
     const result = await deliverAsync({
+      org: row.org,
       recipient: row.recipient,
       channel: row.channel,
       payload: payloadObj,
       event_kind: row.event_kind,
       email: memberEmail,
+      address: resolvedAddress,
+      addressScope: resolvedScope,
     });
     const db3 = store();
     try {

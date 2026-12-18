@@ -7,10 +7,20 @@ import { authenticate } from "./auth.ts";
 import { generateDraft } from "./generate.ts";
 import { planBreakdown } from "./plan.ts";
 import { reviewSuggestion } from "./review.ts";
-import { activeChannels, defaultChannel, deliver } from "./notify.ts";
+import {
+  activeChannels,
+  defaultChannel,
+  deliver,
+  resolvePluginAddress,
+} from "./notify.ts";
+import {
+  getChannelPlugin,
+  listChannelPlugins,
+} from "./channels/registry.ts";
 import {
   store,
   type Attachment,
+  type ChannelBinding,
   type DesignReview,
   type Notification,
   type OrgTemplate,
@@ -100,6 +110,15 @@ const transferApply = z
   .strict();
 const transferVerdict = z
   .object({ version: z.number().int().nonnegative(), note: field.optional() })
+  .strict();
+// 通用外部通知渠道绑定（平台无关）
+const channelBindingInput = z
+  .object({
+    scope: z.enum(["org", "member"]),
+    channel: z.string().trim().min(1).max(32),
+    address: z.string().trim().max(256).nullable(),
+    member: field.max(64).optional(),
+  })
   .strict();
 const action = z
   .object({
@@ -255,7 +274,7 @@ export function dispatch(
 ) {
   const me = authenticate(token, sessionToken);
   check(
-    ["tasks", "drafts", "projects", "requirements", "templates", "attachments", "batches", "settings", "notifications", "reports"].includes(
+    ["tasks", "drafts", "projects", "requirements", "templates", "attachments", "batches", "settings", "notifications", "reports", "channels"].includes(
       path[0],
     ),
     404,
@@ -639,6 +658,93 @@ export function dispatch(
     }
     // 组织规则开关（XT-205）：T+N 方案评审天数，0=关闭（默认，不拦截 submit）。
     // 设置与校验均在服务端，Web 端展示由后续任务接线
+    // 通用外部通知渠道查询与绑定（平台无关）：
+    // GET /api/channels 返回已注册插件元信息及当前成员/组织绑定；
+    // POST /api/channels/bindings 绑定或解绑外部地址（成员可改自己，TL/admin 可改组织默认与任意成员）
+    if (path[0] === "channels") {
+      if (method === "GET" && path.length === 1) {
+        const isManager =
+          me.roles.includes("tl") || me.roles.includes("admin");
+        const plugins = listChannelPlugins().map((p) => ({
+          name: p.name,
+          label: p.label,
+          enabled: p.enabled(),
+          memberPlaceholder: p.memberPlaceholder,
+          orgPlaceholder: p.orgPlaceholder,
+          helpText: p.helpText,
+          hasWebhook: typeof p.handleWebhook === "function",
+        }));
+        const myBindings = db
+          .prepare(
+            "SELECT org,scope,target_id,channel,address,updated_at FROM channel_bindings WHERE org=? AND scope='member' AND target_id=?",
+          )
+          .all(me.org, me.id) as ChannelBinding[];
+        const orgBindings = isManager
+          ? (db
+              .prepare(
+                "SELECT org,scope,target_id,channel,address,updated_at FROM channel_bindings WHERE org=? AND scope='org' AND target_id=?",
+              )
+              .all(me.org, me.org) as ChannelBinding[])
+          : [];
+        const memberBindings = isManager
+          ? (db
+              .prepare(
+                "SELECT org,scope,target_id,channel,address,updated_at FROM channel_bindings WHERE org=? AND scope='member'",
+              )
+              .all(me.org) as ChannelBinding[])
+          : [];
+        return {
+          channels: plugins,
+          my_bindings: myBindings,
+          org_bindings: orgBindings,
+          member_bindings: memberBindings,
+        };
+      }
+      check(
+        method === "POST" && path.length === 2 && path[1] === "bindings",
+        404,
+        "接口不存在",
+      );
+      const input = channelBindingInput.parse(body);
+      check(
+        !!getChannelPlugin(input.channel),
+        400,
+        `未知的外部通知渠道：${input.channel}`,
+      );
+      const isManager = me.roles.includes("tl") || me.roles.includes("admin");
+      const targetId =
+        input.scope === "org" ? me.org : (input.member ?? me.id);
+      if (input.scope === "org") {
+        check(isManager, 403, "仅 TL 或管理员可配置组织默认通知渠道");
+      } else if (targetId !== me.id) {
+        check(isManager, 403, "仅 TL 或管理员可为其他成员配置通知渠道");
+        const targetMs = membership(db, targetId, me.org);
+        check(targetMs && targetMs.status === "active", 404, "目标成员不存在");
+      }
+      const addr = input.address?.trim() || "";
+      if (!addr) {
+        db.prepare(
+          "DELETE FROM channel_bindings WHERE org=? AND scope=? AND target_id=? AND channel=?",
+        ).run(me.org, input.scope, targetId, input.channel);
+        return {
+          ok: true,
+          scope: input.scope,
+          target_id: targetId,
+          channel: input.channel,
+          address: null,
+        };
+      }
+      db.prepare(
+        "INSERT INTO channel_bindings(org,scope,target_id,channel,address,updated_at) VALUES(?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(org,scope,target_id,channel) DO UPDATE SET address=excluded.address, updated_at=CURRENT_TIMESTAMP",
+      ).run(me.org, input.scope, targetId, input.channel, addr);
+      return {
+        ok: true,
+        scope: input.scope,
+        target_id: targetId,
+        channel: input.channel,
+        address: addr,
+      };
+    }
     if (path[0] === "settings") {
       if (method === "GET" && path.length === 1) {
         const row = db
@@ -1743,15 +1849,25 @@ export function dispatch(
             continue;
           }
         }
+        let resolvedAddress: string | null = null;
+        let resolvedScope: "member" | "org" | "env" | null = null;
+        if (getChannelPlugin(row.channel)) {
+          const r = resolvePluginAddress(db, me.org, row.recipient, row.channel);
+          resolvedAddress = r.address;
+          resolvedScope = r.scope;
+        }
         db.prepare("UPDATE notifications SET attempts=attempts+1 WHERE id=?").run(
           row.id,
         );
         const result = deliver({
+          org: me.org,
           recipient: row.recipient,
           channel: row.channel,
           payload: JSON.parse(row.payload),
           event_kind: row.event_kind,
           email: memberEmail,
+          address: resolvedAddress,
+          addressScope: resolvedScope,
         });
         if (result.error)
           db.prepare(

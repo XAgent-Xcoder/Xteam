@@ -116,6 +116,17 @@ export type TransferRequest = {
   created: string;
 };
 
+// 通用外部通知渠道绑定（平台无关）：scope='org' 存组织默认群组/频道地址，
+// scope='member' 存成员个人私聊地址；未来接入飞书/钉钉/Slack 共用此表，不改核心表结构
+export type ChannelBinding = {
+  org: string;
+  scope: "org" | "member";
+  target_id: string;
+  channel: string;
+  address: string;
+  updated_at: string;
+};
+
 // 结构化进度（XT-204）：progress 动作逐条追加，blocked 为 NULL 即未阻塞；
 // 解除阻塞是新增一条 blocked 为空的记录，旧记录不删，最新一条由表推导
 export type ProgressReport = {
@@ -351,7 +362,15 @@ export function store() {
       body TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'simulated',
       error TEXT,
-      created TEXT DEFAULT CURRENT_TIMESTAMP);`);
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS channel_bindings(
+      org TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      address TEXT NOT NULL,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY(org, scope, target_id, channel));`);
   syncProjects(db);
   syncProjectInfo(db);
   syncBatches(db);

@@ -3,6 +3,8 @@ import { dispatch as orgDispatch } from "../../../lib/org";
 import { handleAuth, handleTokens } from "../../../lib/auth";
 import { admissionDispatch } from "../../../lib/admission";
 import { flushAutoNotifications } from "../../../lib/notify";
+import { getChannelPlugin } from "../../../lib/channels/registry";
+import { channelActionBridge } from "../../../lib/channels/bridge";
 export const runtime = "nodejs";
 async function handle(
   req: Request,
@@ -18,6 +20,19 @@ async function handle(
     "";
   try {
     if (path[0] === "auth") return await handleAuth(path, req, sessionToken);
+    // 可插拔外部通知渠道交互 Webhook：/api/channels/{name}/webhook（平台无关转发）
+    if (path[0] === "channels" && path.length === 3 && path[2] === "webhook") {
+      const plugin = getChannelPlugin(path[1]);
+      if (!plugin?.handleWebhook)
+        return Response.json({ error: "渠道 Webhook 不存在" }, { status: 404 });
+      const res = await plugin.handleWebhook(req, channelActionBridge);
+      setImmediate(() => {
+        void flushAutoNotifications().catch((err) => {
+          console.error("[xteam:notify]", err);
+        });
+      });
+      return res;
+    }
     if (path[0] === "register" ||
         path[0] === "requests" ||
         path[0] === "decide" ||

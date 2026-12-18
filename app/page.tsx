@@ -267,6 +267,28 @@ type Conflict = {
   data: Record<string, unknown>;
   message: string;
 };
+type ChannelPluginMeta = {
+  name: string;
+  label: string;
+  enabled: boolean;
+  memberPlaceholder: string;
+  orgPlaceholder: string;
+  helpText: string;
+  hasWebhook: boolean;
+};
+type ChannelBindingRow = {
+  org: string;
+  scope: "org" | "member";
+  target_id: string;
+  channel: string;
+  address: string;
+};
+type ChannelsState = {
+  channels: ChannelPluginMeta[];
+  my_bindings: ChannelBindingRow[];
+  org_bindings: ChannelBindingRow[];
+  member_bindings: ChannelBindingRow[];
+};
 type Dialog =
   | { kind: "detail"; id: number }
   | { kind: "action"; id: number; type: string }
@@ -291,6 +313,7 @@ type Dialog =
   | { kind: "templates"; pick?: boolean }
   | { kind: "batch"; reqs?: Requirement[] }
   | { kind: "settings" }
+  | { kind: "channels" }
   | { kind: "notifications" }
   | { kind: "report" }
   | { kind: "tokens"; showPlain?: { id: string; token: string; purpose: string } }
@@ -838,6 +861,7 @@ export default function Page() {
     [owner, setOwner] = useState(""),
     [reqs, setReqs] = useState<Requirement[]>([]),
     [settingsDays, setSettingsDays] = useState(0),
+    [channelsData, setChannelsData] = useState<ChannelsState | null>(null),
     [templates, setTemplates] = useState<OrgTemplate[]>([]),
     [notifRows, setNotifRows] = useState<NotifyRow[]>([]),
     [report, setReport] = useState<DailyReport | null>(null),
@@ -921,6 +945,7 @@ export default function Page() {
     setInbox([]);
     setReqs([]);
     setSettingsDays(0);
+    setChannelsData(null);
     setTemplates([]);
     setNotifRows([]);
     setReport(null);
@@ -1135,6 +1160,9 @@ export default function Page() {
             .then((n) => setNotifRows(n as NotifyRow[]))
             .catch(() => setNotifRows([]))
         : Promise.resolve(setNotifRows([])),
+      request("/api/channels")
+        .then((c) => setChannelsData(c as ChannelsState))
+        .catch(() => setChannelsData(null)),
       request("/api/tokens")
         .then((t) => setTokens((t as { tokens: Token[] }).tokens))
         .catch(() => setTokens([])),
@@ -1700,6 +1728,28 @@ export default function Page() {
         batchKey.current = "";
         go(2);
       },
+    );
+  }
+
+  function saveChannelBinding(
+    e: FormEvent<HTMLFormElement>,
+    scope: "org" | "member",
+    channel: string,
+    label: string,
+  ) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const addr = (f.address ?? "").trim();
+    void runReq(
+      "/api/channels/bindings",
+      { scope, channel, address: addr || null },
+      addr
+        ? `已保存${scope === "org" ? "组织默认" : "个人"} ${label} 绑定`
+        : `已解绑${scope === "org" ? "组织默认" : "个人"} ${label}`,
+      () => setDialog({ kind: "channels" }),
     );
   }
 
@@ -4674,6 +4724,10 @@ export default function Page() {
                 <Icon name="doc" />
                 <span className="txt">个人令牌</span>
               </button>
+              <button className="option" onClick={() => setDialog({ kind: "channels" })}>
+                <Icon name="bell" />
+                <span className="txt">外部通知渠道</span>
+              </button>
               {isTl && (
                 <>
                   <button
@@ -6116,6 +6170,100 @@ export default function Page() {
           ),
         };
       }
+      case "channels": {
+        const list = channelsData?.channels ?? [];
+        const canOrgBind = isTl || roles.includes("admin");
+        const findAddr = (scope: "org" | "member", ch: string) =>
+          (scope === "org"
+            ? channelsData?.org_bindings
+            : channelsData?.my_bindings
+          )?.find((b) => b.channel === ch)?.address ?? "";
+        return {
+          label: "外部通知渠道",
+          title: "外部通知渠道绑定",
+          body: (
+            <>
+              {list.length === 0 ? (
+                <p className="empty">当前未挂载任何外部通知子模块。</p>
+              ) : (
+                list.map((ch) => {
+                  const myAddr = findAddr("member", ch.name);
+                  const orgAddr = findAddr("org", ch.name);
+                  return (
+                    <div
+                      key={ch.name}
+                      className="proof"
+                      style={{ marginBottom: 12 }}
+                    >
+                      <div className="row between">
+                        <b>{ch.label}</b>
+                        <small>
+                          {ch.enabled ? "已启用" : "未配置服务端环境变量"}
+                        </small>
+                      </div>
+                      <small>{ch.helpText}</small>
+                      <form
+                        onSubmit={(e) =>
+                          saveChannelBinding(e, "member", ch.name, ch.label)
+                        }
+                        style={{ marginTop: 8 }}
+                      >
+                        <label>
+                          我的个人地址（私聊优先，留空提交解绑）
+                          <input
+                            name="address"
+                            key={`m-${ch.name}-${myAddr}`}
+                            defaultValue={myAddr}
+                            placeholder={ch.memberPlaceholder}
+                          />
+                        </label>
+                        <button className="tiny" type="submit" disabled={busy}>
+                          保存个人绑定
+                        </button>
+                      </form>
+                      {canOrgBind && (
+                        <form
+                          onSubmit={(e) =>
+                            saveChannelBinding(e, "org", ch.name, ch.label)
+                          }
+                          style={{
+                            marginTop: 10,
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--line)",
+                          }}
+                        >
+                          <label>
+                            组织默认地址（群组/频道兜底，仅 TL/管理员可配）
+                            <input
+                              name="address"
+                              key={`o-${ch.name}-${orgAddr}`}
+                              defaultValue={orgAddr}
+                              placeholder={ch.orgPlaceholder}
+                            />
+                          </label>
+                          <button className="tiny" type="submit" disabled={busy}>
+                            保存组织默认绑定
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </>
+          ),
+          footer: (
+            <button className="btn" onClick={close}>
+              关闭
+            </button>
+          ),
+        };
+      }
       case "settings":
         return {
           label: "组织设置",
@@ -6137,6 +6285,15 @@ export default function Page() {
                 <small>
                   启用后，派发时预计工期 days≥N 的任务，在提交交付前必须有与任务快照需求版本一致的已批准技术方案，否则返回 400。
                 </small>
+                <div style={{ marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="tiny"
+                    onClick={() => setDialog({ kind: "channels" })}
+                  >
+                    <Icon name="bell" /> 管理外部通知渠道（Telegram 等）
+                  </button>
+                </div>
                 {formError && (
                   <small className="danger" role="alert">
                     {formError}
