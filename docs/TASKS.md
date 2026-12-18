@@ -554,3 +554,32 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 **未验证项**　CLI 冒烟与 Skill 契约回放未运行：3100 端口被 12/16 启动的现有服务占用，按规则不覆盖运行中服务。浏览器手测项目编辑弹窗与窄屏未做。真实 Agent 按新 Skill 搜本机记录、提问确认与写回项目信息的联调未做。运行中服务需重启后才会补列并加载新接口。
 
 **下一步**　空闲端口后运行 python3 tests/cli-smoke.py 与 tests/xteam-skill-contract.py；重启服务后 TL 在工作台填写一个项目的信息，并用本地 Agent 走一次派发，确认会先读项目信息、找记录、对不确定处提问；验收通过后将 TODO 索引行移入 DONE。
+
+## 第九轮：项目治理、需求删除、任务转接与自动邮件通知（2026-12-17）
+
+**项目增删改 + 需求删除二次确认 + 任务转接直转/审批 + 状态变更自动邮件通知**　未提交，待 TL 验收后移索引。
+
+- 2026-12-17　负责人：主会话与协作代理（Joseph 授权）　基线 main（c0cce71，第八轮之后）
+
+**实际变化**
+- lib/store.ts：新增 `transfer_requests` 表（`task, org, requester, from_assignee, to_assignee, reason, status, note, decided_by, decided_at, created`）。
+- lib/workflow.ts：
+  - 项目治理：新增 `POST /api/projects/create`（TL/admin 新建项目，支持 `name/owner?/info?`，重名 409）与 `POST /api/projects/delete` / `DELETE /api/projects/{id}`（TL/admin 删除项目，存在未完成任务 `status < 3` 时 409 拒绝，已完成历史任务保留名称快照）。
+  - 需求删除：新增 `DELETE /api/requirements/{id}`（TL/admin，可选 `{confirm, reason}`）。未派发或关联任务均未认领时直接删除；存在已认领/进行中/已完成任务且未传 `confirm=true` 返回 409 要求二次确认；确认后级联清理需求、版本、来源、附件与关联任务，并向受影响开发落 `requirement_deleted` 通知。
+  - 任务转接：新增 `POST /api/tasks/{id}/transfer` 与 `/transfer/{approve,reject,cancel}`，并在 `GET /api/tasks/{id}` 返回 `transfer_requests`；admin 纳入任务可见范围。TL/admin 发起直接生效（取消既有 pending、变更 `spec.assignee`、`version+1`、通知原/新开发）；当前任务开发发起落 `pending` 申请并通知其他在职 TL，经 TL/admin 审批通过后才变更执行人与版本，驳回或申请人撤回不改任务与版本。
+  - 状态变更通知：扩展 `notify` 为按 `activeChannels()` 落库，新增 `notifyTLs`；在既有 `assign`/`batch_assign`/`reject`/`fail`/`daily_report` 基础上，新增 `accept`、`claim`、`submit`、`progress_blocked`、`transfer`、`transfer_request`、`transfer_reject`、`requirement_deleted` 通知事件。
+- lib/notify.ts 与 app/api/[...path]/route.ts：新增 `activeChannels()`（支持 `XTEAM_NOTIFY_CHANNEL` 逗号分隔多渠道；未设置时有 `RESEND_API_KEY` 自动启用 `email`，否则回落 `inbox`）与 `flushAutoNotifications()`；写操作（`POST` / `DELETE`）成功返回后异步自动外发 `pending` 的真实外发渠道（`email`/`webhook`），不阻塞请求且不触碰 `inbox`，失败落 `failed` + `last_error` 供 `/api/notifications/send` 重试，`XTEAM_NOTIFY_AUTO_SEND=0` 可关闭自动外发。
+- app/page.tsx：项目视图新增「新建项目」与「删除项目」入口；需求详情新增「删除需求」（含已认领任务二次确认与删除原因）；任务详情新增任务转接发起/审批/驳回/撤回入口与转接动态文案。
+- skills/xteam/scripts/team.py、SKILL.md、references/api.md：补充 `projects create/edit/delete`、`requirements delete [--confirm] [--reason]` 与 `transfer apply/approve/reject/cancel/list` 命令及契约说明。
+- docs/ARCHITECTURE.md、docs/TASKS.md、docs/TODO.md：同步本轮接口、规则与交接索引。
+
+**验证范围**
+- 新增 `tests/governance-notify.test.mjs` 与更新 `tests/notify.test.mjs`，覆盖：项目新建/改名/删除（含未完成任务 409 拦截与非 TL/admin 403）、需求删除（未派发/未认领直删、已认领缺 confirm 409、confirm=true 级联清理与通知）、任务转接（TL/admin 直转、开发申请→审批/驳回/撤回与权限/版本边界）、全状态通知落库与 `flushAutoNotifications` 自动外发及失败重试。自动化测试（`pnpm test`）与构建（`pnpm build`）由本轮主流程统一执行与核验。
+
+**待人工验收项**
+- 空闲 3100 端口后运行 `python3 tests/cli-smoke.py` 与 `tests/xteam-skill-contract.py`。
+- 浏览器桌面与窄屏手测：新建/删除项目、删除需求（含二次确认弹窗）、TL 直转与开发申请→TL 审批/驳回/撤回转接。
+- 真实环境（配置 `RESEND_API_KEY`）验证状态变更后的自动邮件外发与收件人邮箱分发。
+- 真实 Agent 加载更新后的 Xteam Skill 走查 `projects`、`requirements delete` 与 `transfer` 新命令。
+
+**下一步**　完成本轮 `pnpm test`、`pnpm build` 及上述人工验收项后，将 TODO 第九轮索引行移入 DONE。

@@ -60,7 +60,7 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 ## 项目与默认负责人
 
-项目以稳定 ID 落库在 lib/store.ts 的 projects 表（属组织，名称组织内唯一，初始 ID 形如 `组织编号/项目名`）。组织配置（team.json、演示预置、建组织时的初始项目）在打开数据库时只补缺迁移入库，不覆盖库内的改名与负责人变更。派发时按名称或稳定 ID 解析本组织项目，未显式指定负责人时解析项目当前有效默认负责人（成员状态有效且具有开发角色）；默认人已离职或被移除时返回 400 要求重新选择，绝不随机或静默换人；TL 可显式指定 assignee 覆盖。任务 spec 在派发时固化解析出的负责人与项目 ID 快照：之后变更默认负责人或项目改名不重写历史任务，改名后按新名称派发仍归属同一项目 ID，旧任务保留派发时的名称快照。GET /api/projects 返回本组织项目列表；POST /api/projects（TL 或 admin）接受 `{id, name?, owner?}` 改名或变更默认负责人，改名与组织内既有名称重复返回 409，新负责人须为有效开发成员。
+项目以稳定 ID 落库在 lib/store.ts 的 projects 表（属组织，名称组织内唯一，初始 ID 形如 `组织编号/项目名`）。组织配置（team.json、演示预置、建组织时的初始项目）在打开数据库时只补缺迁移入库，不覆盖库内的改名与负责人变更。派发时按名称或稳定 ID 解析本组织项目，未显式指定负责人时解析项目当前有效默认负责人（成员状态有效且具有开发角色）；默认人已离职或被移除时返回 400 要求重新选择，绝不随机或静默换人；TL 可显式指定 assignee 覆盖。任务 spec 在派发时固化解析出的负责人与项目 ID 快照：之后变更默认负责人或项目改名不重写历史任务，改名后按新名称派发仍归属同一项目 ID，旧任务保留派发时的名称快照。GET /api/projects 返回本组织项目列表；POST /api/projects/create（TL 或 admin）新建项目，接受 `{name, owner?, info?}`（名称组织内唯一，重名 409；owner 可选，须为本组织有效开发成员；info 可选，非空时初始 `info_version=1`）；POST /api/projects（TL 或 admin）接受 `{id, name?, owner?}` 改名或变更默认负责人，改名与组织内既有名称重复返回 409，新负责人须为有效开发成员；POST /api/projects/delete（`{id}`）或 DELETE /api/projects/{id}（均支持稳定 ID 或项目名，仅 TL 或 admin）删除项目，若该项目下存在未完成任务（`status < 3`）返回 409 拒绝删除，仅当无未完成任务时允许删除，已完成历史任务保留原项目名称快照。
 
 项目另有一段「项目信息」（projects.info，自由文本、不规定格式，上限 20000 字符），记录项目要做什么、进度、背景与约定，存在服务端供多位 TL 与成员共享，供派发前 Agent 补全上下文（见 [ADR-006](adr/README.md#adr-006-项目信息远端共享与派发前补全上下文)）。配套列 info_version（初始 0）、info_by、info_at；旧库打开时只补列不改数据。GET /api/projects 一并返回这四项；POST /api/projects 可额外携带 `info` 与必填的当前 `info_version` 整体替换项目信息，缺版本 400，版本过期 409（他人已更新，须重读合并），成功后版本加 1 并记录修改人与时间，响应在 `info` 字段返回新值。仅改名或换人不影响项目信息及其版本。
 
@@ -72,7 +72,9 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 |---|---|---|
 | GET 根路径 | 全部 | 返回 me、users、projects、tasks。TL 看全部，开发者看本人，审核者看验收中 |
 | GET /api/projects | 全部 | 返回本组织项目：稳定 ID、名称、默认负责人、项目信息及其版本、修改人与时间 |
+| POST /api/projects/create | TL 或 admin | 新建项目（name 必填且组织内唯一，owner/info 可选） |
 | POST /api/projects | TL 或 admin | 按 id 改名或变更默认负责人，不影响历史任务；带 info 与当前 info_version 更新项目信息，版本过期 409 |
+| POST /api/projects/delete 或 DELETE /api/projects/{id} | TL 或 admin | 按 ID 或名称删除项目；存在未完成任务返回 409 拒绝 |
 | GET /{id} | 同上 | 详情及历史 |
 | POST 根路径 | TL | 创建并派发，初始版本 0 |
 | POST /{id}/claim | 本人 | 待办进入开发中 |
@@ -85,6 +87,9 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 | POST /{id}/schedule/cancel | 申请人 | 撤回待审批申请，撤回后可重新申请 |
 | POST /{id}/design | 任务负责人 | 开发中提交技术方案（content 必填），缺省关联任务快照需求版本；pending 重复提交 409 |
 | POST /{id}/design/approve 或 reject | TL | 批准或退回方案；只改方案状态，不改任务状态、版本与打回数 |
+| POST /{id}/transfer | 当前任务开发、TL 或 admin | 发起任务转接（to_assignee 与 reason 必填）；TL/admin 直接生效并 version+1，开发发起落 pending 申请 |
+| POST /{id}/transfer/approve 或 reject | TL 或 admin | 审批或驳回待审转接申请；通过才变更执行人并 version+1 |
+| POST /{id}/transfer/cancel | 申请人 | 撤回待审批转接申请，任务与版本不变 |
 | GET /api/settings、POST /api/settings | 全部可读，TL 或 admin 修改 | 组织规则开关 design_review_days（0–30，默认 0=关闭） |
 
 创建字段为 title、goal、acceptance、project、assignee、priority、difficulty、days、due、deliverable。deliverable 缺省时：引用了需求则取交付项标题（去首尾空白），作为业务唯一性的一部分（见「派发唯一性、交付项与请求幂等」）。
@@ -165,6 +170,7 @@ requirements 表在既有字段（id、org、author、current）上新增 stage�
 | POST /api/requirements/{id}/versions | TL | 编辑当前版本生成新版本，旧版本只读保留 |
 | POST /api/requirements/{id}/publish | TL | 派发、冻结当前版本号进任务快照，并置 stage=dispatched |
 | POST /api/requirements/{id}/review | TL 或审核者 | 标记当前版本评审通过与否 |
+| DELETE /api/requirements/{id} | TL 或 admin | 删除需求（可选 `{confirm, reason}`）；未派发或关联任务均未认领直接删，存在已认领/进行中/已完成任务时无 `confirm=true` 返回 409，确认后级联删除并通知受影响开发 |
 | POST /api/templates、GET /api/templates[/{id}] | TL | 组织模板存取，跨组织隔离 |
 | POST /api/requirements/{id}/attachments | TL | 上传附件（base64），内容存 .local |
 | GET /api/requirements/{id}/attachments | 可见该需求者 | 附件元数据列表 |
@@ -231,15 +237,31 @@ request_keys 表结构（任务 spec 与批次映射不重复落库）：
 
 组织规则开关落在 org_settings 表（XT-205，主键 org）：design_review_days 为 T+N 方案评审门槛天数，默认 0=关闭。PRD 契约中 T 指任务预计工期（T+2 建议要求方案，T+3 要求提交方案、架构图并完成评审），语义已按 TL 验收确认，决策依据见 [ADR-004](adr/README.md#adr-004-方案评审门槛按预计工期判断)。TL 或 admin 用 POST /api/settings `{design_review_days}` 启用（0–30），GET /api/settings 查询。启用 N>0 后，submit 前校验：任务快照预计工期 days≥N 的任务必须有 requirement/version 与任务快照一致的 approved 方案，否则返回 400 并提示先提交方案；days 缺失保守拦截并在报错注明；days<N 不拦截。派发（publish/batches）不新增必填技术字段。方案评审暂不强制（默认关闭），保留组织配置能力。派发唯一性不再按需求版本整体判断，改为交付项级去重（见「派发唯一性、交付项与请求幂等」）。
 
+## 任务转接
+
+任务转接（交接）用于变更单个任务的开发执行人（与项目默认负责人相互独立），落在 lib/store.ts 的 transfer_requests 表（id、task、org、requester 申请人、from_assignee 原开发、to_assignee 目标开发、reason 理由、status：`pending/approved/rejected/cancelled`、note、decided_by、decided_at、created）。GET /{id} 返回 transfer_requests 数组。
+
+- **发起转接**：POST /{id}/transfer 接受 `{version, to_assignee, reason}`（乐观锁校验，已完成任务 `status >= 3` 返回 409，目标开发须为本组织有效开发且不能与当前执行人相同，否则 400）。
+  - **TL 或 admin 发起（直转）**：无需审批直接生效，自动取消该任务已有的 pending 转接申请，写回 `spec.assignee` 并 `version+1`，记录 `approved` 申请与 `transfer`（`direct: true`）事件，向原开发与新开发（排除操作者本人）落 `transfer` 通知，响应附 `direct: true`。
+  - **当前任务开发发起（申请）**：创建 `pending` 申请（同一任务同时只允许一个 pending，重复提交返回 409），记录 `transfer_request` 事件，通知本组织其他在职 TL（`transfer_request`），任务执行人与版本暂不变，响应附 `direct: false`。
+- **审批、驳回与撤回**：
+  - POST /{id}/transfer/approve（仅 TL 或 admin，`{version, note?}`）：校验任务未完成（409）且目标开发仍有效（400），写回 `spec.assignee` 并 `version+1`，申请置 `approved`，记录 `transfer`（`direct: false`）事件，通知原开发与新开发（排除操作者本人）。
+  - POST /{id}/transfer/reject（仅 TL 或 admin，`{version, note?}`）：申请置 `rejected`，保留原执行人与版本，记录 `transfer_reject` 事件，通知申请人（排除操作者本人）。
+  - POST /{id}/transfer/cancel（仅申请人本人，`{version}`）：撤回待审批申请置为 `cancelled`，记录 `transfer_cancel` 事件，任务与版本不变。
+
 ## 通知队列与渠道适配器
 
-通知队列落在 lib/store.ts 的 notifications 表（XT-304）：派发（assign，含批量派发 batch_key）、打回（reject/fail）与日报发送（daily_report）在各自业务事务内落一条 pending 待发行（payload 只存任务或日报摘要，不含令牌等敏感信息；收件人为空不落行），发送端独立于业务事务。POST /api/notifications/send（仅 TL，可选 channel 按渠道过滤）批量投递本组织的 pending 与 failed 行：发送前重查 memberships（收件人已移除或非 active 置 skipped，不投任何内容），按 (event_kind, recipient, channel, task) 去重（同一任务的同一事件同键已有 sent 记录置 skipped，不同任务的派发各自送达）；不挂任务的事件（如日报）按 payload 摘要去重（日报 payload 含幂等键，不同报告日各自送达），每次投递 attempts+1，成功置 sent 并记 sent_at，失败置 failed 并把可读原因写入 last_error；通知失败不回滚已派任务，failed 行随下次 send 重试。GET /api/notifications（仅 TL，按组织隔离）列出本组织全部行，GET /api/notifications/inbox 供成员查看本人已送达的摘要（联调用模拟收件箱）。
+通知队列落在 lib/store.ts 的 notifications 表（XT-304）：业务事务内为当前所有活跃渠道落 pending 待发行（payload 只存任务、需求或日报摘要，不含令牌等敏感信息；收件人为空不落行），发送端独立于业务事务。触发事件覆盖：派发（`assign`/`batch_assign`）、打回（`reject`/`fail`）、验收通过（`accept`）、任务转接生效（`transfer`，通知原开发与新开发）、转接被驳回（`transfer_reject`，通知申请人）、需求二次确认删除（`requirement_deleted`，通知受影响开发）、日报发送（`daily_report`），以及面向本组织在职 TL（排除操作者本人）的任务领取（`claim`）、提交交付验收（`submit`）、进度上报阻塞（`progress_blocked`）与开发发起转接申请（`transfer_request`）。POST /api/notifications/send（仅 TL，可选 channel 按渠道过滤）批量投递本组织的 pending 与 failed 行：发送前重查 memberships（收件人已移除或非 active 置 skipped，不投任何内容），按 (event_kind, recipient, channel, task) 去重（同一任务的同一事件同键已有 sent 记录置 skipped，不同任务的派发各自送达）；不挂任务的事件（如日报）按 payload 摘要去重（日报 payload 含幂等键，不同报告日各自送达），每次投递 attempts+1，成功置 sent 并记 sent_at，失败置 failed 并把可读原因写入 last_error；通知失败不回滚已派任务，failed 行随下次 send 重试。GET /api/notifications（仅 TL，按组织隔离）列出本组织全部行，GET /api/notifications/inbox 供成员查看本人已送达的摘要（联调用模拟收件箱）。
 
-渠道适配器在 lib/notify.ts：每个渠道实现同步的 send(payload, recipient)，返回成功或失败原因；发送端按行上的 channel 选择适配器，未登记的渠道按「未接入」模拟失败。内置渠道：inbox 为模拟收件箱，投递恒成功且不联网，是缺省渠道；webhook 为通用 Webhook；email 为 Resend 邮件渠道（XTEAM_NOTIFY_CHANNEL=email 启用，RESEND_API_KEY 必填，经 lib/notify.ts 的 resendSend 同步 REST 投递，与业务通知和 XT-107 准入邮件共用同一发信引擎）；投递内容为 JSON POST `{ event, recipient, payload }`（event 即事件类型，payload 即任务或日报摘要），外发前剔除 token、secret、password、authorization、api_key、cookie、credential 等键名的字段（含嵌套），不含令牌。
+渠道适配器在 lib/notify.ts：每个渠道实现同步的 send(payload, recipient, event?, email?)，返回成功或失败原因；发送端按行上的 channel 选择适配器，未登记的渠道按「未接入」模拟失败。内置渠道：inbox 为模拟收件箱，投递恒成功且不联网，是缺省渠道；webhook 为通用 Webhook；email 为 Resend 邮件渠道（RESEND_API_KEY 必填，经 lib/notify.ts 的 resendSend 同步 REST 投递，与业务通知和 XT-107 准入邮件共用同一发信引擎）；投递内容为 JSON POST `{ event, recipient, payload }`（event 即事件类型，payload 即任务或日报摘要），外发前剔除 token、secret、password、authorization、api_key、cookie、credential 等键名的字段（含嵌套），不含令牌。
 
-Webhook 配置（环境变量，默认关闭）：新通知行的渠道由 XTEAM_NOTIFY_CHANNEL 决定，缺省 inbox，设为 webhook 时改走 Webhook 渠道，其他取值一律按 inbox；接收地址由 XTEAM_NOTIFY_WEBHOOK_URL 提供（仅 http/https）。未配置地址时该渠道投递失败并在 last_error 注明「未配置」，配置后重试即可送达，不影响已派任务。投递在 send 请求内同步执行（curl 子进程，单条上限 5 秒，不跟随重定向，并忽略本机 curlrc，避免其中的 location 等选项改写上述行为），仅 2xx 视为送达；连接被拒绝、超时、TLS 失败与非 2xx 均置 failed，原因按 curl 退出码或 HTTP 状态码归类且不含地址（地址可能含凭据，不写入 last_error、事件或日志），供下次 send 重试。因同步阻塞，待发行较多时按 channel 分批调用 send。
+活跃渠道解析（`activeChannels`）与自动外发（第九轮，2026-12-17）：
+- 显式设置 `XTEAM_NOTIFY_CHANNEL`（支持逗号分隔多渠道，如 `email,webhook`，仅识别 `inbox`/`webhook`/`email`）时严格按配置落库；未设置时，若配置了 `RESEND_API_KEY` 则自动启用 `email`，均未配置则回落 `["inbox"]`，保持单机演示与既有测试行为不变。
+- 写操作（`POST` / `DELETE`）在 `app/api/[...path]/route.ts` 成功提交后，异步触发 `flushAutoNotifications()` 自动外发 `pending` 状态的真实外发渠道（`email` / `webhook`），不阻塞请求响应，不触碰 `inbox`（保留给演示收件箱与手动 `/notifications/send`）；单条投递前重查成员 active 状态与邮箱（无邮箱置 `skipped`），失败记录 `failed` + `last_error` 且不抛异常、不影响业务结果，可经 `/api/notifications/send` 重试。设置 `XTEAM_NOTIFY_AUTO_SEND=0` 可关闭自动外发。
 
-邮件渠道已正式接入（第七轮，2026-12-17）：Resend REST API 为唯一发信引擎——业务通知（派发/打回/日报）经 notifications 表的 email 渠道按被通知成员的真实邮箱动态分发（发送端查 members.email，无邮箱的成员置 skipped 并注明，不投兜底地址）；XT-107 准入邮件（申请提醒/设密/邀请/拒绝/重置）在 lib/mailer.ts 里同样优先走 Resend（HTML 模板的 CID logo 转 data URI），未配 RESEND_API_KEY 时回落本地模拟收件箱（mail_outbox）。inbox 与 webhook 保留为演示手段，行为不变。时区固定中国时间（UTC+8，分钟偏移 480），暂不强制组织可配。
+Webhook 配置（环境变量，默认关闭）：接收地址由 XTEAM_NOTIFY_WEBHOOK_URL 提供（仅 http/https）。未配置地址时该渠道投递失败并在 last_error 注明「未配置」，配置后重试即可送达，不影响已派任务。投递通过 curl 子进程同步执行（单条上限 5 秒，不跟随重定向，并忽略本机 curlrc，避免其中的 location 等选项改写上述行为），仅 2xx 视为送达；连接被拒绝、超时、TLS 失败与非 2xx 均置 failed，原因按 curl 退出码或 HTTP 状态码归类且不含地址（地址可能含凭据，不写入 last_error、事件或日志），供下次 send 重试。因同步阻塞，待发行较多时按 channel 分批调用 send。
+
+邮件渠道已正式接入（第七轮，2026-12-17；第九轮扩展自动外发与全状态事件）：Resend REST API 为唯一发信引擎——业务通知经 notifications 表的 email 渠道按被通知成员的真实邮箱动态分发（发送端查 members.email，无邮箱的成员置 skipped 并注明，不投兜底地址）；XT-107 准入邮件（申请提醒/设密/邀请/拒绝/重置）在 lib/mailer.ts 里同样优先走 Resend（HTML 模板的 CID logo 转 data URI），未配 RESEND_API_KEY 时回落本地模拟收件箱（mail_outbox）。inbox 与 webhook 保留为演示手段，行为不变。时区固定中国时间（UTC+8，分钟偏移 480），暂不强制组织可配。
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|

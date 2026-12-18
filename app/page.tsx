@@ -90,6 +90,18 @@ type DesignReview = {
   created: string;
   stale: boolean;
 };
+type TransferRequest = {
+  id: number;
+  requester: string;
+  from_assignee: string;
+  to_assignee: string;
+  reason: string;
+  status: string;
+  note: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  created: string;
+};
 type TaskView = {
   id: number;
   status: number;
@@ -104,6 +116,7 @@ type TaskView = {
   submissions: Submission[];
   schedule_requests: ScheduleRequest[];
   design_reviews: DesignReview[];
+  transfer_requests?: TransferRequest[];
   history: HistoryEntry[];
 };
 type ReqVersion = {
@@ -281,7 +294,11 @@ type Dialog =
   | { kind: "notifications" }
   | { kind: "report" }
   | { kind: "tokens"; showPlain?: { id: string; token: string; purpose: string } }
+  | { kind: "projectcreate" }
   | { kind: "projectedit"; p: ProjectRow }
+  | { kind: "projectdelete"; p: ProjectRow }
+  | { kind: "reqdelete"; req: Requirement }
+  | { kind: "transfer"; id: number; action: "apply" | "approve" | "reject" | "cancel" }
   | { kind: "design"; id: number; action: "submit" | "approve" | "reject" }
   | { kind: "schedule"; id: number; action: "apply" | "approve" | "reject" | "cancel" }
   | { kind: "agentreview"; id: number; submission: number }
@@ -319,6 +336,12 @@ const kindLabel: Record<string, string> = {
   design_submit: "提交技术方案",
   design_approve: "方案评审通过",
   design_reject: "方案评审退回",
+  transfer: "任务转接",
+  transfer_request: "申请转接",
+  transfer_reject: "驳回转接",
+  transfer_cancel: "撤回转接",
+  progress_blocked: "任务阻塞",
+  requirement_deleted: "需求已删除",
   daily_report: "TL 日报",
 };
 const designStatus: Record<string, string> = {
@@ -1093,11 +1116,11 @@ export default function Page() {
             .then((r) => setReqs(r as Requirement[]))
             .catch(() => setReqs([]))
         : Promise.resolve(setReqs([])),
-      isTl
+      isTl || roles.includes("admin")
         ? request("/api/settings")
             .then((s) =>
               setSettingsDays(
-                (s as { design_review_days: number }).design_review_days,
+                (s as { design_review_days: number }).design_review_days ?? 0,
               ),
             )
             .catch(() => setSettingsDays(0))
@@ -1687,7 +1710,103 @@ export default function Page() {
       string
     >;
     const days = f.days !== "" ? Number(f.days) : 0;
-    void runReq("/api/settings", { design_review_days: days }, `方案评审门槛已设为 T+${days}${days === 0 ? "（关闭）" : ""}`, () => setDialog({ kind: "settings" }));
+    void runReq(
+      "/api/settings",
+      { design_review_days: days },
+      `方案评审门槛已设为 T+${days}${days === 0 ? "（关闭）" : ""}`,
+      () => setDialog({ kind: "settings" }),
+    );
+  }
+
+  function createProject(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    const name = f.name?.trim() || "";
+    if (!name) return setFormError("请填写项目名称");
+    const owner = f.owner?.trim() || undefined;
+    const info = f.info?.trim() || undefined;
+    void runReq(
+      "/api/projects/create",
+      { name, ...(owner ? { owner } : {}), ...(info ? { info } : {}) },
+      `已创建项目「${name}」`,
+      () => go(4),
+    );
+  }
+
+  function deleteProject(p: ProjectRow) {
+    void runReq(
+      "/api/projects/delete",
+      { id: p.id },
+      `已删除项目「${p.name}」`,
+      () => go(4),
+    );
+  }
+
+  function deleteRequirement(r: Requirement, confirmForce: boolean, reason: string) {
+    if (busy) return;
+    void guarded(
+      async () => {
+        const res = (await request(
+          `/api/requirements/${r.id}`,
+          {
+            ...(confirmForce ? { confirm: true } : {}),
+            ...(reason.trim() ? { reason: reason.trim() } : {}),
+          },
+          "DELETE",
+        )) as { deleted_tasks?: number[]; notified?: string[] };
+        setReqDetail(null);
+        close();
+        const extra = res.notified?.length
+          ? `，已通知 ${res.notified.length} 位开发`
+          : "";
+        toast(`已删除需求 #${r.id}${extra}`);
+        await refresh();
+      },
+      (err) => setFormError(message(err)),
+    );
+  }
+
+  function submitTransfer(
+    e: FormEvent<HTMLFormElement>,
+    task: TaskView,
+    action: "apply" | "approve" | "reject" | "cancel",
+  ) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
+      string,
+      string
+    >;
+    if (action === "apply") {
+      const to = f.to_assignee?.trim() || "";
+      const reason = f.reason?.trim() || "";
+      if (!to) return setFormError("请选择目标开发");
+      if (!reason) return setFormError("请填写转接原因");
+      const direct = isTl || roles.includes("admin");
+      void runReq(
+        `/api/tasks/${task.id}/transfer`,
+        { version: task.version, to_assignee: to, reason },
+        direct
+          ? `已将任务 #${task.id} 转接给 ${nameOf(to)}`
+          : `已提交转接申请，等待 TL/管理员审批`,
+        () => detail(task.id),
+      );
+      return;
+    }
+    const note = f.note?.trim() || undefined;
+    const labelMap = {
+      approve: "已批准转接并变更执行人",
+      reject: "已驳回转接申请",
+      cancel: "已撤回转接申请",
+    };
+    void runReq(
+      `/api/tasks/${task.id}/transfer/${action}`,
+      { version: task.version, ...(note ? { note } : {}) },
+      labelMap[action],
+      () => detail(task.id),
+    );
   }
 
   function sendNotifications() {
@@ -2453,6 +2572,7 @@ export default function Page() {
     );
   }
   function ProjectsView() {
+    const canManageProject = isTl || roles.includes("admin");
     return (
       <div className="pgrid">
         {projects.map((p, i) => {
@@ -2494,25 +2614,45 @@ export default function Page() {
                 </button>
               ))}
               {!active.length && <div className="empty">暂无任务</div>}
-              <div className="row" style={{ gap: 8 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                 <button onClick={() => go(0, i)}>
                   查看日程<Icon name="arrow" />
                 </button>
-                {(isTl || roles.includes("admin")) && (
-                  <button
-                    className="tiny"
-                    title="编辑项目"
-                    aria-label={`编辑项目 ${p.name}`}
-                    onClick={() => setDialog({ kind: "projectedit", p })}
-                  >
-                    <Icon name="box" />
-                    编辑项目
-                  </button>
+                {canManageProject && (
+                  <>
+                    <button
+                      className="tiny"
+                      title="编辑项目"
+                      aria-label={`编辑项目 ${p.name}`}
+                      onClick={() => setDialog({ kind: "projectedit", p })}
+                    >
+                      <Icon name="box" />
+                      编辑项目
+                    </button>
+                    <button
+                      className="tiny danger"
+                      title="删除项目"
+                      aria-label={`删除项目 ${p.name}`}
+                      onClick={() => setDialog({ kind: "projectdelete", p })}
+                    >
+                      <Icon name="stop" />
+                      删除项目
+                    </button>
+                  </>
                 )}
               </div>
             </div>
           );
         })}
+        {canManageProject && (
+          <button
+            className="plus"
+            onClick={() => setDialog({ kind: "projectcreate" })}
+          >
+            <Icon name="plus" />
+            新建项目
+          </button>
+        )}
       </div>
     );
   }
@@ -3140,6 +3280,50 @@ export default function Page() {
         )}
         {(() => {
           const aux: { label: string; icon: string; open: () => void }[] = [];
+          const canManageTask = isTl || roles.includes("admin");
+          const pendTr = (t.transfer_requests ?? []).find(
+            (r) => r.status === "pending",
+          );
+          if (t.status < 3) {
+            if (canManageTask) {
+              aux.push({
+                label: "转接任务",
+                icon: "arrow",
+                open: () =>
+                  setDialog({ kind: "transfer", id: t.id, action: "apply" }),
+              });
+              if (pendTr) {
+                aux.push({
+                  label: "批准转接",
+                  icon: "check",
+                  open: () =>
+                    setDialog({ kind: "transfer", id: t.id, action: "approve" }),
+                });
+                aux.push({
+                  label: "驳回转接",
+                  icon: "stop",
+                  open: () =>
+                    setDialog({ kind: "transfer", id: t.id, action: "reject" }),
+                });
+              }
+            } else if (board && t.spec.assignee === board.me.id) {
+              if (!pendTr) {
+                aux.push({
+                  label: "申请转接",
+                  icon: "arrow",
+                  open: () =>
+                    setDialog({ kind: "transfer", id: t.id, action: "apply" }),
+                });
+              } else if (pendTr.requester === board.me.id) {
+                aux.push({
+                  label: "撤回转接",
+                  icon: "stop",
+                  open: () =>
+                    setDialog({ kind: "transfer", id: t.id, action: "cancel" }),
+                });
+              }
+            }
+          }
           if (t.status === 0 || t.status === 1) {
             if (isDev && board && t.spec.assignee === board.me.id)
               aux.push({
@@ -3291,6 +3475,30 @@ export default function Page() {
                   {s.acceptor &&
                     ` · 验收 ${nameOf(s.acceptor)} ${fmtTime(s.accepted_at)}`}
                 </small>
+              </div>
+            ))}
+          </>
+        )}
+        {(t.transfer_requests ?? []).length > 0 && (
+          <>
+            <h3>任务转接记录</h3>
+            {(t.transfer_requests ?? []).map((r) => (
+              <div className="proof" key={r.id}>
+                <div className="row between">
+                  <b>{schStatus[r.status] ?? r.status}</b>
+                  <small>{fmtTime(r.created)}</small>
+                </div>
+                <p>
+                  {nameOf(r.from_assignee)} → {nameOf(r.to_assignee)}（由{" "}
+                  {nameOf(r.requester)} 发起）
+                </p>
+                <p>{r.reason}</p>
+                {r.decided_by && (
+                  <small>
+                    {nameOf(r.decided_by)} · {fmtTime(r.decided_at)}
+                    {r.note ? ` · ${r.note}` : ""}
+                  </small>
+                )}
               </div>
             ))}
           </>
@@ -5221,6 +5429,14 @@ export default function Page() {
                   >
                     <Icon name="board" /> 拆解建议
                   </button>
+                  {(isTl || roles.includes("admin")) && (
+                    <button
+                      className="tiny danger"
+                      onClick={() => setDialog({ kind: "reqdelete", req: r })}
+                    >
+                      <Icon name="stop" /> 删除需求
+                    </button>
+                  )}
                 </div>
               )}
               {planResult && planResult.reqId === r.id && (
@@ -5540,6 +5756,290 @@ export default function Page() {
           ),
         };
       }
+      case "projectcreate":
+        return {
+          label: "新建项目",
+          title: "新建项目",
+          body: (
+            <form id="pcreateform" onSubmit={createProject}>
+              <label>
+                项目名称
+                <input
+                  name="name"
+                  required
+                  data-autofocus
+                  placeholder="组织内唯一"
+                />
+              </label>
+              <label>
+                默认负责人（可选，派发时缺省解析为此人）
+                <select name="owner" defaultValue="">
+                  <option value="">（无默认）</option>
+                  {users
+                    .filter((u) => u.roles.includes("dev") || u.roles.includes("tl"))
+                    .map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.name}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label>
+                项目信息（可选，目标、进度、背景约定等）
+                <textarea
+                  name="info"
+                  rows={5}
+                  placeholder="全组共享，派发任务时 Agent 会先读这里"
+                />
+              </label>
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </form>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => go(4)}>
+                取消
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="pcreateform"
+                disabled={busy}
+              >
+                创建项目
+              </button>
+            </>
+          ),
+        };
+      case "projectdelete": {
+        const p = d.p;
+        return {
+          label: `删除项目`,
+          title: `确认删除项目 · ${p.name}`,
+          body: (
+            <>
+              <p>
+                确定要删除项目「<b>{p.name}</b>」吗？
+              </p>
+              <small>
+                若该项目下仍有未完成任务，服务端将拒绝删除（409）；仅无任务或任务均已完成时允许删除，历史任务快照仍保留原项目名称。
+              </small>
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => go(4)}>
+                取消
+              </button>
+              <button
+                className="btn danger"
+                disabled={busy}
+                onClick={() => deleteProject(p)}
+              >
+                确认删除
+              </button>
+            </>
+          ),
+        };
+      }
+      case "reqdelete": {
+        const r = d.req;
+        const claimedTasks = (r.tasks ?? []).filter((t) => t.status !== "待办");
+        const needsConfirm = claimedTasks.length > 0;
+        return {
+          label: `删除需求 #${r.id}`,
+          title: `确认删除需求 #${r.id}`,
+          body: (
+            <form
+              id="reqdelform"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<string, string>;
+                deleteRequirement(r, needsConfirm, f.reason ?? "");
+              }}
+            >
+              <p>
+                确定要删除需求「<b>{r.spec.title || r.spec.goal}</b>」吗？
+              </p>
+              {needsConfirm ? (
+                <div className="rejitem">
+                  <b>二次确认警告</b>
+                  <p>
+                    该需求存在 {claimedTasks.length} 个已认领/进行中/已完成任务（
+                    {claimedTasks.map((t) => `#${t.id} ${t.status}`).join("、")}
+                    ）。确认删除将同步移除这些关联任务，并自动发送邮件通知相关开发。
+                  </p>
+                </div>
+              ) : (
+                <small>
+                  该需求未派发或关联任务均未认领，可直接删除。
+                </small>
+              )}
+              <label>
+                删除原因（可选，将随通知发送给开发）
+                <input name="reason" placeholder="例如：需求取消或已合并" />
+              </label>
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </form>
+          ),
+          footer: (
+            <>
+              <button
+                className="btn"
+                onClick={() => setDialog({ kind: "req", id: r.id })}
+              >
+                取消
+              </button>
+              <button
+                className="btn danger"
+                type="submit"
+                form="reqdelform"
+                disabled={busy}
+              >
+                {needsConfirm ? "二次确认删除并通知开发" : "确认删除"}
+              </button>
+            </>
+          ),
+        };
+      }
+      case "transfer": {
+        const task = board?.tasks.find((t) => t.id === d.id);
+        if (!task)
+          return {
+            label: "任务转接",
+            title: "任务不存在",
+            body: <p>请刷新后重试。</p>,
+            footer: (
+              <button className="btn" onClick={close}>
+                关闭
+              </button>
+            ),
+          };
+        const isApply = d.action === "apply";
+        const direct = isTl || roles.includes("admin");
+        const pend = (task.transfer_requests ?? []).find(
+          (r) => r.status === "pending",
+        );
+        return {
+          label: isApply
+            ? direct
+              ? "直接转接任务"
+              : "申请任务转接"
+            : "转接审批",
+          title:
+            d.action === "apply"
+              ? `${direct ? "转接任务" : "申请转接"} · #${task.id}`
+              : d.action === "approve"
+                ? `批准转接 · #${task.id}`
+                : d.action === "reject"
+                  ? `驳回转接 · #${task.id}`
+                  : `撤回转接 · #${task.id}`,
+          body: (
+            <form
+              id="trform"
+              onSubmit={(e) => submitTransfer(e, task, d.action)}
+            >
+              {isApply ? (
+                <>
+                  <p>
+                    当前执行开发：<b>{nameOf(task.spec.assignee)}</b>
+                  </p>
+                  <label>
+                    转接给（组织内有效开发）
+                    <select name="to_assignee" required defaultValue="">
+                      <option value="">请选择目标开发</option>
+                      {users
+                        .filter(
+                          (u) =>
+                            (u.roles.includes("dev") || u.roles.includes("tl")) &&
+                            u.id !== task.spec.assignee,
+                        )
+                        .map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name} ({u.id})
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <label>
+                    转接原因
+                    <textarea
+                      name="reason"
+                      required
+                      rows={3}
+                      placeholder="说明交接原因与当前上下文"
+                    />
+                  </label>
+                  <small>
+                    {direct
+                      ? "TL / 管理员发起转接无需审批，提交后立即生效并通知原开发与新开发。"
+                      : "开发者发起转接需 TL 或管理员审批通过后生效，期间任务归属不变。"}
+                  </small>
+                </>
+              ) : (
+                <>
+                  {pend && (
+                    <div className="proof">
+                      <p>
+                        申请将执行人由 <b>{nameOf(pend.from_assignee)}</b> 转为{" "}
+                        <b>{nameOf(pend.to_assignee)}</b>
+                      </p>
+                      <p>原因：{pend.reason}</p>
+                    </div>
+                  )}
+                  {d.action !== "cancel" && (
+                    <label>
+                      审批说明（可选）
+                      <textarea name="note" rows={3} placeholder="补充说明" />
+                    </label>
+                  )}
+                </>
+              )}
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </form>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => detail(task.id)}>
+                取消
+              </button>
+              <button
+                className={`btn ${d.action === "reject" || d.action === "cancel" ? "danger" : "primary"}`}
+                type="submit"
+                form="trform"
+                disabled={busy}
+              >
+                {d.action === "apply"
+                  ? direct
+                    ? "确认直接转接"
+                    : "提交转接申请"
+                  : d.action === "approve"
+                    ? "批准转接"
+                    : d.action === "reject"
+                      ? "驳回转接"
+                      : "确认撤回"}
+              </button>
+            </>
+          ),
+        };
+      }
       case "projectedit": {
         const p = d.p;
         return {
@@ -5565,7 +6065,7 @@ export default function Page() {
                   <select name="owner" defaultValue={p.owner ?? ""}>
                     <option value="">（无默认）</option>
                     {users
-                      .filter((u) => u.roles.includes("dev"))
+                      .filter((u) => u.roles.includes("dev") || u.roles.includes("tl"))
                       .map((u) => (
                         <option key={u.id} value={u.id}>
                           {u.name}

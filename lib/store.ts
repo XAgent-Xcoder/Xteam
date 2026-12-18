@@ -99,6 +99,23 @@ export type ScheduleRequest = {
   created: string;
 };
 
+// 任务转接（交接）申请：开发者提交换人申请需 TL/管理员审批；TL/管理员发起直接生效。
+// 状态 pending/approved/rejected/cancelled，同一任务同时只允许一个 pending
+export type TransferRequest = {
+  id: number;
+  task: number;
+  org: string;
+  requester: string;
+  from_assignee: string;
+  to_assignee: string;
+  reason: string;
+  status: string;
+  note: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  created: string;
+};
+
 // 结构化进度（XT-204）：progress 动作逐条追加，blocked 为 NULL 即未阻塞；
 // 解除阻塞是新增一条 blocked 为空的记录，旧记录不删，最新一条由表推导
 export type ProgressReport = {
@@ -281,6 +298,12 @@ export function store() {
       created TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS org_settings(
       org TEXT PRIMARY KEY, design_review_days INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS transfer_requests(
+      id INTEGER PRIMARY KEY, task INTEGER NOT NULL, org TEXT NOT NULL,
+      requester TEXT NOT NULL, from_assignee TEXT NOT NULL, to_assignee TEXT NOT NULL,
+      reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      note TEXT, decided_by TEXT, decided_at TEXT,
+      created TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS requirement_sources(
       requirement INTEGER PRIMARY KEY, source_type TEXT NOT NULL,
       source_name TEXT, source_text TEXT NOT NULL,

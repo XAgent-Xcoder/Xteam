@@ -2,6 +2,7 @@ import { dispatch, failure } from "../../../lib/workflow";
 import { dispatch as orgDispatch } from "../../../lib/org";
 import { handleAuth, handleTokens } from "../../../lib/auth";
 import { admissionDispatch } from "../../../lib/admission";
+import { flushAutoNotifications } from "../../../lib/notify";
 export const runtime = "nodejs";
 async function handle(
   req: Request,
@@ -44,6 +45,15 @@ async function handle(
       );
     // 附件下载返回原始文件字节，其余接口统一 JSON
     const result = dispatch(path, req.method, token, body, sessionToken);
+    // 写操作成功后异步触发真实外发渠道（email / webhook）自动投递，
+    // 不阻塞当前请求响应，失败落库 failed 供通知台账重试
+    if (req.method === "POST" || req.method === "DELETE") {
+      setImmediate(() => {
+        void flushAutoNotifications().catch((err) => {
+          console.error("[xteam:notify]", err);
+        });
+      });
+    }
     return result instanceof Response
       ? result
       : Response.json(result, { headers: { "Cache-Control": "no-store" } });

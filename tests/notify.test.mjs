@@ -237,7 +237,15 @@ test("派发与打回落 pending 待发行，批次幂等重放不重复通知",
     note: "初审不通过",
   });
   list = rows();
-  assert.equal(list.length, 4);
+  // 2 条派发（assign）+ 2 条打回（reject/fail）发给开发，另加 2 条领取（claim）+ 2 条提交（submit）通知 TL
+  assert.equal(
+    list.filter((r) => ["assign", "reject", "fail"].includes(r.event_kind)).length,
+    4,
+  );
+  assert.equal(
+    list.filter((r) => ["claim", "submit"].includes(r.event_kind) && r.recipient === "a-tl").length,
+    4,
+  );
   const failed = list.find((r) => r.event_kind === "fail");
   assert.ok(failed);
   assert.equal(failed.recipient, "a-chen");

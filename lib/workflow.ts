@@ -7,7 +7,7 @@ import { authenticate } from "./auth.ts";
 import { generateDraft } from "./generate.ts";
 import { planBreakdown } from "./plan.ts";
 import { reviewSuggestion } from "./review.ts";
-import { defaultChannel, deliver } from "./notify.ts";
+import { activeChannels, defaultChannel, deliver } from "./notify.ts";
 import {
   store,
   type Attachment,
@@ -22,6 +22,7 @@ import {
   type ScheduleRequest,
   type Submission,
   type Task,
+  type TransferRequest,
 } from "./store.ts";
 
 const stages = ["待办", "开发中", "验收中", "已完成"];
@@ -64,7 +65,14 @@ const attachmentCreate = z
     data: z.string().base64().max(7_000_000),
   })
   .strict();
-// 项目治理（XT-104）：稳定 ID 落库，TL/admin 可改名与变更默认负责人
+// 项目治理（XT-104）：稳定 ID 落库，TL/admin 可新建、改名、变更默认负责人、改项目信息与删除
+const projectCreate = z
+  .object({
+    name: z.string().trim().min(1).max(120),
+    owner: field.max(64).optional(),
+    info: z.string().max(20000).optional(),
+  })
+  .strict();
 const projectUpdate = z
   .object({
     id: field.max(200),
@@ -74,6 +82,24 @@ const projectUpdate = z
     info: z.string().max(20000).optional(),
     info_version: z.number().int().nonnegative().optional(),
   })
+  .strict();
+const projectDelete = z.object({ id: field.max(200) }).strict();
+const requirementDelete = z
+  .object({
+    confirm: z.boolean().optional(),
+    reason: field.max(1000).optional(),
+  })
+  .strict();
+// 任务转接（交接）：TL/admin 发起直接生效；开发者发起须 TL/admin 审批
+const transferApply = z
+  .object({
+    version: z.number().int().nonnegative(),
+    to_assignee: field.max(64),
+    reason: field.max(2000),
+  })
+  .strict();
+const transferVerdict = z
+  .object({ version: z.number().int().nonnegative(), note: field.optional() })
   .strict();
 const action = z
   .object({
@@ -286,6 +312,7 @@ export function dispatch(
     const visible = (row: Task) =>
       mine(row) &&
       (me.roles.includes("tl") ||
+        me.roles.includes("admin") ||
         (me.roles.includes("dev")
           ? JSON.parse(row.spec).assignee === me.id
           : me.roles.includes("review") && row.status === 2));
@@ -360,6 +387,11 @@ export function dispatch(
           r.version != null &&
           r.version !== specSnapshot.requirementVersion,
       })),
+      transfer_requests: db
+        .prepare(
+          "SELECT id,requester,from_assignee,to_assignee,reason,status,note,decided_by,decided_at,created FROM transfer_requests WHERE task=? ORDER BY id",
+        )
+        .all(row.id) as TransferRequest[],
       history: db
         .prepare(
           "SELECT actor,kind,detail,at FROM events WHERE task=? ORDER BY id",
@@ -414,20 +446,33 @@ export function dispatch(
       ).run(me.org, me.id, kind, key, fingerprint, JSON.stringify(result));
       return result;
     };
-    // 通知队列（XT-304）：派发与返工的成功路径在同一业务事务内落 pending
-    // 待发行，发送端（/notifications/send）独立投递；收件人缺失不落行，
-    // payload 只含任务摘要，不含令牌等敏感信息；渠道按 lib/notify.ts 的
-    // 路由决定（缺省 inbox，可配置为 webhook）
+    // 通知队列（XT-304 + 多渠道扩展）：在业务事务内为当前所有活跃渠道落 pending
+    // 待发行，事务提交后由 route.ts 异步自动投递真实外发渠道（email/webhook），
+    // 亦可经 /notifications/send 手动触发或重试；收件人缺失不落行，payload 只含摘要
     const notify = (
-      task: number,
+      task: number | null,
       kind: string,
       recipient: string,
       payload: Record<string, unknown>,
     ) => {
       if (!recipient) return;
-      db.prepare(
-        "INSERT INTO notifications(org,task,event_kind,recipient,channel,payload) VALUES(?,?,?,?,?,?)",
-      ).run(me.org, task, kind, recipient, defaultChannel(), JSON.stringify(payload));
+      const serialized = JSON.stringify(payload);
+      for (const ch of activeChannels()) {
+        db.prepare(
+          "INSERT INTO notifications(org,task,event_kind,recipient,channel,payload) VALUES(?,?,?,?,?,?)",
+        ).run(me.org, task, kind, recipient, ch, serialized);
+      }
+    };
+    // 通知本组织所有在职 TL（排除操作者本人，避免自发自收）
+    const notifyTLs = (
+      task: number | null,
+      kind: string,
+      payload: Record<string, unknown>,
+    ) => {
+      const tls = me.users.filter(
+        (u) => u.roles.includes("tl") && u.id !== me.id,
+      );
+      for (const tl of tls) notify(task, kind, tl.id, payload);
     };
     if (path[0] === "tasks" && method === "GET" && path.length === 1) {
       const rows = db
@@ -447,18 +492,96 @@ export function dispatch(
         tasks: rows.filter(visible).map(view),
       };
     }
-    // 项目治理：全部成员可读项目列表，TL/admin 可改名与变更默认负责人（不影响历史任务）
+    // 项目治理：全部成员可读项目列表，TL/admin 可新建、改名、变更默认负责人、改项目信息与删除
     if (path[0] === "projects") {
       if (method === "GET" && path.length === 1) return projectsOf();
+      check(
+        me.roles.includes("tl") || me.roles.includes("admin"),
+        403,
+        "仅 TL 或管理员可管理项目",
+      );
+      // 新建项目：POST /api/projects/create
+      if (method === "POST" && path.length === 2 && path[1] === "create") {
+        const input = projectCreate.parse(body);
+        if (input.owner !== undefined)
+          check(validDev(input.owner), 400, "负责人无效");
+        check(
+          !db
+            .prepare("SELECT id FROM projects WHERE org=? AND name=?")
+            .get(me.org, input.name),
+          409,
+          "项目名称已存在",
+        );
+        let pid = `${me.org}/${input.name}`;
+        if (db.prepare("SELECT id FROM projects WHERE id=?").get(pid))
+          pid = `${me.org}/${input.name}-${randomBytes(3).toString("hex")}`;
+        const hasInfo = !!(input.info && input.info.length > 0);
+        const now = hasInfo ? new Date().toISOString() : null;
+        db.prepare(
+          "INSERT INTO projects(id,org,name,owner,info,info_version,info_by,info_at) VALUES(?,?,?,?,?,?,?,?)",
+        ).run(
+          pid,
+          me.org,
+          input.name,
+          input.owner ?? null,
+          input.info ?? "",
+          hasInfo ? 1 : 0,
+          hasInfo ? me.id : null,
+          now,
+        );
+        return {
+          ok: true,
+          project: {
+            id: pid,
+            name: input.name,
+            owner: input.owner ?? null,
+            info: input.info ?? "",
+            info_version: hasInfo ? 1 : 0,
+            info_by: hasInfo ? me.id : null,
+            info_at: now,
+          },
+        };
+      }
+      // 删除项目：DELETE /api/projects/{id...} 或 POST /api/projects/delete
+      if (
+        (method === "DELETE" && path.length >= 2) ||
+        (method === "POST" && path.length === 2 && path[1] === "delete")
+      ) {
+        const targetId =
+          method === "DELETE"
+            ? decodeURIComponent(path.slice(1).join("/"))
+            : projectDelete.parse(body).id;
+        const row = db
+          .prepare("SELECT * FROM projects WHERE org=? AND (id=? OR name=?)")
+          .get(me.org, targetId, targetId) as Project | undefined;
+        check(row, 404, "项目不存在");
+        const orgTasks = db
+          .prepare("SELECT id,spec,status FROM tasks")
+          .all() as Task[];
+        const unfinished = orgTasks.filter((t) => {
+          if (!mine(t)) return false;
+          if (t.status >= 3) return false;
+          const sp = JSON.parse(t.spec) as {
+            projectId?: string;
+            project?: string;
+          };
+          return sp.projectId === row.id || sp.project === row.name;
+        });
+        check(
+          unfinished.length === 0,
+          409,
+          `该项目下仍有 ${unfinished.length} 个未完成任务（#${unfinished.map((t) => t.id).join(", #")}），请先完成或转接后再删除`,
+        );
+        db.prepare("DELETE FROM projects WHERE id=? AND org=?").run(
+          row.id,
+          me.org,
+        );
+        return { ok: true, id: row.id, name: row.name };
+      }
       check(
         method === "POST" && path.length === 1,
         404,
         "接口不存在",
-      );
-      check(
-        me.roles.includes("tl") || me.roles.includes("admin"),
-        403,
-        "仅 TL 或管理员可修改项目",
       );
       const input = projectUpdate.parse(body);
       const row = db
@@ -1207,6 +1330,70 @@ export function dispatch(
               status: stages[t.status],
               assignee: JSON.parse(t.spec).assignee,
             })),
+        };
+      }
+      if (method === "DELETE" && path.length === 2) {
+        check(
+          me.roles.includes("tl") || me.roles.includes("admin"),
+          403,
+          "仅 TL 或管理员可删除需求",
+        );
+        const delInput = requirementDelete.parse(body ?? {});
+        const linked = (
+          db.prepare("SELECT id,spec,status FROM tasks").all() as Task[]
+        ).filter((t) => mine(t) && JSON.parse(t.spec).requirement === reqId);
+        const claimed = linked.filter((t) => t.status > 0);
+        if (claimed.length > 0 && !delInput.confirm) {
+          throw new Failure(
+            409,
+            `该需求存在 ${claimed.length} 个已认领/进行中/已完成任务（#${claimed.map((t) => t.id).join(", #")}），删除将同步移除关联任务并通知开发，请二次确认（confirm=true）`,
+          );
+        }
+        const notified = new Set<string>();
+        for (const t of claimed) {
+          const sp = JSON.parse(t.spec) as {
+            assignee?: string;
+            title?: string;
+            project?: string;
+          };
+          if (sp.assignee && sp.assignee !== me.id) {
+            notify(t.id, "requirement_deleted", sp.assignee, {
+              requirement: reqId,
+              task: t.id,
+              title: sp.title ?? null,
+              project: sp.project ?? null,
+              actor: me.id,
+              reason: delInput.reason ?? null,
+            });
+            notified.add(sp.assignee);
+          }
+        }
+        for (const t of linked) {
+          db.prepare("DELETE FROM events WHERE task=?").run(t.id);
+          db.prepare("DELETE FROM submissions WHERE task=?").run(t.id);
+          db.prepare("DELETE FROM schedule_requests WHERE task=?").run(t.id);
+          db.prepare("DELETE FROM progress_reports WHERE task=?").run(t.id);
+          db.prepare("DELETE FROM design_reviews WHERE task=?").run(t.id);
+          db.prepare("DELETE FROM transfer_requests WHERE task=?").run(t.id);
+          db.prepare("DELETE FROM task_orgs WHERE task=?").run(t.id);
+          db.prepare("DELETE FROM tasks WHERE id=?").run(t.id);
+        }
+        db.prepare("DELETE FROM requirement_versions WHERE requirement=?").run(
+          reqId,
+        );
+        db.prepare("DELETE FROM requirement_sources WHERE requirement=?").run(
+          reqId,
+        );
+        db.prepare("DELETE FROM attachments WHERE requirement=?").run(reqId);
+        db.prepare("DELETE FROM requirements WHERE id=? AND org=?").run(
+          reqId,
+          me.org,
+        );
+        return {
+          ok: true,
+          id: reqId,
+          deleted_tasks: linked.map((t) => t.id),
+          notified: [...notified],
         };
       }
       if (method === "GET" && path.length === 3 && path[2] === "attachments")
@@ -1966,6 +2153,204 @@ export function dispatch(
     const row = get(id);
     check(row && visible(row), 404, "任务不存在或不可见");
     if (method === "GET" && path.length === 2) return view(row);
+    // 任务转接（交接）：换开发执行人（与项目默认负责人相互独立）。
+    // - TL 或管理员发起 POST /{id}/transfer：无需审批直接生效，通知原开发与新开发；
+    // - 开发者（当前任务执行人）发起 POST /{id}/transfer：创建待审批申请并通知 TL；
+    // - TL 或管理员审批 /{id}/transfer/approve 或 /{id}/transfer/reject；
+    // - 申请人撤回 /{id}/transfer/cancel。
+    if (path[2] === "transfer") {
+      check(method === "POST", 404, "操作不存在");
+      const spec = JSON.parse(row.spec) as {
+        assignee?: string;
+        title?: string;
+        project?: string;
+      };
+      if (path.length === 3) {
+        const input = transferApply.parse(body);
+        check(row.version === input.version, 409, "任务已更新，请重新读取");
+        check(row.status < 3, 409, "已完成任务不可转接");
+        const isManager =
+          me.roles.includes("tl") || me.roles.includes("admin");
+        const isCurrentAssignee = spec.assignee === me.id;
+        check(
+          isManager || isCurrentAssignee,
+          403,
+          "仅当前任务开发、TL 或管理员可发起转接",
+        );
+        check(validDev(input.to_assignee), 400, "目标开发无效或非本组织成员");
+        check(
+          input.to_assignee !== spec.assignee,
+          400,
+          "目标开发与当前执行人相同，无需转接",
+        );
+        const fromAssignee = spec.assignee ?? "";
+        if (isManager) {
+          // TL 或管理员发起：无需审批，直接生效
+          db.prepare(
+            "UPDATE transfer_requests SET status='cancelled', note='管理员直接转接覆盖' WHERE task=? AND status='pending'",
+          ).run(id);
+          db.prepare("UPDATE tasks SET spec=?, version=version+1 WHERE id=?").run(
+            JSON.stringify({ ...spec, assignee: input.to_assignee }),
+            id,
+          );
+          const reqId = Number(
+            db
+              .prepare(
+                "INSERT INTO transfer_requests(task,org,requester,from_assignee,to_assignee,reason,status,decided_by,decided_at) VALUES(?,?,?,?,?,?,'approved',?,CURRENT_TIMESTAMP)",
+              )
+              .run(
+                id,
+                me.org,
+                me.id,
+                fromAssignee,
+                input.to_assignee,
+                input.reason,
+                me.id,
+              ).lastInsertRowid,
+          );
+          event(id, "transfer", {
+            request: reqId,
+            direct: true,
+            from_assignee: fromAssignee,
+            to_assignee: input.to_assignee,
+            reason: input.reason,
+          });
+          const payload = {
+            task: id,
+            title: spec.title ?? null,
+            project: spec.project ?? null,
+            actor: me.id,
+            from_assignee: fromAssignee,
+            to_assignee: input.to_assignee,
+            reason: input.reason,
+          };
+          if (fromAssignee && fromAssignee !== me.id)
+            notify(id, "transfer", fromAssignee, payload);
+          if (input.to_assignee !== me.id)
+            notify(id, "transfer", input.to_assignee, payload);
+          return { ...view(get(id)!), direct: true };
+        }
+        // 开发者发起：创建 pending 申请，待 TL/管理员审批
+        check(
+          !db
+            .prepare(
+              "SELECT id FROM transfer_requests WHERE task=? AND status='pending'",
+            )
+            .get(id),
+          409,
+          "已有待审批的转接申请，请等待审批或先撤回",
+        );
+        const reqId = Number(
+          db
+            .prepare(
+              "INSERT INTO transfer_requests(task,org,requester,from_assignee,to_assignee,reason) VALUES(?,?,?,?,?,?)",
+            )
+            .run(
+              id,
+              me.org,
+              me.id,
+              fromAssignee,
+              input.to_assignee,
+              input.reason,
+            ).lastInsertRowid,
+        );
+        event(id, "transfer_request", {
+          request: reqId,
+          from_assignee: fromAssignee,
+          to_assignee: input.to_assignee,
+          reason: input.reason,
+        });
+        notifyTLs(id, "transfer_request", {
+          task: id,
+          title: spec.title ?? null,
+          project: spec.project ?? null,
+          actor: me.id,
+          from_assignee: fromAssignee,
+          to_assignee: input.to_assignee,
+          reason: input.reason,
+        });
+        return { ...view(get(id)!), direct: false };
+      }
+      check(path.length === 4, 404, "操作不存在");
+      const verdict = path[3];
+      check(
+        ["approve", "reject", "cancel"].includes(verdict),
+        404,
+        "操作不存在",
+      );
+      const verdictInput = transferVerdict.parse(body);
+      check(row.version === verdictInput.version, 409, "任务已更新，请重新读取");
+      const req = db
+        .prepare(
+          "SELECT * FROM transfer_requests WHERE task=? AND status='pending' ORDER BY id DESC LIMIT 1",
+        )
+        .get(id) as TransferRequest | undefined;
+      check(req, 409, "没有待审批的转接申请");
+      if (verdict === "cancel") {
+        check(req.requester === me.id, 403, "仅申请人可撤回转接申请");
+        db.prepare(
+          "UPDATE transfer_requests SET status='cancelled' WHERE id=?",
+        ).run(req.id);
+        event(id, "transfer_cancel", { request: req.id });
+        return view(get(id)!);
+      }
+      check(
+        me.roles.includes("tl") || me.roles.includes("admin"),
+        403,
+        "仅 TL 或管理员可审批转接申请",
+      );
+      if (verdict === "reject") {
+        db.prepare(
+          "UPDATE transfer_requests SET status='rejected', note=?, decided_by=?, decided_at=CURRENT_TIMESTAMP WHERE id=?",
+        ).run(verdictInput.note ?? null, me.id, req.id);
+        event(id, "transfer_reject", {
+          request: req.id,
+          note: verdictInput.note ?? null,
+        });
+        if (req.requester !== me.id)
+          notify(id, "transfer_reject", req.requester, {
+            task: id,
+            title: spec.title ?? null,
+            project: spec.project ?? null,
+            actor: me.id,
+            to_assignee: req.to_assignee,
+            note: verdictInput.note ?? null,
+          });
+        return view(get(id)!);
+      }
+      check(row.status < 3, 409, "已完成任务不可转接");
+      check(validDev(req.to_assignee), 400, "目标开发已无效，无法批准转接");
+      db.prepare("UPDATE tasks SET spec=?, version=version+1 WHERE id=?").run(
+        JSON.stringify({ ...spec, assignee: req.to_assignee }),
+        id,
+      );
+      db.prepare(
+        "UPDATE transfer_requests SET status='approved', note=?, decided_by=?, decided_at=CURRENT_TIMESTAMP WHERE id=?",
+      ).run(verdictInput.note ?? null, me.id, req.id);
+      event(id, "transfer", {
+        request: req.id,
+        direct: false,
+        from_assignee: req.from_assignee,
+        to_assignee: req.to_assignee,
+        reason: req.reason,
+        note: verdictInput.note ?? null,
+      });
+      const payload = {
+        task: id,
+        title: spec.title ?? null,
+        project: spec.project ?? null,
+        actor: me.id,
+        from_assignee: req.from_assignee,
+        to_assignee: req.to_assignee,
+        reason: req.reason,
+        note: verdictInput.note ?? null,
+      };
+      if (req.from_assignee && req.from_assignee !== me.id)
+        notify(id, "transfer", req.from_assignee, payload);
+      if (req.to_assignee !== me.id)
+        notify(id, "transfer", req.to_assignee, payload);
+      return view(get(id)!);
+    }
     // 工期申请（XT-203）：/{id}/schedule 提交申请，/{id}/schedule/{approve|reject|cancel}
     // 审批、驳回或撤回。每个任务同时只允许一个 pending 申请（重复提交 409，
     // 显式冲突而非自动取消，撤回/驳回后可重新申请）；只有审批通过才以审批时
@@ -2460,15 +2845,64 @@ export function dispatch(
           ? { ...data, submission: target.id }
           : data,
     );
-    // 返工通知（XT-304）：TL 打回（reject）与独立审核不通过（fail）同事务
-    // 落 pending 待发事件，通知任务负责人返工；发送端独立投递
-    if (kind === "reject" || kind === "fail") {
-      const spec = JSON.parse(row.spec) as { assignee?: string; title?: string };
-      notify(id, kind, spec.assignee ?? "", {
-        task: id,
-        title: spec.title ?? null,
-        note: (data as { note?: string }).note ?? null,
-      });
+    // 状态变更通知：
+    // - 打回（reject/fail）与验收通过（accept）通知任务开发；
+    // - 领取（claim）、提交交付（submit）、上报阻塞（progress blocked）通知 TL
+    {
+      const spec = JSON.parse(row.spec) as {
+        assignee?: string;
+        title?: string;
+        project?: string;
+      };
+      const note = (data as { note?: string }).note ?? null;
+      if (kind === "reject" || kind === "fail") {
+        notify(id, kind, spec.assignee ?? "", {
+          task: id,
+          title: spec.title ?? null,
+          project: spec.project ?? null,
+          actor: me.id,
+          note,
+        });
+      } else if (kind === "accept") {
+        if (spec.assignee && spec.assignee !== me.id)
+          notify(id, "accept", spec.assignee, {
+            task: id,
+            title: spec.title ?? null,
+            project: spec.project ?? null,
+            actor: me.id,
+            note,
+          });
+      } else if (kind === "claim") {
+        notifyTLs(id, "claim", {
+          task: id,
+          title: spec.title ?? null,
+          project: spec.project ?? null,
+          actor: me.id,
+          note,
+        });
+      } else if (kind === "submit") {
+        notifyTLs(id, "submit", {
+          task: id,
+          title: spec.title ?? null,
+          project: spec.project ?? null,
+          actor: me.id,
+          revision: data.revision ?? null,
+          tests: data.tests ?? null,
+          note,
+        });
+      } else if (kind === "progress") {
+        const blocked = (data as ProgressInput).blocked;
+        if (typeof blocked === "string" && blocked.trim()) {
+          notifyTLs(id, "progress_blocked", {
+            task: id,
+            title: spec.title ?? null,
+            project: spec.project ?? null,
+            actor: me.id,
+            blocked: blocked.trim(),
+            note,
+          });
+        }
+      }
     }
     return view(get(id)!);
   } catch (error) {

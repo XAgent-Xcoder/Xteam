@@ -106,6 +106,11 @@ def build_parser():
                          help='交付项 ID（字符串）；同需求版本可按交付项拆成多个任务')
     publish.add_argument('--request-key',
                          help='请求幂等键；同键同内容重放原结果，同键不同内容返回 409；缺省不发送')
+    rdel = sub.add_parser('delete', help='删除需求（仅 TL/admin；已认领任务需 --confirm 二次确认）')
+    rdel.add_argument('id', type=int)
+    rdel.add_argument('--confirm', action='store_true',
+                      help='存在已认领/进行中/已完成任务时二次确认强制删除并通知开发')
+    rdel.add_argument('--reason', help='删除原因（可选，随通知发给受影响开发）')
 
     batches = commands.add_parser('batches', help='批量派发（TL）')
     sub = batches.add_subparsers(dest='sub', required=True)
@@ -170,16 +175,45 @@ def build_parser():
                        help='同时落一条待发送通知，按组织、日期、接收人幂等去重')
     daily.add_argument('--recipient', help='通知接收人，缺省本人；仅在 --send 时有效')
 
-    # 项目信息：远端共享的自由文本，全员可读，TL/admin 可改；
-    # 修改须带当前 info_version，他人已更新时服务端返回 409
-    projects = commands.add_parser('projects', help='项目：列表、查看与更新项目信息')
+    # 项目治理：列表、查看、新建、编辑（改名/换人）、更新项目信息与删除（仅 TL/admin 可写）
+    projects = commands.add_parser('projects', help='项目：列表、查看、新建、编辑、更新信息与删除')
     sub = projects.add_subparsers(dest='sub', required=True)
     sub.add_parser('list', help='列出本组织项目（含项目信息）')
     show = sub.add_parser('show', help='查看单个项目，按项目 ID 或名称')
     show.add_argument('project')
+    pcreate = sub.add_parser('create', help='新建项目（仅 TL/admin）')
+    pcreate.add_argument('name', help='项目名称（组织内唯一）')
+    pcreate.add_argument('--owner', help='默认负责人成员 ID（可选）')
+    pcreate.add_argument('--info', help='项目信息正文（可选）')
+    pedit = sub.add_parser('edit', help='修改项目名称或默认负责人（仅 TL/admin）')
+    pedit.add_argument('project', help='项目 ID 或名称')
+    pedit.add_argument('--name', help='新项目名称')
+    pedit.add_argument('--owner', help='新默认负责人成员 ID')
+    pdel = sub.add_parser('delete', help='删除项目（仅 TL/admin；存在未完成任务时拒绝）')
+    pdel.add_argument('project', help='项目 ID 或名称')
     update = sub.add_parser('update', help='更新项目信息，正文从 stdin 读取（纯文本）')
     update.add_argument('project', help='项目 ID 或名称')
     update.add_argument('version', type=int, help='当前 info_version（先 show 读取）')
+
+    # 任务转接（交接）：TL/admin 发起直接生效；开发者发起须 TL/admin 审批
+    transfer = commands.add_parser('transfer', help='任务转接（换开发）：发起/申请、审批、驳回、撤回与查看')
+    sub = transfer.add_subparsers(dest='sub', required=True)
+    tr_apply = sub.add_parser('apply', help='TL/admin 直接转接，或当前开发提交转接申请')
+    tr_apply.add_argument('id', type=int)
+    tr_apply.add_argument('version', type=int)
+    tr_apply.add_argument('to_assignee', help='目标开发成员 ID')
+    tr_apply.add_argument('reason', help='转接原因')
+    for name, text in (('approve', 'TL/admin 批准转接申请并变更任务执行人'),
+                       ('reject', 'TL/admin 驳回转接申请')):
+        cmd = sub.add_parser(name, help=text)
+        cmd.add_argument('id', type=int)
+        cmd.add_argument('version', type=int)
+        cmd.add_argument('note', nargs='?', default=None)
+    tr_cancel = sub.add_parser('cancel', help='申请人撤回待审批的转接申请')
+    tr_cancel.add_argument('id', type=int)
+    tr_cancel.add_argument('version', type=int)
+    tr_list = sub.add_parser('list', help='查看任务的转接申请记录')
+    tr_list.add_argument('id', type=int)
     return parser
 
 
@@ -495,7 +529,16 @@ def main(argv=None):
                                 '确认未创建才可重发，避免重复需求'}))
         else:
             ident = str(check_id(args.id))
-            if args.sub == 'publish':
+            if args.sub == 'delete':
+                body = {}
+                if args.confirm:
+                    body['confirm'] = True
+                if args.reason:
+                    body['reason'] = args.reason
+                emit(write('DELETE', f'/api/requirements/{ident}', body,
+                           '/api/requirements',
+                           {'hint': '请求超时或连接中断；请核对回读需求列表确认是否已删除'}))
+            elif args.sub == 'publish':
                 # 服务端把 request_key 视为独立信封字段（不进入任务 spec），
                 # deliverable 是任务字段；两者都只在显式提供时加入请求体。
                 # 既有的 publish 仍要求从 stdin 传入字段（可传 {}）；只带新参数
@@ -576,6 +619,30 @@ def main(argv=None):
             emit(call('GET', '/api/projects'))
         elif args.sub == 'show':
             emit(find(call('GET', '/api/projects'), args.project))
+        elif args.sub == 'create':
+            body = {'name': args.name}
+            if args.owner:
+                body['owner'] = args.owner
+            if args.info:
+                body['info'] = args.info
+            emit(write('POST', '/api/projects/create', body, '/api/projects',
+                       {'hint': '请求超时或连接中断；请核对回读项目列表确认是否已创建'}))
+        elif args.sub == 'edit':
+            if not args.name and not args.owner:
+                parser.error('请至少提供 --name 或 --owner 之一')
+            row = find(call('GET', '/api/projects'), args.project)
+            body = {'id': row['id']}
+            if args.name:
+                body['name'] = args.name
+            if args.owner:
+                body['owner'] = args.owner
+            emit(write('POST', '/api/projects', body, '/api/projects',
+                       {'hint': '请求超时或连接中断；请核对回读项目列表确认修改是否已生效'}))
+        elif args.sub == 'delete':
+            row = find(call('GET', '/api/projects'), args.project)
+            emit(write('POST', '/api/projects/delete', {'id': row['id']},
+                       '/api/projects',
+                       {'hint': '请求超时或连接中断；请核对回读项目列表确认是否已删除'}))
         else:
             if args.version < 0:
                 parser.error('info_version 不能为负数')
@@ -591,6 +658,25 @@ def main(argv=None):
                         'hint': '请求超时或连接中断；请核对回读中该项目的 info_version '
                                 '是否已变为 expected_info_version 且 info 为本次内容，'
                                 '已生效则勿重复提交'}))
+    elif action == 'transfer':
+        ident = str(check_id(args.id))
+        view_path = f'/api/tasks/{ident}'
+        if args.sub == 'list':
+            row = call('GET', view_path)
+            emit({'id': row.get('id'), 'version': row.get('version'),
+                  'transfer_requests': row.get('transfer_requests', [])})
+        elif args.sub == 'apply':
+            body = dict(version=args.version, to_assignee=args.to_assignee,
+                        reason=args.reason)
+            emit(write('POST', view_path + '/transfer', body, view_path,
+                       {'hint': '请求超时或连接中断；TL/admin 发起可能已直接生效（version+1），'
+                                '开发发起可能已落 pending 申请，请先回读确认再决定是否重试'}))
+        else:
+            body = dict(version=args.version)
+            if getattr(args, 'note', None) is not None:
+                body['note'] = args.note
+            emit(write('POST', f'{view_path}/transfer/{args.sub}', body, view_path,
+                       {'hint': '请求超时或连接中断；请回读 transfer_requests 与任务 assignee/version 确认状态'}))
     else:  # pragma: no cover - argparse 已限定子命令
         parser.error(f'未知命令 {action}')
 

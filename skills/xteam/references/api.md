@@ -30,10 +30,19 @@
 | report daily [--date DATE] [--tz-offset MIN] [--send] [--recipient ID] | POST /reports/daily | 仅 TL；缺省昨日与 UTC+8。不带 --send 为只读；带 --send 才落一条通知（幂等），--recipient 仅随 --send 使用 |
 | projects list | GET /projects | 本组织项目：id、name、owner、info、info_version、info_by、info_at |
 | projects show 项目 | GET /projects | 按项目 ID 或名称输出单个项目，找不到时报错 |
+| projects create 名称 [--owner ID] [--info 正文] | POST /projects/create | 仅 TL/admin；新建项目，名称组织内唯一（重名 409），owner 与 info 可选 |
+| projects edit 项目 [--name 新名] [--owner ID] | POST /projects | 仅 TL/admin；按项目 ID 或名称定位，改名或变更默认负责人（--name 与 --owner 至少一项），不影响历史任务 |
+| projects delete 项目 | POST /projects/delete | 仅 TL/admin；按项目 ID 或名称删除项目，存在未完成任务时服务端返回 409 拒绝 |
 | projects update 项目 V | POST /projects | 仅 TL/admin；stdin 纯文本整体替换项目信息，V 为当前 info_version，成功后加 1；他人已更新返回 409，重读合并后再提交。超时回读 /projects 核对 expected_info_version |
 | requirements create | POST /requirements | stdin 至少 goal 与 project，返回需求编号与当前版本 |
 | requirements version ID | POST /requirements/{id}/versions | stdin 提交要改字段，合并当前版本生成新版本，旧版本只读保留 |
 | requirements publish ID [--deliverable D] [--request-key K] | POST /requirements/{id}/publish | 派发当前版本并冻结版本号进任务快照；deliverable（交付项 ID，字符串）与 request_key 仅在提供时进入请求体 |
+| requirements delete ID [--confirm] [--reason 原因] | DELETE /requirements/{id} | 仅 TL/admin；未派发或关联任务均未认领直接删除；存在已认领/进行中/已完成任务时未传 --confirm 返回 409，传 --confirm 级联删除并通知受影响开发 |
+| transfer apply ID V 目标开发 原因 | POST /tasks/{id}/transfer | TL/admin 发起直接生效（V → V+1，direct=true）；当前任务开发发起落 pending 申请（version 不变，direct=false，重复 409）；已完成任务 409 |
+| transfer approve ID V [NOTE] | POST /tasks/{id}/transfer/approve | 仅 TL/admin；批准 pending 转接申请，变更任务执行人，V → V+1 |
+| transfer reject ID V [NOTE] | POST /tasks/{id}/transfer/reject | 仅 TL/admin；驳回 pending 转接申请，保留原执行人，version 不变 |
+| transfer cancel ID V | POST /tasks/{id}/transfer/cancel | 仅申请人；撤回 pending 转接申请，version 不变 |
+| transfer list ID | GET /tasks/{id} | 只输出 id、version 与 transfer_requests |
 | batches create [--batch-key K] [--request-key K] | POST /batches | 仅 TL；stdin 含 items（1–100 项，每项可含 deliverable）；整批有效才建单；batch_key 与 request_key 语义等同 |
 
 - 工期与方案命令的可选参数未提供时不进入请求体（服务端保留原值或按缺省处理），请求体只含 version 与实际提供的字段；days 上限、日期格式、需求版本是否存在由服务端校验（400）。
@@ -59,4 +68,4 @@
 
 assign 用 show-draft.task 确认后再 get。直接 create 用 list 比对负责人、日期、项目及完整 spec，draft 用 drafts 核对。相同内容不证明由这次请求创建。任务动作用 get 比对原 version、操作者、事件与提交版本。无法确定时保留不确定性，停止自动重发。不得改用其他账号、改用 create 绕过草稿冲突或手工修改数据库。
 
-工期与方案动作只有 schedule approve 让 version 加 1，其余动作 version 不变，超时回执只在 schedule approve 带 `expected_version`。核对时看回读的 schedule_requests 或 design_reviews 中目标记录的 status 与 history 对应事件，不能因 version 未变就认定操作未生效。schedule list 与 design list 遇到服务端未返回对应字段时报错，不把空数组当作“没有记录”。report daily 不带 --send 可直接重试；带 --send 超时后查 notifications（event_kind=daily_report、recipient 与 payload.date 匹配），按相同参数重发安全，服务端按组织、日期与接收人幂等去重。
+工期与方案动作只有 schedule approve 让 version 加 1，其余动作 version 不变，超时回执只在 schedule approve 带 `expected_version`。核对时看回读的 schedule_requests 或 design_reviews 中目标记录的 status 与 history 对应事件，不能因 version 未变就认定操作未生效。任务转接中 TL/admin 发起 `transfer apply` 或执行 `transfer approve` 会让 version 加 1，开发发起申请与 `reject`/`cancel` 不改变 version，超时后统一回读 `transfer_requests` 与任务 `spec.assignee`/version 确认。`projects create/edit/delete` 与 `requirements delete` 超时后分别回读 `/projects` 与 `/requirements` 确认实际状态再决定是否重试。schedule list 与 design list 遇到服务端未返回对应字段时报错，不把空数组当作“没有记录”。report daily 不带 --send 可直接重试；带 --send 超时后查 notifications（event_kind=daily_report、recipient 与 payload.date 匹配），按相同参数重发安全，服务端按组织、日期与接收人幂等去重。

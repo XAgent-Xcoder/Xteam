@@ -6,6 +6,8 @@
 // REST API 同步投递邮件（同款 curl，端点可覆盖）；其余渠道未接入，统一返回
 // 模拟失败，便于验证失败重试与失败不回滚已派任务
 import { execFileSync } from "node:child_process";
+import { membership } from "./identity.ts";
+import { store, type Notification } from "./store.ts";
 
 export type DeliveryResult = { error: string | null };
 
@@ -15,7 +17,12 @@ export type DeliveryResult = { error: string | null };
 // 解析出的收件邮箱（动态分发），缺省时由各渠道自身回退逻辑处理
 export type Channel = {
   name: string;
-  send(payload: unknown, recipient: string, event?: string, email?: string | null): DeliveryResult;
+  send(
+    payload: unknown,
+    recipient: string,
+    event?: string,
+    email?: string | null,
+  ): DeliveryResult;
 };
 
 // 渠道路由（默认关闭）：新通知行缺省走 inbox 模拟收件箱；XTEAM_NOTIFY_CHANNEL
@@ -47,20 +54,40 @@ export const EMAIL_TIMEOUT_MS = 5000;
 const emailSubjectByEvent: Record<string, string> = {
   assign: "任务派发",
   batch_assign: "任务派发",
+  claim: "任务已领取",
+  progress_blocked: "任务阻塞告警",
+  submit: "任务已提交验收",
+  pass: "初审通过",
   reject: "任务打回返工",
   fail: "初审不通过",
+  accept: "任务验收通过",
+  transfer: "任务已转接",
+  transfer_request: "任务转接待审批",
+  transfer_reject: "任务转接被驳回",
+  requirement_deleted: "需求已删除",
   daily_report: "TL 日报",
 };
 
 export function defaultChannel(): string {
-  switch (process.env[CHANNEL_ENV]) {
-    case "webhook":
-      return "webhook";
-    case "email":
-      return "email";
-    default:
-      return "inbox";
+  const list = activeChannels();
+  return list[0] ?? "inbox";
+}
+
+// 解析当前生效的通知渠道列表（支持多渠道同时落库与投递）：
+// 1. 显式设置 XTEAM_NOTIFY_CHANNEL（支持逗号分隔，如 "email,webhook"）时严格按配置走；
+// 2. 未设置时，若配置了 RESEND_API_KEY 则自动启用 email；
+// 3. 均未配置时回落到 ["inbox"]，保持单机演示与既有测试行为不变。
+export function activeChannels(): string[] {
+  const raw = process.env[CHANNEL_ENV]?.trim();
+  if (raw) {
+    const valid = new Set(["inbox", "webhook", "email"]);
+    const picked = raw
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => valid.has(s));
+    return picked.length > 0 ? [...new Set(picked)] : ["inbox"];
   }
+  return resendEnabled() ? ["email"] : ["inbox"];
 }
 
 // 外发前剔除敏感键名（含嵌套对象与数组）：摘要里本不应出现这些字段，这里
@@ -396,8 +423,7 @@ const channels = new Map<string, Channel>([
   ],
 ]);
 
-// 发送端入口：按行上的 channel 分派；未知渠道按未接入模拟失败；
-// email 为按成员解析的收件地址，仅 email 渠道消费，其余渠道忽略
+// 发送端入口（同步）：按行上的 channel 分派；未知渠道按未接入模拟失败
 export function deliver(row: {
   recipient: string;
   channel: string;
@@ -407,5 +433,212 @@ export function deliver(row: {
 }): DeliveryResult {
   const channel = channels.get(row.channel);
   if (!channel) return { error: `渠道 ${row.channel} 未接入，模拟发送失败` };
-  return channel.send(row.payload, row.recipient, row.event_kind, row.email);
+  return channel.send(
+    row.payload,
+    row.recipient,
+    row.event_kind,
+    row.email,
+  );
+}
+
+// 异步外发（不阻塞 Node.js 事件循环，供 flushAutoNotifications 使用）：
+// email 走原生 fetch 调 Resend REST API，webhook 走原生 fetch POST，
+// 均禁止跟随重定向并设置 5 秒超时。
+async function deliverAsync(row: {
+  recipient: string;
+  channel: string;
+  payload: unknown;
+  event_kind?: string;
+  email?: string | null;
+}): Promise<DeliveryResult> {
+  if (row.channel === "webhook") {
+    const url = webhookUrl();
+    if (!url)
+      return {
+        error: `Webhook 渠道未配置：请设置 ${WEBHOOK_URL_ENV}（http/https 地址）`,
+      };
+    const body = JSON.stringify({
+      event: row.event_kind ?? null,
+      recipient: row.recipient,
+      payload: redact(row.payload) ?? null,
+    });
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        redirect: "manual",
+        signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+      });
+      return res.status >= 200 && res.status < 300
+        ? { error: null }
+        : { error: `Webhook 投递失败：接收端返回 HTTP ${res.status}` };
+    } catch {
+      return { error: `Webhook 投递失败：请求超时或连接异常` };
+    }
+  }
+  if (row.channel === "email") {
+    const apiKey = process.env[RESEND_API_KEY_ENV]?.trim();
+    if (!apiKey)
+      return {
+        error: `邮件渠道未配置：请设置 ${RESEND_API_KEY_ENV}（Resend API key）`,
+      };
+    const to = emailAddresses(row.email) ?? emailAddresses();
+    if (!to)
+      return {
+        error: `邮件渠道未配置：收件人 ${row.recipient} 无邮箱，且 ${RESEND_EMAIL_TO_ENV} 未设置`,
+      };
+    const endpointRaw =
+      process.env[RESEND_API_ENDPOINT_ENV]?.trim() ?? RESEND_DEFAULT_ENDPOINT;
+    if (/[\x00-\x20\x7f]/.test(endpointRaw))
+      return { error: "邮件渠道未配置：API 端点含空白或控制字符" };
+    let endpoint: string;
+    try {
+      const u = new URL(endpointRaw);
+      if (u.protocol !== "http:" && u.protocol !== "https:")
+        return { error: "邮件渠道未配置：API 端点协议不是 http/https" };
+      endpoint = u.href;
+    } catch {
+      return { error: "邮件渠道未配置：API 端点不是合法地址" };
+    }
+    const title = (row.payload as { title?: unknown } | null)?.title;
+    const subject = `${emailSubjectByEvent[row.event_kind ?? ""] ?? "Xteam 通知"} · ${typeof title === "string" && title ? title : row.recipient}`;
+    const body = JSON.stringify({
+      from:
+        process.env[RESEND_EMAIL_FROM_ENV]?.trim() || RESEND_DEFAULT_FROM,
+      to,
+      subject,
+      html: emailBody(row.payload),
+    });
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body,
+        redirect: "manual",
+        signal: AbortSignal.timeout(EMAIL_TIMEOUT_MS),
+      });
+      const raw = await res.text();
+      if (res.status !== 200)
+        return { error: resendHttpError(String(res.status), raw) };
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return { error: resendHttpError("", raw) };
+      }
+      if (typeof parsed !== "object" || parsed === null || !("id" in parsed))
+        return { error: resendHttpError("", raw) };
+      return { error: null };
+    } catch {
+      return { error: `邮件投递失败：请求超时或连接异常` };
+    }
+  }
+  return deliver(row);
+}
+
+// 事务提交后的自动外发：自动推送所有 pending 的真实外发渠道（email/webhook），
+// 不触碰 inbox（保留给演示收件箱与既有测试手动 /notifications/send 验证）；
+// 先原子抢占状态为 sending 防止并发重复发信，再经非阻塞 fetch 异步投递；
+// 失败记录 failed + last_error，不抛异常、不影响业务响应。
+// 设置 XTEAM_NOTIFY_AUTO_SEND=0 可关闭自动推送。
+export async function flushAutoNotifications(org?: string): Promise<void> {
+  if (process.env.XTEAM_NOTIFY_AUTO_SEND === "0") return;
+  const db = store();
+  let pending: Notification[] = [];
+  try {
+    pending = (
+      org
+        ? db
+            .prepare(
+              "SELECT * FROM notifications WHERE org=? AND status='pending' AND channel IN ('email','webhook') ORDER BY id LIMIT 50",
+            )
+            .all(org)
+        : db
+            .prepare(
+              "SELECT * FROM notifications WHERE status='pending' AND channel IN ('email','webhook') ORDER BY id LIMIT 50",
+            )
+            .all()
+    ) as Notification[];
+    if (pending.length === 0) return;
+  } finally {
+    db.close();
+  }
+
+  for (const row of pending) {
+    const db2 = store();
+    let memberEmail: string | null = null;
+    let skipReason: string | null = null;
+    let claimed = false;
+    try {
+      // 原子抢占：仅把仍为 pending 的行置为 sending，避免并发请求重复外发
+      const res = db2
+        .prepare(
+          "UPDATE notifications SET status='sending' WHERE id=? AND status='pending'",
+        )
+        .run(row.id);
+      if (!res.changes) continue;
+      claimed = true;
+      const ms = membership(db2, row.recipient, row.org);
+      if (!ms || ms.status !== "active") {
+        skipReason = "收件人已移出组织或非 active，跳过投递";
+      } else if (row.channel === "email") {
+        const mRow = db2
+          .prepare("SELECT email FROM members WHERE id=?")
+          .get(row.recipient) as { email: string | null } | undefined;
+        memberEmail = mRow?.email?.trim() || null;
+        if (!memberEmail) {
+          skipReason = "收件人成员无邮箱，跳过投递（补全邮箱后重试）";
+        }
+      }
+      if (skipReason) {
+        db2
+          .prepare(
+            "UPDATE notifications SET status='skipped', last_error=? WHERE id=?",
+          )
+          .run(skipReason, row.id);
+        continue;
+      }
+      db2
+        .prepare("UPDATE notifications SET attempts=attempts+1 WHERE id=?")
+        .run(row.id);
+    } finally {
+      db2.close();
+    }
+    if (!claimed) continue;
+
+    let payloadObj: unknown;
+    try {
+      payloadObj = JSON.parse(row.payload);
+    } catch {
+      payloadObj = row.payload;
+    }
+    const result = await deliverAsync({
+      recipient: row.recipient,
+      channel: row.channel,
+      payload: payloadObj,
+      event_kind: row.event_kind,
+      email: memberEmail,
+    });
+    const db3 = store();
+    try {
+      if (result.error)
+        db3
+          .prepare(
+            "UPDATE notifications SET status='failed', last_error=? WHERE id=?",
+          )
+          .run(result.error, row.id);
+      else
+        db3
+          .prepare(
+            "UPDATE notifications SET status='sent', sent_at=CURRENT_TIMESTAMP, last_error=NULL WHERE id=?",
+          )
+          .run(row.id);
+    } finally {
+      db3.close();
+    }
+  }
 }
