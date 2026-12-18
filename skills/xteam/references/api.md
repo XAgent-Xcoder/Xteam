@@ -13,6 +13,7 @@
 | drafts delete ID | DELETE /drafts/{id} | 仅 TL 且仅作者、仅未派发草稿；删除不可恢复，已派发 409；成功返回 `{ok,id}` |
 | assign ID | POST /drafts/{id}/assign | stdin 补充字段或 {}，合并后校验，返回新任务 |
 | create | POST /tasks | stdin 完整 JSON，直接派发；不引用需求时请求键不生效，也无通用去重保证 |
+| withdraw ID V NOTE | POST /tasks/{id}/withdraw | 原派发 TL 撤回本人派发的待办，需非空原因。0 → 4，版本加 1，保留历史。list 的 tasks 排除已撤回项，withdrawn 返回摘要，get 保留详情。 |
 | claim ID V NOTE | POST /tasks/{id}/claim | 本人 0 → 1 |
 | progress ID V NOTE | POST /tasks/{id}/progress | 本人 1 → 1 |
 | submit ID V NOTE --revision REV --tests RESULTS | POST /tasks/{id}/submit | 本人 1 → 2，两个参数均必填 |
@@ -57,7 +58,7 @@
 - tl 管草稿与派发，可看全部演示任务，并可做初审（pass/fail）与最终验收（accept/reject）。dev 仅可看本人的任务。review 仅可看验收中任务，可做初审。身份、角色和状态一律由服务端核验；客户端不传角色参数，也不自行判断谁有权。
 - 需求必须写明归属项目（project）：服务端按名称匹配，命中已有项目即归属，未命中则以该名新建项目后归属。归属判定在服务端，脚本只透传项目名。
 - 派发字段限定为 title（1–120）、goal、acceptance、project（名称）、assignee（开发者 ID，缺省取项目 owner）、priority（P0/P1/P2/P3）、difficulty（简单/中等/复杂/高复杂）、days（整数 0–3）、due（YYYY-MM-DD）、deliverable（交付项 ID，1–120 字符，可选；引用需求时缺省取 title）。其他文本去除首尾空白后 1–5000 字符。草稿除 goal 与 project 外均可省略；project 缺省会被拒绝。`request_key` 是派发端点的信封字段，不进入任务 spec；不要添加其他未知字段。
-- 任务动作请求为 version、note，提交另传 revision、tests。任务返回 id、spec、status、stage、version、returns、approved、history。history 每条含 actor、kind、detail、at。初始版本 0，每次成功动作加 1，失败不追加历史。状态 0 待办、1 开发中、2 验收中、3 已完成。approved 是数字 0/1。
+- 任务动作请求为 version、note，提交另传 revision、tests。任务返回 id、spec、status、stage、version、returns、approved、history。history 每条含 actor、kind、detail、at。初始版本 0，每次成功动作加 1，失败不追加历史。状态 0 待办、1 开发中、2 验收中、3 已完成、4 已撤回。approved 是数字 0/1。
 
 ## 恢复规则
 

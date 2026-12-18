@@ -243,6 +243,7 @@ type Board = {
   users: User[];
   projects: ProjectRow[];
   tasks: TaskView[];
+  withdrawn?: { id: number; title: string; project: string; assignee: string; actor: string; at: string; note: string }[];
 };
 type Draft = { id: number; spec: Partial<Spec>; task: number | null };
 type InboxItem = {
@@ -332,6 +333,7 @@ const sections = ["日程", "需求", "看板", "审核", "项目"];
 const order = [0, 2, 4, 1, 3];
 const tabIcons = ["cal", "doc", "board", "review", "box"];
 const actLabel: Record<string, string> = {
+  withdraw: "撤回任务",
   claim: "领取任务",
   progress: "同步进度",
   submit: "提交验收",
@@ -1037,6 +1039,8 @@ export default function Page() {
       ? dialog.id
       : undefined;
   const task = board?.tasks.find((t) => t.id === selectedId);
+  const canWithdraw = isTl && task?.status === 0 &&
+    task.history.find(h => h.kind === "assign" || h.kind === "batch_assign")?.actor === board?.me.id;
   const actions = isDev
     ? [["claim"], ["progress", "submit"], [], []][task?.status ?? 0]
     : task?.status !== 2
@@ -1052,6 +1056,7 @@ export default function Page() {
             // 初审通过后做最终验收；服务端仍会拒绝验收本人交付
             ["pass", "fail", "reject"]
           : [];
+  if (canWithdraw) actions.push("withdraw");
   const title =
     page === 0
       ? devScoped
@@ -1372,6 +1377,10 @@ export default function Page() {
         if (f.evidence?.trim()) data.evidence = f.evidence.trim();
       }
       const note = f.note?.trim() ?? "";
+      if (type === "withdraw" && !note) {
+        setFormError("请填写撤回原因");
+        return;
+      }
       if (type === "fail" || type === "reject") {
         if (!note) {
           setFormError("请填写退回或打回的原因与修改建议");
@@ -3190,6 +3199,7 @@ export default function Page() {
     const cached = formCache.current[`${task?.id}:${type}`] ?? {};
     const v = (k: string) => (typeof cached[k] === "string" ? (cached[k] as string) : "");
     const placeholder: Record<string, string> = {
+      withdraw: "请填写撤回原因",
       claim: "可补充说明",
       progress: "补充说明（可选）",
       submit: "交付说明（可选）",
@@ -3201,6 +3211,7 @@ export default function Page() {
     return (
       <form id="actform" onSubmit={(e) => submitAction(e, type)}>
         <h3 style={{ margin: "0 0 16px" }}>{task?.spec.title}</h3>
+        {type === "withdraw" && <p>确认撤回 #{task?.id}？任务将移出待办，保留历史，不能再领取。</p>}
         {type === "progress" && (
           <>
             <label>
@@ -4103,7 +4114,7 @@ export default function Page() {
                   <button
                     className={
                       "btn" +
-                      (a === "reject" ? " danger" : a === "submit" || a === "accept" ? " primary" : "")
+                      (a === "reject" || a === "withdraw" ? " danger" : a === "submit" || a === "accept" ? " primary" : "")
                     }
                     onClick={() => change(a)}
                   >
@@ -4145,7 +4156,7 @@ export default function Page() {
                 form="actform"
                 disabled={busy}
               >
-                确认
+                {d.type === "withdraw" ? "确认撤回" : "确认"}
               </button>
             </>
           ),
@@ -7127,6 +7138,18 @@ export default function Page() {
                   <>
                     <Tools />
                     {page === 2 && boardMode === 0 ? <BoardView /> : <ListView list={rows} />}
+                    {page === 2 && !!board?.withdrawn?.length && (
+                      <details style={{ margin: "16px 0", overflowWrap: "anywhere" }}>
+                        <summary style={{ cursor: "pointer" }}>已撤回（{board.withdrawn.length}）</summary>
+                        {board.withdrawn.map(w => (
+                          <div key={w.id} style={{ padding: "12px 0" }}>
+                            <b>#{w.id} {w.title}</b>
+                            <div>{w.project} · {nameOf(w.assignee)} · {nameOf(w.actor)} 于 {w.at} UTC 撤回</div>
+                            <div>原因：{w.note}</div>
+                          </div>
+                        ))}
+                      </details>
+                    )}
                   </>
                 )}
               </div>

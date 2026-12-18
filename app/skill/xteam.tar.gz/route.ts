@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { execFileSync } from "node:child_process";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,9 +10,8 @@ export const dynamic = "force-dynamic";
 // Skill 内容是纯标准库 Python（scripts/team.py）与 Markdown（SKILL.md、
 // references/），无构建步骤，直接从源码目录打包即与服务器同版本。
 export function GET() {
-  const here = dirname(fileURLToPath(import.meta.url));
-  // 仓库根 = app/skill/xteam.tar.gz 的上三级（→ app/skill → app → 仓库根）
-  const repoRoot = resolve(here, "../../..");
+  // 发布目录可能与构建目录不同，按运行时项目目录定位。
+  const repoRoot = process.cwd();
   let data: Buffer;
   try {
     data = execFileSync("tar", ["-czf", "-", "xteam"], {

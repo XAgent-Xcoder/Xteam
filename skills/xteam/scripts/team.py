@@ -47,12 +47,12 @@ def build_parser():
     parser = argparse.ArgumentParser(prog='team.py', description='Xteam 命令行客户端')
     commands = parser.add_subparsers(dest='action', required=True)
     for name in ('list', 'get', 'draft', 'show-draft', 'assign', 'create',
-                 'claim', 'progress', 'submit', 'pass', 'fail',
+                 'withdraw', 'claim', 'progress', 'submit', 'pass', 'fail',
                  'accept', 'reject'):
         cmd = commands.add_parser(name)
         if name not in ('list', 'draft', 'create'):
             cmd.add_argument('id', type=int)
-        if name in ('claim', 'progress', 'submit', 'pass', 'fail',
+        if name in ('withdraw', 'claim', 'progress', 'submit', 'pass', 'fail',
                     'accept', 'reject'):
             cmd.add_argument('version', type=int)
         if name == 'progress':
@@ -65,7 +65,7 @@ def build_parser():
             cmd.add_argument('--blocked', help='阻塞说明')
             cmd.add_argument('--eta', help='预期完成日期，格式 YYYY-MM-DD')
             cmd.add_argument('--risk', help='风险说明')
-        elif name in ('claim', 'submit', 'pass', 'fail', 'accept', 'reject'):
+        elif name in ('withdraw', 'claim', 'submit', 'pass', 'fail', 'accept', 'reject'):
             cmd.add_argument('note')
         if name == 'submit':
             cmd.add_argument('--revision', required=True)
@@ -399,7 +399,7 @@ def main(argv=None):
         emit(idempotent_write('POST', '/api/tasks', stdin_object(), '/api/tasks',
                               {'hint': '请求超时或连接中断；直接派发已带 request_key 幂等，'
                                        '请比对回读任务列表确认；如需重试请复用同一 request_key'}))
-    elif action in ('claim', 'progress'):
+    elif action in ('withdraw', 'claim', 'progress'):
         ident = str(check_id(args.id))
         body = dict(version=args.version)
         if action == 'progress':
