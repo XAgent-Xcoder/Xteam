@@ -146,11 +146,11 @@ test("阻塞、临期、延期、未更新与待审计数正确，缺失进度�
     note: "推进",
     blocked: "等待第三方接口",
   });
-  // B：曾阻塞已解除（最新一条 blocked 为空），临期 due_in=1
+  // B：曾阻塞且显式解除（unblock: true），临期 due_in=1
   const b = post("aTl", ["tasks"], itemSpec({ due: "2026-12-15", assignee: "a-lin", title: "已解除阻塞" })).id;
   post("aLin", ["tasks", String(b), "claim"], { version: 0, note: "开始" });
   post("aLin", ["tasks", String(b), "progress"], { version: 1, note: "卡住", blocked: "缺测试环境" });
-  post("aLin", ["tasks", String(b), "progress"], { version: 2, note: "已恢复" });
+  post("aLin", ["tasks", String(b), "progress"], { version: 2, note: "已恢复", unblock: true });
   // C：仅有一条很久以前的进度 → 已过期；D：无任何进度 → 无记录
   const c = post("aTl", ["tasks"], itemSpec({ assignee: "a-chen", title: "过期进度" })).id;
   const d = post("aTl", ["tasks"], itemSpec({ assignee: "a-chen", title: "无记录任务" })).id;

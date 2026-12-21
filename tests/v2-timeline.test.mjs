@@ -1,0 +1,189 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  TIMELINE_ZOOM_CONFIG,
+  buildTimelineDays,
+  buildTimelineGroups,
+  computeReschedulePreview,
+  computeTodayScrollLeft,
+  countWeekendTasksInRange,
+  formatIsoDay,
+  formatMonthHeading,
+  packTimelineLanes,
+  parseIsoDay,
+  partitionScheduledTasks,
+  validateDateRange,
+} from "../app/v2/timeline-model.ts";
+
+test("T01 / T02：连续日期支持周末展示、跨年月份切换与今天 1/3 视口定位", () => {
+  const baseDay = parseIsoDay("2026-12-18");
+  assert.notEqual(baseDay, null);
+
+  // T01：包含周六（12-19）、周日（12-20）与下周一（12-21）
+  const days = buildTimelineDays(baseDay - 4, 14, baseDay, true);
+  const labels = days.map((d) => `${d.iso}:${d.weekdayLabel}:${d.isWeekend}`);
+  assert.ok(labels.includes("2026-12-19:周六:true"));
+  assert.ok(labels.includes("2026-12-20:周日:true"));
+  assert.ok(labels.includes("2026-12-21:周一:false"));
+
+  // T02：后移七天两次，连续进入 2027 年 01 月
+  const shiftedTwice = baseDay + 14;
+  assert.equal(formatIsoDay(shiftedTwice), "2027-01-01");
+  assert.equal(formatMonthHeading(shiftedTwice), "2027 年 01 月");
+
+  // 今天置于约 1/3 视口处
+  const scroll = computeTodayScrollLeft(days, baseDay, 68, 900);
+  assert.equal(scroll, Math.max(0, 4 * 68 - 300));
+});
+
+test("T03 / A10：日周月列宽严格递减、纯周末/跨年/无日期未排期分流与泳道不重叠", () => {
+  assert.ok(
+    TIMELINE_ZOOM_CONFIG.day.colWidth > TIMELINE_ZOOM_CONFIG.week.colWidth &&
+      TIMELINE_ZOOM_CONFIG.week.colWidth > TIMELINE_ZOOM_CONFIG.month.colWidth,
+  );
+
+  const tasks = [
+    {
+      id: 201,
+      title: "跨年认证接口",
+      status: 1,
+      assignee: "chen",
+      project: "服务端",
+      requirement: 102,
+      requirementTitle: "Google 登录",
+      start: "2026-12-30",
+      due: "2027-01-03",
+    },
+    {
+      id: 202,
+      title: "纯周末压测任务",
+      status: 1,
+      assignee: "lin",
+      project: "移动端",
+      requirement: 102,
+      start: "2026-12-19",
+      due: "2026-12-20",
+    },
+    {
+      id: 203,
+      title: "同成员重叠排期任务",
+      status: 0,
+      assignee: "lin",
+      project: "移动端",
+      days: 3,
+      due: "2026-12-21",
+    },
+    {
+      id: 204,
+      title: "缺少日期的待排期任务",
+      status: 0,
+      assignee: "lin",
+      project: "移动端",
+      due: null,
+    },
+    {
+      id: 205,
+      title: "已撤回任务不入活跃排期",
+      status: 4,
+      assignee: "lin",
+      due: "2026-12-20",
+    },
+  ];
+
+  const { scheduled, unscheduled } = partitionScheduledTasks(tasks);
+  assert.deepEqual(
+    unscheduled.map((t) => t.id),
+    [204],
+  );
+  assert.equal(scheduled.length, 3);
+
+  const inferred = scheduled.find((s) => s.task.id === 203);
+  assert.equal(inferred.inferredStart, true);
+  assert.equal(inferred.startIso, "2026-12-19");
+
+  const winStart = parseIsoDay("2026-12-18");
+  const visibleDays = buildTimelineDays(winStart, 20, winStart, true);
+
+  // 周末计数准确
+  assert.equal(countWeekendTasksInRange(scheduled, winStart, winStart + 19), 3);
+
+  // 按成员分组时，lin 的两个重叠任务（12/19-12/20 与 12/19-12/21）必须分配到不同 lane，绝不互相覆盖
+  const byMember = buildTimelineGroups({
+    groupBy: "member",
+    spans: scheduled,
+    visibleDays,
+    members: [
+      { id: "lin", name: "林青" },
+      { id: "chen", name: "陈宇" },
+    ],
+  });
+  const linRow = byMember.find((g) => g.key === "member:lin");
+  assert.equal(linRow.bars.length, 2);
+  assert.notEqual(linRow.bars[0].lane, linRow.bars[1].lane);
+  assert.equal(linRow.laneCount, 2);
+
+  // 按需求分组时，R-102 聚合 201 与 202，未关联需求的 203 归入独立任务
+  const byReq = buildTimelineGroups({
+    groupBy: "requirement",
+    spans: scheduled,
+    visibleDays,
+    members: [],
+    requirements: [{ id: 102, title: "Google 登录", version: 2 }],
+  });
+  assert.equal(byReq.find((g) => g.key === "req:102").bars.length, 2);
+  assert.equal(byReq.find((g) => g.key === "req:standalone").bars.length, 1);
+});
+
+test("T04 / T05 / G03：拖动改期预览不篡改原数据、区分 TL 直改与开发申请、拦截倒挂日期冲突", () => {
+  const { scheduled } = partitionScheduledTasks([
+    {
+      id: 202,
+      title: "登录页面与回跳",
+      status: 1,
+      assignee: "lin",
+      start: "2026-12-16",
+      due: "2026-12-19",
+    },
+  ]);
+  const originalSpan = scheduled[0];
+  const snapshotBefore = JSON.stringify(originalSpan);
+
+  // T04：右移一天生成预览（12/16-12/19 -> 12/17-12/20），取消/未确认前原对象零修改
+  const devPreview = computeReschedulePreview(originalSpan, 1, "move", {
+    id: "lin",
+    roles: ["dev"],
+  });
+  assert.equal(devPreview.originalStart, "2026-12-16");
+  assert.equal(devPreview.originalDue, "2026-12-19");
+  assert.equal(devPreview.proposedStart, "2026-12-17");
+  assert.equal(devPreview.proposedDue, "2026-12-20");
+  assert.equal(devPreview.permission, "request_dev");
+  assert.equal(devPreview.valid, true);
+  assert.equal(JSON.stringify(originalSpan), snapshotBefore);
+
+  // TL 拖动同一任务走 direct_tl
+  const tlPreview = computeReschedulePreview(originalSpan, 2, "resize-end", {
+    id: "tl",
+    roles: ["tl"],
+  });
+  assert.equal(tlPreview.permission, "direct_tl");
+  assert.equal(tlPreview.proposedStart, "2026-12-16");
+  assert.equal(tlPreview.proposedDue, "2026-12-21");
+
+  // 其他非负责开发只读
+  const otherPreview = computeReschedulePreview(originalSpan, 1, "move", {
+    id: "chen",
+    roles: ["dev"],
+  });
+  assert.equal(otherPreview.permission, "readonly");
+  assert.equal(otherPreview.valid, false);
+
+  // G03：结束日期早于开始日期被明确拦截
+  const conflict = computeReschedulePreview(originalSpan, -5, "resize-end", {
+    id: "tl",
+    roles: ["tl"],
+  });
+  assert.equal(conflict.valid, false);
+  assert.match(conflict.conflictError, /日期冲突/);
+  assert.equal(validateDateRange("2026-12-20", "2026-12-18").valid, false);
+});

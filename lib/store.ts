@@ -7,6 +7,8 @@ export type Task = {
   version: number;
   returns: number;
   approved: number;
+  archived_at?: string | null;
+  archive_reason?: string | null;
 };
 
 export type Project = {
@@ -27,8 +29,10 @@ export type Requirement = {
   author: string;
   current: number;
   // 需求生命周期（统一模型）：draft 私有草稿 / pending 待确认 /
-  // dispatched 已派发 / completed 已完成。与任务四态相互独立
+  // dispatched 已派发 / completed 已完成 / archived 已归档。与任务四态相互独立
   stage: string;
+  archived_at?: string | null;
+  archive_reason?: string | null;
 };
 
 export type RequirementVersion = {
@@ -138,6 +142,7 @@ export type ProgressReport = {
   done: string | null;
   next: string | null;
   blocked: string | null;
+  blocked_mode?: string | null;
   eta: string | null;
   risk: string | null;
   created: string;
@@ -267,6 +272,12 @@ export function store() {
     CREATE TABLE IF NOT EXISTS requirements(
       id INTEGER PRIMARY KEY, org TEXT NOT NULL, author TEXT NOT NULL,
       current INTEGER NOT NULL DEFAULT 1, created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS task_dependencies(
+      task INTEGER NOT NULL, upstream INTEGER NOT NULL, coordinator TEXT NOT NULL,
+      PRIMARY KEY(task,upstream));
+    CREATE TABLE IF NOT EXISTS requirement_acceptances(
+      requirement INTEGER PRIMARY KEY, version INTEGER NOT NULL, actor TEXT NOT NULL,
+      scope TEXT NOT NULL, note TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE IF NOT EXISTS requirement_versions(
       id INTEGER PRIMARY KEY, requirement INTEGER NOT NULL, version INTEGER NOT NULL,
       spec TEXT NOT NULL, author TEXT NOT NULL, review TEXT,
@@ -375,9 +386,28 @@ export function store() {
   syncProjectInfo(db);
   syncBatches(db);
   syncRequirements(db);
+  syncXt402(db);
   syncMemberEmail(db);
   syncMemberAuth(db);
   return db;
+}
+
+// XT-402：
+// 1. progress_reports 增加 blocked_mode（'set'|'keep'|'clear'），旧库历史行保持 NULL 不被重解释；
+// 2. tasks 与 requirements 增加 archived_at / archive_reason，支持软归档保留证据与历史日报重建。
+function syncXt402(db: DatabaseSync) {
+  const ensureCol = (table: string, name: string, ddl: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as {
+      name: string;
+    }[];
+    if (!cols.some((c) => c.name === name))
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  };
+  ensureCol("progress_reports", "blocked_mode", "blocked_mode TEXT");
+  ensureCol("tasks", "archived_at", "archived_at TEXT");
+  ensureCol("tasks", "archive_reason", "archive_reason TEXT");
+  ensureCol("requirements", "archived_at", "archived_at TEXT");
+  ensureCol("requirements", "archive_reason", "archive_reason TEXT");
 }
 
 // XT-107：members 增加 email 唯一索引（邮箱是准入查重与登录的键）。

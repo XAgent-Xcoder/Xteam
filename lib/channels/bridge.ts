@@ -50,7 +50,7 @@ export const channelActionBridge: ChannelActionBridge = {
       if (!ms || ms.status !== "active") return [];
       const isTl = ms.roles.includes("tl") || ms.roles.includes("admin");
       const rows = db
-        .prepare("SELECT * FROM tasks WHERE status < 3 ORDER BY id DESC")
+        .prepare("SELECT * FROM tasks WHERE status < 3 AND archived_at IS NULL ORDER BY id DESC")
         .all() as Task[];
       const out: { id: number; stage: string; title: string; due: string }[] = [];
       for (const t of rows) {
@@ -82,16 +82,25 @@ export const channelActionBridge: ChannelActionBridge = {
     try {
       db.exec("BEGIN IMMEDIATE");
       const ms = membership(db, member, org);
-      if (!ms || ms.status !== "active") {
+      if (
+        !ms ||
+        ms.status !== "active" ||
+        (!ms.roles.includes("dev") && !ms.roles.includes("tl"))
+      ) {
         db.exec("ROLLBACK");
-        return { ok: false, message: "成员状态无效" };
+        return { ok: false, message: "成员状态无效或无开发权限" };
       }
       const row = db
         .prepare("SELECT * FROM tasks WHERE id=?")
         .get(taskId) as Task | undefined;
-      if (!row) {
+      const orgRow = row
+        ? (db
+            .prepare("SELECT org FROM task_orgs WHERE task=?")
+            .get(taskId) as { org: string } | undefined)
+        : undefined;
+      if (!row || (orgRow && orgRow.org !== org) || row.archived_at) {
         db.exec("ROLLBACK");
-        return { ok: false, message: `任务 #${taskId} 不存在` };
+        return { ok: false, message: `任务 #${taskId} 不存在或已归档` };
       }
       const spec = JSON.parse(row.spec) as {
         assignee?: string;
@@ -140,7 +149,7 @@ export const channelActionBridge: ChannelActionBridge = {
     }
   },
 
-  decideTransfer(org, member, taskId, decision) {
+  decideTransfer(org, member, taskId, decision, requestId) {
     const db = store();
     try {
       db.exec("BEGIN IMMEDIATE");
@@ -153,21 +162,56 @@ export const channelActionBridge: ChannelActionBridge = {
         db.exec("ROLLBACK");
         return { ok: false, message: "仅 TL 或管理员可审批转接申请" };
       }
+      if (
+        typeof requestId !== "number" ||
+        !Number.isSafeInteger(requestId) ||
+        requestId <= 0
+      ) {
+        db.exec("ROLLBACK");
+        return {
+          ok: false,
+          message: "此快捷审批按钮缺少申请编号或已过期，请在网页端或新版 Skill 中核对后审批",
+        };
+      }
       const row = db
         .prepare("SELECT * FROM tasks WHERE id=?")
         .get(taskId) as Task | undefined;
-      if (!row || row.status >= 3) {
+      const orgRow = row
+        ? (db
+            .prepare("SELECT org FROM task_orgs WHERE task=?")
+            .get(taskId) as { org: string } | undefined)
+        : undefined;
+      if (!row || (orgRow && orgRow.org !== org) || row.status >= 3 || row.archived_at) {
         db.exec("ROLLBACK");
-        return { ok: false, message: `任务 #${taskId} 不存在或已完成` };
+        return { ok: false, message: `任务 #${taskId} 不存在、已完成或已归档` };
       }
       const req = db
         .prepare(
-          "SELECT * FROM transfer_requests WHERE task=? AND org=? AND status='pending' ORDER BY id DESC LIMIT 1",
+          "SELECT * FROM transfer_requests WHERE task=? AND org=? AND id=?",
         )
-        .get(taskId, org) as TransferRequest | undefined;
+        .get(taskId, org, requestId) as TransferRequest | undefined;
       if (!req) {
         db.exec("ROLLBACK");
-        return { ok: false, message: `任务 #${taskId} 没有待审批的转接申请` };
+        return { ok: false, message: `任务 #${taskId} 的转接申请 #${requestId} 不存在` };
+      }
+      if (req.status !== "pending") {
+        const latestPending = db
+          .prepare(
+            "SELECT id, to_assignee FROM transfer_requests WHERE task=? AND org=? AND status='pending' ORDER BY id DESC LIMIT 1",
+          )
+          .get(taskId, org) as { id: number; to_assignee: string } | undefined;
+        const hint =
+          latestPending && latestPending.id !== req.id
+            ? `；另有新转接申请 #${latestPending.id}（目标 ${latestPending.to_assignee}），请单独审阅`
+            : "";
+        db.exec("ROLLBACK");
+        return {
+          ok: false,
+          message:
+            req.status === "cancelled"
+              ? `原转接申请 #${req.id} 已撤回，未变更执行人${hint}`
+              : `该转接申请 #${req.id} 已处理（${req.status}），请勿重复操作${hint}`,
+        };
       }
       const spec = JSON.parse(row.spec) as {
         assignee?: string;
@@ -196,6 +240,15 @@ export const channelActionBridge: ChannelActionBridge = {
         }
         db.exec("COMMIT");
         return { ok: true, message: `已驳回任务 #${taskId} 的转接申请` };
+      }
+      const targetMs = membership(db, req.to_assignee, org);
+      if (
+        !targetMs ||
+        targetMs.status !== "active" ||
+        (!targetMs.roles.includes("dev") && !targetMs.roles.includes("tl"))
+      ) {
+        db.exec("ROLLBACK");
+        return { ok: false, message: "目标开发已无效，无法批准转接" };
       }
       db.prepare("UPDATE tasks SET spec=?, version=version+1 WHERE id=?").run(
         JSON.stringify({ ...spec, assignee: req.to_assignee }),

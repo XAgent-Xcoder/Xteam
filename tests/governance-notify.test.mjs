@@ -164,7 +164,8 @@ test("需求删除：未派发/未认领直接删；已认领需二次确认并�
     reason: "业务取消",
   });
   assert.equal(d3.ok, true);
-  assert.deepEqual(d3.deleted_tasks, [t3.id]);
+  assert.equal(d3.archived, true);
+  assert.deepEqual(d3.archived_tasks, [t3.id]);
   assert.deepEqual(d3.notified, ["lin"]);
 
   const notifs = call("tl", "GET", ["notifications"]);
@@ -217,18 +218,19 @@ test("任务转接：开发发起需 TL 审批，TL 发起直接生效，通知�
   call("lin", "POST", ["tasks", String(task.id), "transfer", "cancel"], {
     version: 0,
   });
-  call("lin", "POST", ["tasks", String(task.id), "transfer"], {
+  const reapplied = call("lin", "POST", ["tasks", String(task.id), "transfer"], {
     version: 0,
     to_assignee: "chen",
     reason: "重新申请交接",
   });
+  const trReqId = reapplied.transfer_requests.at(-1).id;
 
   // TL 批准转接 → 任务 assignee 变为 chen，version+1
   const approved = call(
     "tl",
     "POST",
     ["tasks", String(task.id), "transfer", "approve"],
-    { version: 0, note: "同意交接" },
+    { version: 0, request: trReqId, note: "同意交接" },
   );
   assert.equal(approved.spec.assignee, "chen");
   assert.equal(approved.version, 1);

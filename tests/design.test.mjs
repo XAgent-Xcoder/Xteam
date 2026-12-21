@@ -81,6 +81,7 @@ test("N=0 默认关闭：不拦截交付，方案功能仍可用（提交并批�
   assert.equal(d.design_reviews[0].version, null);
   const ok = call("tl", [String(task2.id), "design", "approve"], {
     version: 1,
+    request: d.design_reviews[0].id,
     note: "方案可行",
   });
   assert.equal(ok.stage, "开发中");
@@ -163,20 +164,22 @@ test("T+2 开启：days<N 不拦截、days>=N 无 approved 方案 400、批准�
 
   // 非 TL/本人评审被拒：兼任 TL 的提交人不能评审本人方案（403），
   // 不可见的审核者（404）
+  const firstDesId = d.design_reviews[0].id;
   roles("lin", ["dev", "tl"]);
   assert.throws(
-    () => call("lin", [tid, "design", "approve"], { version: 1 }),
+    () => call("lin", [tid, "design", "approve"], { version: 1, request: firstDesId }),
     { status: 403 },
   );
   roles("lin", ["dev"]);
   assert.throws(
-    () => call("review", [tid, "design", "approve"], { version: 1 }),
+    () => call("review", [tid, "design", "approve"], { version: 1, request: firstDesId }),
     { status: 404 },
   );
 
   // TL 退回：任务保持在开发中，version 与 returns 均不变（方案退回 ≠ 交付打回）
   d = call("tl", [tid, "design", "reject"], {
     version: 1,
+    request: firstDesId,
     note: "缺少异常路径说明",
   });
   assert.equal(d.stage, "开发中");
@@ -189,13 +192,16 @@ test("T+2 开启：days<N 不拦截、days>=N 无 approved 方案 400、批准�
 
   // 退回后仍不能交付，可按原版本重提方案
   assert.throws(() => submit(), { status: 400 });
-  call("lin", [tid, "design"], {
+  const resub = call("lin", [tid, "design"], {
     version: 1,
     content: "技术方案 v2：补充异常路径",
   });
 
   // TL 批准后放行：交付成功，打回数不变
-  const passed = call("tl", [tid, "design", "approve"], { version: 1 });
+  const passed = call("tl", [tid, "design", "approve"], {
+    version: 1,
+    request: resub.design_reviews.at(-1).id,
+  });
   assert.equal(passed.design_reviews[1].status, "approved");
   const submitted = submit();
   assert.equal(submitted.stage, "验收中");
@@ -235,11 +241,14 @@ test("T+N 开启且工期未填写：保守拦截并注明工期未填写，补�
   );
 
   // 有 approved 方案后放行
-  call("lin", [String(task.id), "design"], {
+  const subDes = call("lin", [String(task.id), "design"], {
     version: 1,
     content: "技术方案：直连 SDK",
   });
-  call("tl", [String(task.id), "design", "approve"], { version: 1 });
+  call("tl", [String(task.id), "design", "approve"], {
+    version: 1,
+    request: subDes.design_reviews[0].id,
+  });
   const done = call("lin", [String(task.id), "submit"], {
     version: 1,
     note: "交付",
@@ -283,7 +292,10 @@ test("方案按版本：任务快照引用版本变更后旧方案过期，新 s
   });
   assert.equal(d.design_reviews[0].version, 1);
   assert.equal(d.design_reviews[0].stale, false);
-  call("tl", [tid, "design", "approve"], { version: 1 });
+  call("tl", [tid, "design", "approve"], {
+    version: 1,
+    request: d.design_reviews[0].id,
+  });
 
   // TL 编辑需求生成版本 2；模拟任务快照引用版本变更（当前无改派接口，
   // 与既有测试一致直接改库），旧方案标注过期
@@ -318,7 +330,11 @@ test("方案按版本：任务快照引用版本变更后旧方案过期，新 s
     content: "针对版本 2 的方案",
   });
   assert.equal(d.design_reviews[1].version, 2);
-  call("tl", [tid, "design", "approve"], { version: 1, note: "按新版通过" });
+  call("tl", [tid, "design", "approve"], {
+    version: 1,
+    request: d.design_reviews[1].id,
+    note: "按新版通过",
+  });
   const done = call("lin", [tid, "submit"], {
     version: 1,
     note: "交付",

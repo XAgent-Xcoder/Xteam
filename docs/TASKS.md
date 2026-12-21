@@ -289,6 +289,8 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 
 ## XT-306
 
+**2.0 增量**　既有试点独立保留。XT-401 至 XT-405 就绪后，按 [真实 Agent 验收](v2/AGENT-ACCEPTANCE.md) S01–S12 与 [产品方案](v2/README.md) A01–A14 另记各宿主结果，原型截图不计入真实联调。
+
 **真实团队验收**　依赖 XT 编号 106、202 至 207、301 至 305。
 
 在 Claude Code、Codex、DSH 分别验证真实身份及自然语言协作，包含桌面和窄屏。按 PRD 的试点场景保留脱敏证据。
@@ -623,3 +625,129 @@ Web 接入 Supabase Auth，处理回跳、过期、退出和未加入组织。�
 基线 58b5550。原派发 TL 在详情或 Skill 提交撤回原因，服务端按组织、原派发事件、待办状态及版本验证。撤回与领取串行，审计记录和待办相关副作用在同一事务处理。无需数据库结构迁移，已有任务默认保持原状。发布前可回退旧构建。产生状态 4 后，回退版本必须保留读取和过滤已撤回任务的兼容处理，禁止直接还原旧库覆盖新操作。
 
 验证记录：隔离环境 pnpm test 115 项通过，pnpm build 及随机本机端口 CLI 冒烟通过。Chromium 使用隔离测试身份完成 1280px 和 390px TL 撤回、原因校验、归档查看及 390px 开发者权限检查。香港实例通过 systemd 发布，HTTPS 路径已用 Skill 逐项执行并回读 7 条撤回，其他任务版本不变。未做人工作业验收，未提交或推送。
+
+## XT-401
+
+**2.0 首次接手 · 复核一个团队怎样用自己的 Agent 协作。** 当前有设计、原型截图与静态分析，尚缺隔离复现和产品决策记录。这里交付差距与证据，代码修复归 XT-402 及后续任务。无需先清完旧版待验收事项。
+
+### 从这一段对话开始
+
+一名 TL 与两名开发者分别使用本人身份。用隔离项目，记录实际返回的编号。第一遍核对现行能力，第二遍才按目标行为判定差距。缺真实宿主时，可先用隔离客户端核对服务端并标明验证层级。
+
+| 谁说什么 | 接手时查什么 | 2.0 可观察结果 |
+|---|---|---|
+| TL “登录后回到原页，先记下，别派” | [Skill 意图规则](../skills/xteam/SKILL.md)、[客户端](../skills/xteam/scripts/team.py) 的 draft 和 list | 仅一份私有草稿，无任务或派发通知 |
+| TL 补齐项目、负责人、验收项、优先级、难度、工期与日期后明确派发 | assign 的请求标识、任务 ID、负责人和需求版本 | 一次派发一个有效任务。重复回查不会创建第二份 |
+| 负责人“领一下”，另一成员尝试代领 | get、claim 与 [服务端](../lib/workflow.ts) 的 visible、allowed 及归属校验 | 仅本人成功，记录一次领取。兼任 TL 或管理员也不能代领 |
+| 负责人“等测试环境”，再说“登录页写好了” | 两条 progress 的实际输入、任务回读、TL 风险列表 | 新进度可见，环境阻塞仍在；明确解除后才消失。对应 S06 |
+| 负责人申请延期，撤回后改日期再申请；TL 仍在旧会话中批准第一条 | 保留旧请求和两条申请 ID，全程不推进任务版本。观察日期、两条申请状态和审批事件 | 旧操作不得批准第二条，也不得改日期。对应 S07 |
+| 负责人“整理交付”，明确提交后审核者打回，重提再验收 | 比对提交号、打回原因、每轮证据和 TL 签字 | 整理时零提交；旧批准不能跨轮生效，终验可回查。对应 S09、S10 |
+
+**先复核两处容易误判的地方。**
+
+- [进度测试](../tests/progress.test.mjs) 现有仅备注场景断言最新一条记录的 blocked 为空。分开观察“这次有没有填”和“任务当前是否阻塞”。对照 [工作流](../lib/workflow.ts) 的 progressView、[网页](../app/page.tsx) 的 isBlocked 与日报。不能仅凭历史中还有阻塞文字判定通过。
+- [工期测试](../tests/schedule.test.mjs) 已覆盖领取后任务版本变化导致旧批准失败。这里刻意省去领取等推进版本的动作，单独判断申请被替换时的行为。检查 scheduleVerdict、客户端 schedule approve 实参和服务端实际选中的申请。若旧端无法携带申请 ID，记录协议缺口，不能用重读后自动批准最新项来补救。
+
+### 交付与停止条件
+
+1. 在本节追加脱敏记录。每个发现写明基线、身份与入口、原话、实际动作及对象、回读、预期、证据位置、影响与后续编号。未执行写“未测”，源码推断写“静态发现”。不读取真实令牌、客户数据或生产库。
+2. 另核对需求版本与归档。派发后编辑新版，检查旧任务基线、需求当前版本、子任务验收后需求阶段。只在隔离样例验证归档与删除的历史影响。记录到 XT-404 或 XT-402，避免重复建单。
+3. 将 [产品方案第 11 节](v2/README.md) 的初审与终验人、整体验收、可见范围、自动排期四项分别记录为“已确认及依据”或“待 TL 决定及影响”。[ADR-007](adr/README.md#adr-007) 另记兼容与回退结论。建议不能代替签字；未决项只阻塞依赖该决定的部分。
+4. 交接时明确首个可实施改动、对应反例及未验收项。有待决事项时保留在 TODO。没有要求开发时到此停止。跨宿主签收按 [XT-306](#xt-306) 留证。
+
+2026-12-18 · 文档整理 Codex · 基线 main eea4e65。归档产品目标、原型截图、验收矩阵及 [ADR-007 提案](adr/README.md#adr-007)。仅文档，未修改现行协议。原型走查记录来自独立样机；待 TL 评审与研发认领，未进行真实 Agent 联调、发布或上线验收。
+
+**交接补充**　基线 eea4e65。Codex 核对了进度与工期测试中的现有断言，补充上面的复现路径。尚未运行隔离复现或真实 Agent 验收。下一步先核对 S06、S07 的实际回读，记录差距。
+
+### 2026-12-20 隔离复现实测与待决清单（负责人：Antigravity，基线 main eea4e65）
+
+**验证层级说明**　在完全隔离的临时目录与随机回环端口启动生产构建（`next start` + `node init.mjs`，未触碰工作区 `.local` 与 `3100` 端口），以 `tl / lin / chen / review` 四套隔离令牌驱动 `skills/xteam/scripts/team.py` 及 HTTP 接口执行端到端回读；既有 `pnpm test`（122/122）与 `python3 tests/cli-smoke.py` 均通过。真实多 Agent 宿主（Codex / Claude Code / DSH）自然语言触发记为**未测**（归 [XT-306](#xt-306)）。本轮按规范未修改现行正式协议。
+
+**逐项复现与回读记录**
+
+1. **私有草稿与派发去重（S01、A01 · 已对齐基线）**：`tl` 执行 `team.py draft`（`goal="Google 登录后回到原页面", project="移动端"`）生成草稿 `#1`；回读 `tl drafts` 为 1 条，`lin` 与 `chen` 执行 `list` 可见任务均为 `0`，`/api/notifications` 为 `0` 条。随后 `tl` 执行 `assign 1` 生成任务 `#1`（`assignee="lin", requirement=1, requirementVersion=2, version=0`），再次对草稿 `#1` 重复执行 `assign` 返回 `HTTP 409 {"error":"此需求已派发，任务编号 1"}`，未产生第二份任务。
+2. **本人领取与反代领（S04、A03、A04 · 已对齐基线）**：`chen` 执行 `claim 1 0` 返回 `HTTP 404 {"error":"任务不存在或不可见"}`；`tl`（兼开发权限）执行 `claim 1 0` 返回 `HTTP 403 {"error":"TL 只能操作派发给自己本人的任务"}`；`lin` 执行 `claim 1 0` 成功后 `status=1, version=1`，重放旧版本 `claim 1 0` 返回 `HTTP 409`，`history` 仅 1 条 `claim` 事件。
+3. **普通进度上报冲掉开放阻塞（S06、A05 · 实测确认差距 → 归 XT-402）**：
+   - `lin` 执行 `progress 1 1 --blocked "测试环境尚未开通"` → 回读 `latest_progress.blocked="测试环境尚未开通"`，`tl` 执行 `report daily` 的 `blocked` 数组含任务 `#1`。
+   - `lin` 随后执行 `progress 1 2 --done "登录页写好了"`（未传 `--blocked`）→ 回读 `progress_reports` 虽保留 2 条历史，但最新行 `latest_progress.blocked` 落库为 `null`，**`report daily` 的 `blocked` 数组立即变为空 `[]`**（Web 端 `app/page.tsx:615` `isBlocked` 及表单 `app/page.tsx:1362` 留空补 `blocked=null` 同样使风险立即消失）。2.0 预期：未提及阻塞时保留开放阻塞，须显式解除才关闭（证据：`lib/workflow.ts:343-361, 2857-2868`，`skills/xteam/scripts/team.py:408-411`）。
+4. **同任务版本下替换申请被旧批准误批（S07、A06 · 实测确认三处同类差距 → 归 XT-402）**：
+   - **工期申请（实测）**：任务 `version=3` 期间，`lin` 执行 `schedule apply 1 3 "等环境延后一天" --due 2026-12-23`（生成申请 `#1`）→ `schedule cancel 1 3` 撤回 `#1` → `schedule apply 1 3 "联调需顺延三天" --due 2026-12-25`（生成申请 `#2`，任务 `version` 仍为 `3`）。`tl` 在旧会话执行 `schedule approve 1 3 "同意延一天到23号"`，回读显示**申请 `#2` 被设为 `approved`，任务 `spec.due` 被改写为 `2026-12-25`（`version=4`）**，与 `tl` 批准意图（`12-23`）不符（证据：`lib/workflow.ts:174-176, 2575-2582`，`team.py:136-141`）。
+   - **转接申请（实测 + 静态发现）**：任务 `version=4` 期间，`lin` 申请转给 `chen`（申请 `#1`）→ `cancel` 撤回 → 改申请转给 `tl`（申请 `#2`）；`tl` 执行 `transfer approve 1 4 "同意转陈宇"`，回读显示**误批准 `#2`，任务 `spec.assignee` 变为 `"tl"` 而非 `"chen"`**（证据：`lib/workflow.ts:112-114, 2431-2438`）。另**静态发现**外部渠道快捷回调 `lib/channels/bridge.ts:143-171` `decideTransfer` 连任务 `version` 亦未校验，直接取最新 `pending`，存在同类误批风险；且 `report daily` 的 `pending.counts` 尚未统计待审 `transfer_requests`。
+   - **技术方案评审（实测）**：任务 `version=6` 期间，`lin` 提交方案 `#1` → `tl` `design reject` 退回 → `lin` 重提方案 `#2`（任务 `version` 仍为 `6`）；`tl` 旧会话执行 `design approve 1 6 "旧窗口误点批准"`，**直接批准了未审阅的方案 `#2`**（证据：`lib/workflow.ts:190-192, 2693-2700`）。
+5. **逐轮提交、自审拦截与需求版本/收口（S08–S10 · 部分对齐，缺口归 XT-404）**：
+   - `tl` 编辑需求 `requirements version 1` 生成 `v3` 后，回读任务 `#1` 的 `spec.requirementVersion` 仍冻结为 `2`（未静默覆盖）；`lin` 第一轮提交 `#1` 被 `review` `fail` 打回（`returns=1`）并重提第二轮 `#2` 后，对旧轮执行 `pass --submission 1` 返回 `HTTP 409 {"error":"此轮提交已失效，请审核最新一轮"}`；`tl` 对本人名下任务 `#2` 执行 `pass` 或 `accept` 均返回 `HTTP 403 {"error":"不能审核或验收本人交付的任务"}`。
+   - **差距**：① `pass/fail/accept/reject` 的 `--submission` 当前仍为可选参数（省略时默认取最新轮）；② 任务 `#1`（需求 `#1` 唯一关联任务）经 `accept` 终验为 `status=3` 后，回读 `GET /api/requirements/1` 的 `stage` **仍停留在 `"dispatched"`**，缺少需求级「待整体验收 → 已完成」收口以及 `v2` 执行基线 vs `v3` 未生效提案的变更决策记录（归 [XT-404](#xt-404)）。
+6. **需求删除对已验收历史与日报的破坏（A12 · 实测确认差距 → 归 XT-402）**：
+   - 删除前当日 `report daily` 的 `status_changes.total = 26`；对含已完成任务 `#1` 的需求 `#1` 执行 `requirements delete 1` 先返回 `409` 提示二次确认，传 `--confirm` 后返回 `{"deleted_tasks":[1]}`，此时 `GET /api/tasks/1` 变为 `404`，当日历史日报 `status_changes.total` **从 `26` 骤降至 `4`**（物理级联 `DELETE` 抹除了已完成任务的提交、进度与验收审计，证据：`lib/workflow.ts:1486-1505`）。2.0 预期：含已认领/已验收记录的需求应走软归档，退出当前活跃列表但保留历史证据与历史日报重建。
+
+**产品方案第 11 节四项取舍与 ADR-007 决策清单**
+
+| 事项 | 当前状态 | 依据或待决影响 |
+|---|---|---|
+| 1. 同一合格 TL 初审及终验 | **现行已确认默认允许，严格项目策略待 TL 决定** | 第六轮已落地允许非交付人 TL 完成初审+终验并禁自审；是否新增组织/项目级“初审与终验须不同人”开关待 TL 决定（不阻塞 XT-402） |
+| 2. 需求逐条整体验收 | **已确认** | 多项独立整体验收。单项允许 TL 明确一并确认并分别留痕 |
+| 3. 同事信息可见范围 | **已确认** | 跨人依赖仅显示满足状态与协调人。见 [ADR-008](adr/README.md#adr-008-需求整体验收与跨人依赖) |
+| 4. 2.0 首发不含自动排期 | **已确认** | 按团队分阶段原则确认：首发完成基础协作闭环与连续时间轴人工/申请式调期，智能排期与代码自动提炼列入后续增强阶段 |
+| 5. [ADR-007](adr/README.md#adr-007) 审批绑定 | **已采用** | 缺 request 拒绝，旧目标冲突后须重新读取，普通同步保留开放阻塞 |
+
+**最新交接**　产品取舍已确认，XT-402 至 XT-405 已进入集成验证。保留原复现证据。真实宿主验收仍按 [XT-306](#xt-306) 执行。
+
+## XT-402
+
+**跨端写入与恢复**　依赖 XT-401 中对应业务规则和兼容性决定。
+
+建议先交付 S07 工期申请这一条路径。先写同版本替换申请的反例，再贯通 Skill 指令、客户端、服务端和 Web。新旧申请均须能回读，只有明确批准仍待处理的目标才改变承诺日期。检查方案、转接和 [外部通知动作](../lib/channels/bridge.ts) 的同类路径。另按 S06 区分省略与明确解除，保留旧记录和客户端兼容说明。
+
+检查申请绑定、归属、自审、重试、阻塞和归档，覆盖 Skill、Web 与通知动作。
+
+**验收**　A02–A06、A11–A14 和 S03、S04、S06、S07、S12 的服务端与客户端反例通过；旧任务可继续交付。用例见 [正式版 A](v2/README.md)、[真实 Agent S](v2/AGENT-ACCEPTANCE.md) 和 [界面基准](v2/UI-ACCEPTANCE.md)。
+
+- 2026-12-20　负责人：Antigravity　基线 main eea4e65　**XT-402 全栈落地（Skill 协作协议 + `team.py` + 服务端状态机 + 外部通知桥 + Web 参数同步）**：
+  - **存储与迁移（`lib/store.ts`）**：`syncXt402` 无损补列 `progress_reports.blocked_mode`（`NULL` 保留迁移前旧语义不重解释，新写入区分 `'set'|'keep'|'clear'`）与 `tasks`/`requirements` 的 `archived_at`、`archive_reason`。
+  - **服务端契约与权限加固（`lib/workflow.ts`、`lib/channels/types.ts`、`lib/channels/bridge.ts`、`modules/notify-telegram/index.ts`）**：① `schedule / design / transfer` 的 `approve/reject` 强制要求 `request` 目标申请编号（旧客户端缺省返回 400 拒绝危险写入并提示升级 Skill 或走 Web，`S12`/`A14`），指定申请已撤回或已处理时返回 409 并指明是否存在新待审申请（`S07`/`A06`），Telegram 转接审批按钮编码 `tr:approve:<task>:<request>` 并在回调桥强校验；② `progress` 省略 `blocked` 时保留 `active_blocked` 开放阻塞，仅显式传 `unblock:true` 或 `blocked:null/""` 才解除，任务详情与 `report daily` 共用 `resolveActiveBlocked`（`S06`/`A05`），日报 `pending` 补齐 `transfer_requests`；③ 修复 `tl+dev` 与 `admin+dev` 可越权代领/代报/代交他人任务的漏洞，补齐旧无 `submissions` 任务转接后的提交人自审拦截（`A03`）；④ 含已认领/进行中/已完成任务的需求删除转为软归档（`stage='archived'`），退出活跃看板与活跃需求列表但完整保留提交证据与历史日报重建（`A12`）；⑤ 任务响应统一返回 `allowed_actions`、`pending_targets` 与 `active_blocked`（`ADR-007`）。
+  - **Skill 协作协议与客户端（`skills/xteam/SKILL.md`、`references/api.md`、`references/work.md`、`references/planning.md`、`scripts/team.py`）**：写明「零写入预览 vs 私有草稿 vs 无歧义指令一次执行（不机械二次确认）」与按需分层取上下文规则；`team.py` 的 `schedule/design/transfer approve|reject` 必填 `--request ID`，`progress` 新增 `--unblock`（与 `--blocked` 互斥）。
+  - **Web 最小参数对齐（`app/page.tsx`）**：工期/方案/转接审批弹窗锁定打开时的 `request` 编号；进度表单移除留空自动清阻塞逻辑，改为显式勾选「解除当前阻塞」；`isBlocked` 对齐 `active_blocked`；需求归档提示文案同步。
+  - **验证证据**：新增 `tests/xt402-reliability.test.mjs`（5 组反例与契约测试），全量 `pnpm test` 130/130 通过，`pnpm build` 类型检查与生产构建通过，隔离随机端口 `python3 tests/cli-smoke.py`（已覆盖 `--request` 与普通进度保留阻塞 + `--unblock` 解除）通过。
+  - **未验收项与下一步**：真实多 Agent 宿主（Codex / Claude Code / DSH）自然语言触发及浏览器人工验收待做（归 XT-306 与 TL 签收）；下一步进入 [XT-403](#xt-403)（轻量按需查询、跨宿主任务恢复与 2.0 团队工作台接线）。
+
+## XT-403
+
+**Skill 上下文与团队工作台**　接入 XT-402 的权限、可用动作与回执。先演练开发者在另一宿主说“继续刚才的登录任务”。唯一匹配时给出执行基线、最新进度、阻塞、证据缺口和下一责任人；同名时只列可见候选并等待选择。TL 工作台用同一任务号核对。
+
+实现按身份读取、跨宿主恢复、待办和审批入口，支持工作台到明细回查。
+
+**验收**　S01、S05、S11，W01–W03、G02；同一人从两个入口看到一致的执行版本、责任人和下一步。用例见 [正式版 A](v2/README.md)、[真实 Agent S](v2/AGENT-ACCEPTANCE.md) 和 [界面基准](v2/UI-ACCEPTANCE.md)。
+
+**2026-12-20 原型视觉还原**　Codex 接续 main eea4e65 的工作区改动，共用 XT-405 的时间轴组件。正式工作台按 Xteam.html 恢复居中布局、优先处理和交付进度双栏、快捷视图、只读排期预览及全局 Skill 接入。每栏默认显示四项，可展开。保留审核和项目管理入口，不移植原型模拟身份与重置操作。数据与授权继续由服务端决定。
+
+**核验与交接**　[UI-12 至 UI-16](v2/UI-ACCEPTANCE.md#正式应用与原型视觉对照) 记录验收条件。隔离生产构建通过。Chrome 同尺寸对照原型与林青工作台，内容宽、标题、指标卡、双栏起点与 UI-12 一致。本轮 pnpm test 139/139，Chrome 覆盖四种身份及五种宽度，快捷筛选分别命中 2 条阻塞、1 条改期、4 条完成。回退时一并撤回 app/page.tsx、app/layout.tsx 和 app/v2 内本轮界面变化，保留既有统一导航。没有后端、数据库或 Skill 命令迁移。真人视觉签收、实机触摸和跨 Agent 验收仍待进行。
+
+**2026-12-20 集成记录**　Codex 接续 main eea4e65 工作区既有改动。在原有隔离测试和接口上接入默认工作台、身份待办、指标下钻、搜索和任务深链。用同一人的 workbench、resume T-编号、Web 详情核对执行版本、阻塞及下一步。同名只给可见候选。浏览器抽查 TL、开发者和审核者入口，未用真实登录凭据。下一步按 S05 在两个实际宿主中交接同一任务并保留脱敏回执。
+
+**共享验证记录（XT-403 至 XT-405）**　pnpm test 139/139，pnpm build 通过。确认 3100 空闲后，隔离执行 python3 tests/cli-smoke.py 和 python3 tests/xteam-skill-contract.py 均通过。Playwright 使用隔离生产构建、合成身份和本机回环，验证范围见各项。没有执行真实宿主联调、性能预算、人工签收或发布。
+
+## XT-404
+
+**需求派发、版本与整体验收**　依赖 XT-402、XT-403。以 TL “先别派 → 预览三项 → 确认派发”为入口。预览后换负责人或修改基线，再确认旧预览，验证没有误派。逐项核对需求池与开发者收到的编号和版本。
+
+交付项映射、派发预览、变更影响、交付证据与需求收口同步支持 Skill 和 Web。
+
+**验收**　A01、A02、A07–A09，S01–S03、S08–S10，R01–R04、D01–D04；完成任务不自动声明上线。用例见 [正式版 A](v2/README.md)、[真实 Agent S](v2/AGENT-ACCEPTANCE.md) 和 [界面基准](v2/UI-ACCEPTANCE.md)。
+
+**2026-12-20 集成记录**　Codex 接续 main eea4e65 工作区既有改动。新增批量预览与摘要复核、需求范围签收及依赖摘要。对照 [接口](ARCHITECTURE.md#协作接口增量) 和 [ADR-008](adr/README.md#adr-008-需求整体验收与跨人依赖)。tests/xt404-delivery.test.mjs 覆盖预览过期、重复确认、单项双记录、多项回滚和旧范围拒绝、跨人隔离、版本沿用与调期。CLI 冒烟从预览到单项合并验收。下一步由 TL 验证三项派发、换人重预览、打回重提、单独签字。撤回项不会自动移出范围，尚无单独移出流程。
+
+## XT-405
+
+**连续排期与任务视图**　可先验证滚动与窄屏。接入 XT-403 查询与 XT-402 审批后，分别从时间轴和 Skill 发起同样的改期，核对待批、批准和取消后的日期。仅按需求分组依赖 XT-404。
+
+统一看板、列表和时间轴筛选；拖动与 Skill 调期走相同权限及审批。
+
+**验收**　A10、T01–T05、B01–B03、G01、G03；新旧日期、未排期、周末、跨月与窄屏均可核对，正式版不能只覆盖演示窗口。用例见 [正式版 A](v2/README.md)、[真实 Agent S](v2/AGENT-ACCEPTANCE.md) 和 [界面基准](v2/UI-ACCEPTANCE.md)。
+
+**2026-12-20 统一导航修订**　Codex 接续 main eea4e65 工作区，对应 XT-403、XT-405。七个页面共用 ResponsiveShell，统一标题、筛选、弹窗与列表。折叠偏好仅写本地 xteam.sidebar.collapsed。手机采用原生抽屉，收件箱仍为弹窗。原顶部的管理操作移入更多菜单。统一搜索沿用可见任务与需求范围，未改服务端、Skill 协议或数据库。回退时一并还原本次 page.tsx、ResponsiveShell、WorkbenchView 和 v2-tokens.css 的界面差异，保留原工作区其他改动。
+
+**验证与下一步**　隔离 pnpm build、pnpm test 139/139、git diff --check 通过。Chrome 使用同一套本地合成数据，四身份、五种宽度下逐页走查。桌面八项文字左缘均为 49px，折叠刷新与手机切回桌面保留偏好。验证搜索 T-2 的角色差异、TL 打开 R-1、连续八轮搜索与 Esc、Agent 接入及展示模式。按 [UI-01 到 UI-11](v2/UI-ACCEPTANCE.md#正式应用统一导航验收) 等待用户体验签收。真实 Agent、触屏实机、其他浏览器和发布未验。
+
+**2026-12-20 集成记录**　Codex 接续 main eea4e65 工作区既有改动。在独立模块基础上接入任务数据、共享筛选、TL 直接调整与开发者申请。保留经典日程。Playwright 在 1440px 切换工作台、时间轴与看板，时间轴横向滚动 640px，TL 从详情将截止日从 2027-01-05 改至 01-06 后 API 回读一致。390、768px 开发者工作台、排期和详情未见整页横向溢出，1280px 抽查审核入口。下一步人工验证拖动取消、触屏、键盘和两端同时审批，按 T01–T05 记录。
+
+- 2026-12-20　负责人：Antigravity　基线 main eea4e65　**并行线 B 基础模块先行落地（零侵入 `app/page.tsx`）**：新增独立目录 `app/v2/`，拆分交付 2.0 视觉规范 `app/v2/v2-tokens.css`（`.xt2-*` 命名空间，覆盖色彩/字号/4px 间距/768px 与 1200px 断点/底部导航/减弱动态效果）、纯函数时间轴计算引擎 `app/v2/timeline-model.ts`（连续跨周跨年日期、周末展示与折叠计数、日/周/月列宽缩放保位、今天 1/3 视口定位、未排期分流、按成员/项目/需求分组、不重叠泳道排布、拖动改期预览与取消零副作用、倒挂日期冲突拦截）、交互组件 `app/v2/TimelineView.tsx`（固定成员列、空白拖拽浏览、键盘 `←/→` 等价改期预览、窄屏日期列表切换、未排期抽屉）及响应式工作区壳层 `app/v2/ResponsiveShell.tsx`；新增 `tests/v2-timeline.test.mjs` 覆盖 T01–T05、A10、G03 核心逻辑。未验收项：待 XT-402/XT-403 契约确认后接入真实工作台路由与改期写入接口，并执行浏览器桌面/窄屏真机走查。

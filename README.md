@@ -2,6 +2,10 @@
 
 面向使用不同 AI 开发工具的小团队，验证从需求派发到交付验收的最短路径。任务归人，Agent 代表本人操作。TL 管目标、责任人、期限和验收，开发者掌握工程方案与实现方式。
 
+**接手 2.0**　先看 [当前工作与依赖](docs/TODO.md)，再按 [XT-403 至 XT-405 的集成记录](docs/TASKS.md#xt-403) 复核跨端协作。核心目标是 TL 和开发者各用自己的 Agent 完成派发、领取、同步、提交与验收，Web 能核对同一份结果。现行包版本为 0.1.0，2.0 已接入工作台、派发预览、需求签收和连续时间轴，待真实 Agent 与 TL 验收。十轮记录描述迭代历史，不代表已发布 1.x 或全部验收通过。
+
+[2.0 产品设计](docs/v2/README.md) · [Skill 协作与真实 Agent 验收](docs/v2/AGENT-ACCEPTANCE.md) · [五页原型验收](docs/v2/UI-ACCEPTANCE.md)（规划中，现行命令不变）
+
 [产品需求与长期路线](docs/PRD.md) · [技术设计与 API](docs/ARCHITECTURE.md) · [待开发](docs/TODO.md) · [已完成与验证](docs/DONE.md) · [共享 Skill](skills/xteam/SKILL.md)
 
 [开发入口](AGENTS.md) · [任务详情](docs/TASKS.md) · [技术决策](docs/adr/README.md) · [试点验收](docs/PILOT.md)
@@ -132,7 +136,7 @@ curl -X POST http://127.0.0.1:3100/api/batches \
 
 ### 结构化进度
 
-进度上报扩展为结构化记录（XT-204）：开发者 POST /{id}/progress（开发中）除 note 外可选提供 done（已完成）、next（下一步）、blocked（阻塞说明，省略即为未阻塞）、eta（预期日期，YYYY-MM-DD）与 risk（风险），可选 submission 关联某轮提交（如打回后关联被驳回轮次）。note 仍可单独使用，兼容旧客户端与 Skill；每条上报至少提供一项内容。每条上报落 progress_reports 表只追加不改写，GET /{id} 返回 progress_reports 完整历史、latest_progress 最新一条与 progress_updated 未更新标记：「未更新」指无任何进度记录，或最近一条早于 3 天前（按中国时间 UTC+8 的日期计算；天数配置留作扩展点，供 TL 日报使用）。解除阻塞是重新上报一条 blocked 为空的记录，历史记录不删除。progress 不接受 days/due/status 字段：携带即返回 400 并提示调整工期走 schedule 接口、推进状态走对应动作接口，任务工期与主状态只能经工期审批与既有动作流转修改。
+进度上报扩展为结构化记录（XT-204）：开发者 POST /{id}/progress（开发中）除 note 外可选提供 done（已完成）、next（下一步）、blocked（阻塞说明，省略时保留开放阻塞）、eta（预期日期，YYYY-MM-DD）与 risk（风险），可选 submission 关联某轮提交（如打回后关联被驳回轮次）。note 仍可单独使用，兼容旧客户端与 Skill；每条上报至少提供一项内容。每条上报落 progress_reports 表只追加不改写，GET /{id} 返回 progress_reports 完整历史、latest_progress 最新一条与 progress_updated 未更新标记：「未更新」指无任何进度记录，或最近一条早于 3 天前（按中国时间 UTC+8 的日期计算；天数配置留作扩展点，供 TL 日报使用）。解除阻塞需显式传 unblock=true（CLI 使用 --unblock），以 active_blocked 回读为准，历史记录不删除。progress 不接受 days/due/status 字段：携带即返回 400 并提示调整工期走 schedule 接口、推进状态走对应动作接口，任务工期与主状态分别经工期审批或 TL 直接调期、既有状态动作修改。
 
 ### 技术方案评审
 

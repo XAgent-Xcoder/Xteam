@@ -50,6 +50,9 @@ def build_parser():
                  'withdraw', 'claim', 'progress', 'submit', 'pass', 'fail',
                  'accept', 'reject'):
         cmd = commands.add_parser(name)
+        if name == 'list':
+            cmd.add_argument('--summary', action='store_true',
+                             help='返回轻量任务摘要（省略全量 history/progress_reports/submissions，降低 Token 消耗）')
         if name not in ('list', 'draft', 'create'):
             cmd.add_argument('id', type=int)
         if name in ('withdraw', 'claim', 'progress', 'submit', 'pass', 'fail',
@@ -62,11 +65,15 @@ def build_parser():
                              help='自由备注；未提供时须带至少一项结构化参数')
             cmd.add_argument('--done', help='已完成事项')
             cmd.add_argument('--next', help='下一步计划')
-            cmd.add_argument('--blocked', help='阻塞说明')
+            cmd.add_argument('--blocked', help='阻塞说明（开启或更新当前开放阻塞）')
+            cmd.add_argument('--unblock', action='store_true',
+                             help='显式解除当前开放中的阻塞；省略 --blocked 与 --unblock 时保留已有阻塞')
             cmd.add_argument('--eta', help='预期完成日期，格式 YYYY-MM-DD')
             cmd.add_argument('--risk', help='风险说明')
         elif name in ('withdraw', 'claim', 'submit', 'pass', 'fail', 'accept', 'reject'):
             cmd.add_argument('note')
+        if name == 'accept':
+            cmd.add_argument('--complete-requirement', type=int, help='单项合并验收，传执行需求版本')
         if name == 'submit':
             cmd.add_argument('--revision', required=True)
             cmd.add_argument('--tests', required=True)
@@ -74,6 +81,14 @@ def build_parser():
         if name in ('pass', 'fail', 'accept', 'reject'):
             cmd.add_argument('--submission', type=int,
                              help='审核对象提交编号，缺省取最新一轮')
+
+    # XT-403：按身份读取工作台/我的工作/待我审核，以及跨宿主恢复任务
+    commands.add_parser('workbench',
+                        help='按本人身份读取工作台摘要（指标、我的工作、待审批/阻塞优先事项与交付中需求）')
+    resume_cmd = commands.add_parser('resume',
+                                     help='跨宿主恢复任务上下文（唯一匹配返回冻结基线/阻塞/打回缺口/下一步；多候选先区分）')
+    resume_cmd.add_argument('query', nargs='?', default='',
+                            help='任务编号（如 12 或 T-12）或标题/项目关键词；缺省查找本人当前进行中任务')
 
     # 草稿：不带子命令时仍列本人未派发草稿（旧用法）；edit/delete 对应
     # POST /api/drafts/{id} 与 DELETE /api/drafts/{id}，仅作者、仅未派发草稿
@@ -95,8 +110,20 @@ def build_parser():
     revoke = sub.add_parser('revoke', help='撤销令牌，撤销立即生效')
     revoke.add_argument('id', type=int)
 
+    dep = commands.add_parser('depend', help='TL 设置前置任务')
+    dep.add_argument('id', type=int)
+    dep.add_argument('version', type=int)
+    dep.add_argument('upstream', type=int)
     requirements = commands.add_parser('requirements', help='需求创建、版本与发布')
     sub = requirements.add_subparsers(dest='sub', required=True)
+    show = sub.add_parser('get', help='读取执行范围和验收记录')
+    show.add_argument('id', type=int)
+    complete = sub.add_parser('complete', help='TL 整体验收')
+    complete.add_argument('id', type=int)
+    complete.add_argument('version', type=int)
+    complete.add_argument('scope', help='从需求详情读取的 delivery.scope')
+    complete.add_argument('note')
+    complete.add_argument('--accept-baselines', action='store_true', help='已核对并确认沿用不同执行版本')
     sub.add_parser('create', help='记录需求，stdin JSON 至少 goal')
     version = sub.add_parser('version', help='编辑当前版本生成新版本，旧版本只读保留')
     version.add_argument('id', type=int)
@@ -116,6 +143,9 @@ def build_parser():
     sub = batches.add_subparsers(dest='sub', required=True)
     create = sub.add_parser('create',
                             help='批量建单，stdin JSON 含 items 数组（1–100 项，每项可含 deliverable）')
+    create.add_argument('--preview', help='已确认预览的摘要，须与原批次键配套')
+    preview = sub.add_parser('preview', help='解析负责人、基线和验收内容，不写入')
+    preview.add_argument('--batch-key')
     create.add_argument('--batch-key',
                         help='批量幂等键，语义等同请求幂等键 request_key；'
                              '缺省自动生成并打印，重试必须复用同一键')
@@ -127,25 +157,30 @@ def build_parser():
     # 仅 TL 审批通过才写回 days/due 并 version+1；字段名与服务端 schema 一致
     schedule = commands.add_parser('schedule', help='工期申请：申请、审批、驳回、撤回与查看')
     sub = schedule.add_subparsers(dest='sub', required=True)
-    apply_cmd = sub.add_parser('apply', help='任务负责人提交工期调整申请，--days 与 --due 至少一项')
-    apply_cmd.add_argument('id', type=int)
-    apply_cmd.add_argument('version', type=int)
-    apply_cmd.add_argument('reason')
-    apply_cmd.add_argument('--days', type=int, help='新估时天数，上限由服务端校验')
-    apply_cmd.add_argument('--due', help='新截止日，格式 YYYY-MM-DD')
-    for name, text in (('approve', 'TL 审批通过，写回 days/due 且 version+1'),
-                       ('reject', 'TL 驳回，保留原日期')):
+    for name, help_text in [('apply', '负责人申请改期'), ('direct', 'TL 直接调整排期')]:
+        apply_cmd = sub.add_parser(name, help=help_text)
+        apply_cmd.add_argument('id', type=int)
+        apply_cmd.add_argument('version', type=int)
+        apply_cmd.add_argument('reason')
+        apply_cmd.add_argument('--days', type=int, help='新估时天数，上限由服务端校验')
+        apply_cmd.add_argument('--due', help='新截止日，格式 YYYY-MM-DD')
+    for name, text in (('approve', 'TL 审批通过，须指定 --request 申请编号，写回 days/due 且 version+1'),
+                       ('reject', 'TL 驳回指定 --request 申请，保留原日期')):
         cmd = sub.add_parser(name, help=text)
         cmd.add_argument('id', type=int)
         cmd.add_argument('version', type=int)
         cmd.add_argument('note', nargs='?', default=None)
+        cmd.add_argument('--request', type=int, required=True,
+                         help='要审批的工期申请编号（必填，防止误批撤回重提后的新申请）')
     cancel = sub.add_parser('cancel', help='申请人撤回待审批的申请')
     cancel.add_argument('id', type=int)
     cancel.add_argument('version', type=int)
+    cancel.add_argument('--request', type=int,
+                        help='要撤回的工期申请编号（可选）')
     listing = sub.add_parser('list', help='查看任务的工期申请记录（含前后值快照）')
     listing.add_argument('id', type=int)
 
-    # 技术方案评审（XT-205）：提交、批准与退回都只改方案状态，任务 version 不变
+    # 技术方案评审（XT-205 + XT-402）：提交、批准与退回都只改方案状态，任务 version 不变；评审须绑定 --request 方案编号
     design = commands.add_parser('design', help='技术方案评审：提交、批准、退回与查看')
     sub = design.add_subparsers(dest='sub', required=True)
     submit_cmd = sub.add_parser('submit', help='任务负责人在开发中提交技术方案')
@@ -155,12 +190,14 @@ def build_parser():
     submit_cmd.add_argument('--requirement-version', type=int,
                             help='关联需求版本，缺省取任务快照引用的版本')
     submit_cmd.add_argument('--attachment', help='附件引用')
-    for name, text in (('approve', 'TL 批准方案，只改方案状态'),
-                       ('reject', 'TL 退回方案，任务保持开发中')):
+    for name, text in (('approve', 'TL 批准指定 --request 方案，只改方案状态'),
+                       ('reject', 'TL 退回指定 --request 方案，任务保持开发中')):
         cmd = sub.add_parser(name, help=text)
         cmd.add_argument('id', type=int)
         cmd.add_argument('version', type=int)
         cmd.add_argument('note', nargs='?', default=None)
+        cmd.add_argument('--request', type=int, required=True,
+                         help='要评审的技术方案编号（必填，防止误批重提后的新方案）')
     listing = sub.add_parser('list', help='查看任务的技术方案记录（含 stale 过期标记）')
     listing.add_argument('id', type=int)
 
@@ -203,15 +240,19 @@ def build_parser():
     tr_apply.add_argument('version', type=int)
     tr_apply.add_argument('to_assignee', help='目标开发成员 ID')
     tr_apply.add_argument('reason', help='转接原因')
-    for name, text in (('approve', 'TL/admin 批准转接申请并变更任务执行人'),
-                       ('reject', 'TL/admin 驳回转接申请')):
+    for name, text in (('approve', 'TL/admin 批准指定 --request 转接申请并变更任务执行人'),
+                       ('reject', 'TL/admin 驳回指定 --request 转接申请')):
         cmd = sub.add_parser(name, help=text)
         cmd.add_argument('id', type=int)
         cmd.add_argument('version', type=int)
         cmd.add_argument('note', nargs='?', default=None)
+        cmd.add_argument('--request', type=int, required=True,
+                         help='要审批的转接申请编号（必填，防止误批替换后的新申请）')
     tr_cancel = sub.add_parser('cancel', help='申请人撤回待审批的转接申请')
     tr_cancel.add_argument('id', type=int)
     tr_cancel.add_argument('version', type=int)
+    tr_cancel.add_argument('--request', type=int,
+                           help='要撤回的转接申请编号（可选）')
     tr_list = sub.add_parser('list', help='查看任务的转接申请记录')
     tr_list.add_argument('id', type=int)
 
@@ -364,7 +405,13 @@ def main(argv=None):
 
     action = args.action
     if action == 'list':
-        emit(call('GET', '/api/tasks'))
+        emit(call('GET', '/api/tasks/summary' if args.summary else '/api/tasks'))
+    elif action == 'workbench':
+        emit(call('GET', '/api/workbench'))
+    elif action == 'resume':
+        q = (args.query or '').strip()
+        path = '/api/tasks/resume/' + urllib.parse.quote(q, safe='') if q else '/api/tasks/resume'
+        emit(call('GET', path))
     elif action == 'drafts':
         if args.draft_action is None:
             emit(call('GET', '/api/drafts'))
@@ -403,12 +450,16 @@ def main(argv=None):
         ident = str(check_id(args.id))
         body = dict(version=args.version)
         if action == 'progress':
-            # 结构化进度（XT-204）：只携带实际提供的字段，未提供的结构化字段
-            # 保持缺席（服务端落 null）；仅 note 用法与旧客户端完全一致
+            # 结构化进度（XT-204 + XT-402 S06）：只携带实际提供的字段；
+            # 未传 --blocked 与 --unblock 时保留任务当前开放阻塞，传 --unblock 显式解除
+            if args.blocked is not None and args.unblock:
+                parser.error('不能同时提供 --blocked 与 --unblock')
             for key in ('note', 'done', 'next', 'blocked', 'eta', 'risk'):
                 value = getattr(args, key)
                 if value is not None:
                     body[key] = value
+            if args.unblock:
+                body['unblock'] = True
         else:
             body['note'] = args.note
         emit(write('POST', f'/api/tasks/{ident}/{action}',
@@ -427,6 +478,8 @@ def main(argv=None):
         # 本客户端不猜测调用者身份，也没有角色参数；无权时服务端直接 403
         ident = str(check_id(args.id))
         body = dict(version=args.version, note=args.note)
+        if action == 'accept' and args.complete_requirement is not None:
+            body['complete_requirement'] = args.complete_requirement
         if args.submission is not None:
             if args.submission < 1:
                 parser.error('提交编号必须为正整数')
@@ -442,13 +495,17 @@ def main(argv=None):
                 raise SystemExit('服务端未返回 schedule_requests，请确认服务端已支持工期申请')
             emit({'id': row.get('id'), 'version': row.get('version'),
                   'schedule_requests': row['schedule_requests']})
-        elif args.sub == 'apply':
+        elif args.sub in ('apply', 'direct'):
             if args.days is None and args.due is None:
                 parser.error('请至少提供 --days 新估时或 --due 新截止日之一')
             body = dict(version=args.version, reason=args.reason)
             for key in ('days', 'due'):
                 if getattr(args, key) is not None:
                     body[key] = getattr(args, key)
+            if args.sub == 'direct':
+                emit(write('POST', view_path + '/schedule/direct', body, view_path,
+                           {'expected_version': args.version + 1}))
+                return
             # 申请不改任务：version 不变，不能靠 version 判断是否已生效
             emit(write('POST', view_path + '/schedule', body, view_path,
                        {'hint': '请求超时或连接中断；申请可能已创建（任务 version 不变）。'
@@ -456,20 +513,26 @@ def main(argv=None):
                                 '已存在则勿重复提交（重复提交返回 409）'}))
         else:
             body = dict(version=args.version)
+            req_id = getattr(args, 'request', None)
+            if req_id is not None:
+                if req_id < 1:
+                    parser.error('申请编号 --request 必须为正整数')
+                body['request'] = req_id
             if getattr(args, 'note', None) is not None:
                 body['note'] = args.note
+            req_hint = f'id={req_id} ' if req_id is not None else ''
             if args.sub == 'approve':
                 extra = {'expected_version': args.version + 1,
                          'hint': '请求超时或连接中断；审批可能已生效。请核对回读 version 是否为 '
-                                 'expected_version 且 schedule_requests 中该申请 status=approved'
+                                 f'expected_version 且 schedule_requests 中 {req_hint}该申请 status=approved'
                                  '（history 含 kind=schedule）；已生效则勿重复审批'}
             elif args.sub == 'reject':
                 extra = {'hint': '请求超时或连接中断；驳回可能已生效（任务 version 不变）。'
-                                 '请核对回读 schedule_requests 中该申请 status 是否为 rejected'
+                                 f'请核对回读 schedule_requests 中 {req_hint}该申请 status 是否为 rejected'
                                  '（history 含 kind=schedule_reject）；已生效则勿重复操作'}
             else:
                 extra = {'hint': '请求超时或连接中断；撤回可能已生效（任务 version 不变）。'
-                                 '请核对回读 schedule_requests 中该申请 status 是否为 cancelled'
+                                 f'请核对回读 schedule_requests 中 {req_hint}该申请 status 是否为 cancelled'
                                  '（history 含 kind=schedule_cancel）；已撤回则勿重复操作'}
             emit(write('POST', view_path + '/schedule/' + args.sub, body, view_path, extra))
     elif action == 'design':
@@ -492,12 +555,14 @@ def main(argv=None):
                                 '请核对回读 design_reviews 中是否已有本人 pending 方案，'
                                 '已存在则勿重复提交（重复提交返回 409）'}))
         else:
-            body = dict(version=args.version)
+            if args.request < 1:
+                parser.error('方案编号 --request 必须为正整数')
+            body = dict(version=args.version, request=args.request)
             if args.note is not None:
                 body['note'] = args.note
             emit(write('POST', view_path + '/design/' + args.sub, body, view_path,
                        {'hint': '请求超时或连接中断；评审可能已生效（任务 version 不变）。'
-                                '请核对回读 design_reviews 中该方案 status 是否为 '
+                                f'请核对回读 design_reviews 中 id={args.request} 的 status 是否为 '
                                 + ('approved' if args.sub == 'approve' else 'rejected')
                                 + '（history 含 kind=design_' + args.sub + '）；'
                                 '已生效则勿重复评审'}))
@@ -535,8 +600,21 @@ def main(argv=None):
             emit(write('POST', '/api/tokens/revoke', {'id': check_id(args.id)},
                        '/api/tokens',
                        {'hint': '请核对回读列表中目标令牌是否已变为撤销/失效状态'}))
+    elif action == 'depend':
+        path = f'/api/tasks/{check_id(args.id)}'
+        emit(write('POST', path + '/dependencies',
+                   dict(version=args.version, upstream=check_id(args.upstream)), path,
+                   {'hint': '请核对任务依赖'}))
     elif action == 'requirements':
-        if args.sub == 'create':
+        if args.sub == 'get':
+            emit(call('GET', f'/api/requirements/{check_id(args.id)}'))
+        elif args.sub == 'complete':
+            path = f'/api/requirements/{check_id(args.id)}'
+            emit(write('POST', path + '/complete',
+                       dict(version=args.version, scope=args.scope, note=args.note,
+                            accept_baselines=args.accept_baselines), path,
+                       {'hint': '请核对 acceptance_record，勿重复签字'}))
+        elif args.sub == 'create':
             emit(write('POST', '/api/requirements', stdin_object(),
                        '/api/requirements',
                        {'hint': '需求创建无幂等键，请比对回读列表确认是否已创建，'
@@ -590,6 +668,12 @@ def main(argv=None):
             parser.error('请在 stdin JSON 提供 items 数组')
         if not 1 <= len(items) <= 100:
             parser.error('items 需为 1–100 项')
+        if args.sub == 'preview':
+            key = args.batch_key or body.get('batch_key') or uuid.uuid4().hex
+            emit(call('POST', '/api/batches/preview', {'items': items, 'batch_key': key}))
+            return
+        if args.preview:
+            body['preview'] = args.preview
         # batch_key 与 request_key 语义等同（批量沿用 batch_key）。两个参数
         # 同时给出且不一致时明确报错，避免把不同批次误当重试；仅正文含键
         # 时保持旧优先级（正文 batch_key 优先于正文 request_key）。
@@ -688,10 +772,16 @@ def main(argv=None):
                                 '开发发起可能已落 pending 申请，请先回读确认再决定是否重试'}))
         else:
             body = dict(version=args.version)
+            req_id = getattr(args, 'request', None)
+            if req_id is not None:
+                if req_id < 1:
+                    parser.error('转接申请编号 --request 必须为正整数')
+                body['request'] = req_id
             if getattr(args, 'note', None) is not None:
                 body['note'] = args.note
+            req_hint = f'（id={req_id}）' if req_id is not None else ''
             emit(write('POST', f'{view_path}/transfer/{args.sub}', body, view_path,
-                       {'hint': '请求超时或连接中断；请回读 transfer_requests 与任务 assignee/version 确认状态'}))
+                       {'hint': f'请求超时或连接中断；请回读 transfer_requests{req_hint} 与任务 assignee/version 确认状态'}))
     elif action == 'channels':
         if args.sub == 'list':
             emit(call('GET', '/api/channels'))

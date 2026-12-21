@@ -57,16 +57,24 @@ with tempfile.TemporaryDirectory() as directory:
         applied = cli('chen', 'schedule', 'apply', str(direct['id']),
                       str(progress['version']), '联调环境排队', '--days', '3')
         assert applied['version'] == progress['version']
+        sch_req_id = str(applied['schedule_requests'][-1]['id'])
         assert applied['schedule_requests'][-1]['status'] == 'pending'
         approved = cli('tl', 'schedule', 'approve', str(direct['id']),
-                       str(applied['version']), '同意延期')
+                       str(applied['version']), '同意延期', '--request', sch_req_id)
         assert (approved['spec']['days'], approved['version']) == (3, applied['version'] + 1)
         assert approved['schedule_requests'][-1]['status'] == 'approved'
         assert cli('chen', 'schedule', 'list', str(direct['id']))['version'] == approved['version']
-        # 技术方案（XT-205）：提交与批准只改方案状态，任务版本不变
+        # 普通进度上报不清除已有开放阻塞，传 --unblock 后才显式解除（XT-402 S06）
+        kept = cli('chen', 'progress', str(direct['id']), str(approved['version']), '--next', '继续联调')
+        assert kept['active_blocked']['blocked'] == '等待测试账号'
+        cleared = cli('chen', 'progress', str(direct['id']), str(kept['version']), '账号已就绪', '--unblock')
+        assert cleared['active_blocked'] is None
+        # 技术方案（XT-205 + XT-402）：提交与批准只改方案状态，任务版本不变，评审绑定 --request
         design = cli('chen', 'design', 'submit', str(direct['id']),
-                     str(approved['version']), '方案：复用登录态')
-        reviewed = cli('tl', 'design', 'approve', str(direct['id']), str(design['version']))
+                     str(cleared['version']), '方案：复用登录态')
+        des_req_id = str(design['design_reviews'][-1]['id'])
+        reviewed = cli('tl', 'design', 'approve', str(direct['id']),
+                       str(design['version']), '--request', des_req_id)
         assert (reviewed['design_reviews'][-1]['status'],
                 reviewed['version']) == ('approved', design['version'])
         # TL 日报（XT-305）：指定日期与时区，服务端原样回显
@@ -76,6 +84,25 @@ with tempfile.TemporaryDirectory() as directory:
         assert withdrawn['status'] == 4 and withdrawn['version'] == 1
         assert cli('lin', 'list')['tasks'] == []
         assert cli('lin', 'get', str(task['id']))['history'][-1]['kind'] == 'withdraw'
+        req = cli('tl', 'requirements', 'create', body=dict(spec, goal='独立验收'))
+        rid = str(req['id'])
+        batch = {'items': [dict(requirement=req['id'], project='移动端',
+                                deliverable='独立验收', assignee='lin')]}
+        preview = cli('tl', 'batches', 'preview', body=batch)
+        assert not cli('tl', 'requirements', 'get', rid)['delivery']['items']
+        cli('tl', 'batches', 'create', '--batch-key', preview['batch_key'],
+            '--preview', preview['preview'], body=batch)
+        tid = str(cli('tl', 'requirements', 'get', rid)['delivery']['items'][0]['id'])
+        assert cli('lin', 'resume', 'T-' + tid)['status'] == 'matched'
+        assert cli('lin', 'resume', '回跳')['status'] == 'matched'
+        cli('tl', 'schedule', 'direct', tid, '0', '联调', '--due', '2027-01-06')
+        cli('lin', 'claim', tid, '1', '领取')
+        sub = cli('lin', 'submit', tid, '2', '提交', '--revision', 'v1', '--tests', '通过')
+        sid = str(sub['submissions'][0]['id'])
+        passed = cli('tl', 'pass', tid, str(sub['version']), '通过', '--submission', sid)
+        cli('tl', 'accept', tid, str(passed['version']), '任务和需求均通过', '--submission', sid,
+            '--complete-requirement', str(sub['spec']['requirementVersion']))
+        assert cli('tl', 'requirements', 'get', rid)['stage'] == 'completed'
         print('CLI smoke OK')
     finally:
         server.terminate()

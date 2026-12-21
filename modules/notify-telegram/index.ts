@@ -116,9 +116,14 @@ function buildInlineKeyboard(ctx: ChannelSendContext): InlineKeyboard | undefine
     return new InlineKeyboard().text("🚀 领取任务", `tk:claim:${taskId}`);
   }
   if (ctx.event === "transfer_request") {
+    const reqId =
+      typeof (payload as { request?: unknown } | null)?.request === "number"
+        ? ((payload as { request: number }).request)
+        : null;
+    if (!reqId) return undefined;
     return new InlineKeyboard()
-      .text("✅ 批准转接", `tr:approve:${taskId}`)
-      .text("❌ 驳回转接", `tr:reject:${taskId}`);
+      .text("✅ 批准转接", `tr:approve:${taskId}:${reqId}`)
+      .text("❌ 驳回转接", `tr:reject:${taskId}:${reqId}`);
   }
   return undefined;
 }
@@ -314,11 +319,13 @@ async function handleWebhook(
           parts[0] === "tr" &&
           (parts[1] === "approve" || parts[1] === "reject")
         ) {
+          const requestId = parts.length >= 4 ? Number(parts[3]) : undefined;
           feedback = bridge.decideTransfer(
             bound.org,
             bound.member,
             taskId,
             parts[1],
+            requestId,
           ).message;
         } else {
           feedback = "不支持的操作指令";

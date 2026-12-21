@@ -1,4 +1,5 @@
 "use client";
+import { ResponsiveShell, TimelineView, WorkbenchView, type WorkbenchData, type WorkbenchMetricFilter } from "./v2";
 import {
   useEffect,
   useRef,
@@ -113,6 +114,26 @@ type TaskView = {
   progress_reports: ProgressReport[];
   latest_progress: ProgressReport | null;
   progress_updated: boolean;
+  active_blocked?: {
+    report_id: number;
+    blocked: string;
+    reporter: string;
+    eta: string | null;
+    note: string | null;
+    created: string;
+  } | null;
+  archived?: boolean;
+  archived_at?: string | null;
+  archive_reason?: string | null;
+  dependencies?: {satisfied:boolean;coordinator:string}[];
+  next_step?: {actor:string;actor_name:string;summary:string}|null;
+  allowed_actions?: string[];
+  pending_targets?: {
+    submission: number | null;
+    schedule_request: number | null;
+    design_review: number | null;
+    transfer_request: number | null;
+  };
   submissions: Submission[];
   schedule_requests: ScheduleRequest[];
   design_reviews: DesignReview[];
@@ -136,11 +157,27 @@ type Requirement = {
   // 列表接口返回 spec；详情接口只返回 versions，故 spec 可选，消费处需回退到当前版本
   spec?: Partial<Spec>;
   versions?: ReqVersion[];
+  delivery?: {ready:boolean;scope:string;items:{id:number;baseline:number;deliverable:string}[]};
+  acceptance_record?: {actor:string;version:number;note:string} | null;
   source?: { type: string; name?: string | null; questions?: string[]; created?: string } | null;
   tasks?: { id: number; status: string; assignee: string }[];
 };
 type OrgTemplate = { id: string; name: string; spec: Partial<Spec>; created: string };
 type Attachment = { id: string; name: string; size: number; author: string; created: string };
+    type BatchRow = {
+      reqId: string;
+      version?: number;
+      title: string;
+      deliverable: string;
+      project: string;
+      assignee: string;
+      priority: string;
+      difficulty: string;
+      days: string;
+      due: string;
+      goal: string;
+      acceptance: string;
+    };
 type BatchItem = {
   deliverable?: string;
   title?: string;
@@ -188,10 +225,11 @@ type DailyReport = {
     latest_progress: { reporter: string; created: string; note: string | null; blocked: string | null } | null;
   })[];
   pending: {
-    counts: { submissions: number; schedule_requests: number; design_reviews: number };
+    counts: { submissions: number; schedule_requests: number; design_reviews: number; transfer_requests?: number };
     submissions: ReportRow[];
     schedule_requests: ReportRow[];
     design_reviews: ReportRow[];
+    transfer_requests?: ReportRow[];
   };
   delivery?: { requested: boolean; queued: boolean; deduped: boolean; recipient: string; report_key: string };
 };
@@ -312,6 +350,7 @@ type Dialog =
   | { kind: "reqpublish"; req: Requirement }
   | { kind: "standardize" }
   | { kind: "templates"; pick?: boolean }
+  | { kind: "batchPreview"; items:BatchItem[]; batch_key:string;preview:string; resolved:(Omit<BatchItem,"requirement"> & {project_name:string;requirement?:{id:number;version:number}})[] }
   | { kind: "batch"; reqs?: Requirement[] }
   | { kind: "settings" }
   | { kind: "channels" }
@@ -322,16 +361,15 @@ type Dialog =
   | { kind: "projectedit"; p: ProjectRow }
   | { kind: "projectdelete"; p: ProjectRow }
   | { kind: "reqdelete"; req: Requirement }
-  | { kind: "transfer"; id: number; action: "apply" | "approve" | "reject" | "cancel" }
-  | { kind: "design"; id: number; action: "submit" | "approve" | "reject" }
-  | { kind: "schedule"; id: number; action: "apply" | "approve" | "reject" | "cancel" }
+  | { kind: "transfer"; id: number; action: "apply" | "approve" | "reject" | "cancel"; request?: number }
+  | { kind: "design"; id: number; action: "submit" | "approve" | "reject"; request?: number }
+  | { kind: "schedule"; id: number; action: "direct" | "apply" | "approve" | "reject" | "cancel"; request?: number }
   | { kind: "agentreview"; id: number; submission: number }
   | Conflict;
 
 const stages = ["待办", "开发中", "验收中", "已完成"];
-const sections = ["日程", "需求", "看板", "审核", "项目"];
-const order = [0, 2, 4, 1, 3];
-const tabIcons = ["cal", "doc", "board", "review", "box"];
+const pageKeys = ["legacy", "requirements", "board", "reviews", "projects", "workbench", "timeline"] as const;
+
 const actLabel: Record<string, string> = {
   withdraw: "撤回任务",
   claim: "领取任务",
@@ -613,7 +651,9 @@ const isReturned = (t: TaskView) =>
   t.status === 1 &&
   ["reject", "fail"].includes(t.history[t.history.length - 1]?.kind);
 const isBlocked = (t: TaskView) =>
-  t.status !== 3 && !!t.latest_progress?.blocked;
+  t.status !== 3 &&
+  !t.archived &&
+  !!(t.active_blocked !== undefined ? t.active_blocked?.blocked : t.latest_progress?.blocked);
 type NextStep = {
   name: string;
   userId?: string;
@@ -848,9 +888,13 @@ export default function Page() {
     [inbox, setInbox] = useState<InboxItem[]>([]),
     [seen, setSeen] = useState(0),
     [toastMsg, setToast] = useState(""),
+    [batchRows, setBatchRows] = useState<BatchRow[]>([]),
     [dialog, setDialog] = useState<Dialog>(),
     [formError, setFormError] = useState(""),
-    [page, setPage] = useState(0),
+    [page, setPage] = useState(5),
+    [bench, setBench] = useState<WorkbenchData | null>(null),
+    [benchError, setBenchError] = useState(""),
+    [metric, setMetric] = useState<WorkbenchMetricFilter>(""),
     [project, setProject] = useState(-1),
     [person, setPerson] = useState(""),
     [priority, setPriority] = useState(-1),
@@ -926,7 +970,7 @@ export default function Page() {
     org = useRef(""),
     dlgRef = useRef<HTMLDialogElement>(null),
     formCache = useRef<Record<string, Record<string, unknown>>>({}),
-    batchKey = useRef(""),
+
     // 直接派发/需求派发的请求幂等键：按操作维度缓存，首次生成、重试复用、成功后清除
     opKeys = useRef<Record<string, string>>({});
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -957,7 +1001,9 @@ export default function Page() {
     setDialog(undefined);
     setFormError("");
     setOwner("");
-    setPage(0);
+    setPage(5);
+    setMetric("");
+    setBench(null);
     setProject(-1);
     setPerson("");
     setPriority(-1);
@@ -969,7 +1015,9 @@ export default function Page() {
   function resetFilters() {
     setDialog(undefined);
     setOwner("");
-    setPage(0);
+    setPage(5);
+    setMetric("");
+    setBench(null);
     setProject(-1);
     setPerson("");
     setPriority(-1);
@@ -1014,16 +1062,20 @@ export default function Page() {
   const rows = (() => {
     let a = visible.filter((t) => project < 0 || projectIndex(t) === project);
     if (person) a = a.filter((t) => t.spec.assignee === person);
-    if (priority >= 0)
-      a = a.filter((t) => priIndex(t.spec.priority) === priority);
+    if (priority >= 0) a = a.filter((t) => priIndex(t.spec.priority) === priority);
+    if (metric === "blocked") a = a.filter(isBlocked);
+    else if (metric === "pending")
+      a = a.filter((t) => t.schedule_requests.some((r) => r.status === "pending"));
+    else if (metric === "todo") a = a.filter((t) => t.allowed_actions?.includes("claim"));
+    else if (metric)
+      a = a.filter((t) => t.status === { in_progress: 1, in_review: 2, done: 3 }[metric]);
     if (page === 3) a = a.filter((t) => t.status === 2);
     if (sort === 1) a = [...a].sort((x, y) => x.spec.due.localeCompare(y.spec.due));
     if (sort === 2)
-      a = [...a].sort(
-        (x, y) => priIndex(x.spec.priority) - priIndex(y.spec.priority),
-      );
+      a = [...a].sort((x, y) => priIndex(x.spec.priority) - priIndex(y.spec.priority));
     return a;
   })();
+
   const todayN = dayNum(isoDay(new Date()));
   const late = (t: TaskView) => t.status !== 3 && endOf(t) < todayN;
   const reviews = visible.filter((t) => t.status === 2).length;
@@ -1039,34 +1091,65 @@ export default function Page() {
       ? dialog.id
       : undefined;
   const task = board?.tasks.find((t) => t.id === selectedId);
-  const canWithdraw = isTl && task?.status === 0 &&
-    task.history.find(h => h.kind === "assign" || h.kind === "batch_assign")?.actor === board?.me.id;
-  const actions = isDev
-    ? [["claim"], ["progress", "submit"], [], []][task?.status ?? 0]
-    : task?.status !== 2
-      ? []
-      : isReview
-        ? task.approved
-          ? []
-          : ["pass", "fail"]
-        : isTl
-          ? task.approved
-            ? ["accept", "reject"]
-            : // TL 是当前最终把关人：未初审时可自行初审（pass/fail）或直接打回（reject），
-            // 初审通过后做最终验收；服务端仍会拒绝验收本人交付
-            ["pass", "fail", "reject"]
-          : [];
-  if (canWithdraw) actions.push("withdraw");
-  const title =
-    page === 0
-      ? devScoped
-        ? "我的日程"
-        : "团队日程"
-      : page === 1
-        ? "需求"
-        : page === 2
-          ? (projects[project]?.name ?? "任务看板")
-          : sections[page];
+  const actions = (task?.allowed_actions ?? []).filter(a =>
+    ["claim","progress","submit","pass","fail","reject","accept","withdraw"].includes(a));
+  function showTasks(filter: WorkbenchMetricFilter) {
+    go(2);
+    setMetric(filter);
+    setBoardMode(1);
+  }
+  const timelineInput = (t: TaskView) => {
+    const a = t.schedule_requests.find((r) => r.status === "pending");
+    return {
+      ...t.spec,
+      id: t.id,
+      version: t.version,
+      status: t.status,
+      approved: t.approved,
+      blockedReason: t.active_blocked?.blocked,
+      pendingSchedule: a
+        ? { requestId: a.id, newDays: a.new_days, newDue: a.new_due, reason: a.reason }
+        : null,
+    };
+  };
+  const workbenchDate = new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    weekday: "long",
+    timeZone: "Asia/Shanghai",
+  })
+    .formatToParts(new Date())
+    .map((part) => (part.type === "weekday" ? "· " + part.value : part.value.trim()))
+    .join(" ");
+
+  const homeTitle = isTl ? "团队工作台" : isReview && !isDev ? "待我审核" : "我的工作";
+  const requirementLinks = isTl
+    ? reqs.map((r) => ({
+        id: r.id,
+        title: r.spec.title || r.spec.goal || "需求 #" + r.id,
+        project: r.spec.project,
+        current: r.current,
+        stage: r.stage,
+        review: r.review,
+      }))
+    : (bench?.active_requirements ?? []).map((r) => ({
+        id: r.id,
+        title: r.title,
+        project: r.project,
+        current: r.current_version,
+        stage: r.stage,
+        review: null,
+      }));
+
+  function openRequirement(id: number) {
+    if (isTl) detailReqOpen(id);
+    else
+      shortlist(
+        "关联的可见任务",
+        visible.filter((t) => t.spec.requirement === id).map((t) => t.id),
+      );
+  }
 
   useEffect(() => {
     const measure = () => setWidth(window.innerWidth);
@@ -1127,11 +1210,19 @@ export default function Page() {
     if (org.current && org.current !== next.me.orgName) resetFilters();
     org.current = next.me.orgName;
     setBoard(next);
+    setBenchError("");
+    setBench(null);
     setLoadError(undefined);
     setOwner((o) => o || (next.projects[0]?.owner ?? ""));
     // 草稿与动态属于辅助信息：失败不阻断看板
     const isTl = next.me.roles.includes("tl");
     await Promise.all([
+      request("/api/workbench", undefined, override)
+        .then(x => {
+          const data = x as WorkbenchData;
+          if (data.me.id === next.me.id && data.me.org === next.me.org) setBench(data);
+          else setBenchError("身份已变化，请刷新");
+        }).catch(e => setBenchError(message(e))),
       isTl
         ? request("/api/drafts")
             .then((d) => setDrafts(d as Draft[]))
@@ -1251,6 +1342,7 @@ export default function Page() {
     );
   }
   function close() {
+    if (/^#(task|req)=/.test(location.hash)) history.replaceState(null,"",location.pathname + location.search);
     if (dialog?.kind === "signupReview" && location.hash.startsWith("#/admission/"))
       history.replaceState(null, "", location.pathname + location.search);
     setDialog(undefined);
@@ -1275,6 +1367,7 @@ export default function Page() {
   }
   function go(n: number, p = -1) {
     setPage(n);
+    setMetric("");
     setProject(p);
     setPerson("");
     setPriority(-1);
@@ -1358,11 +1451,16 @@ export default function Page() {
     if (type === "progress") {
       for (const k of ["done", "blocked", "next", "eta", "risk", "note"])
         if (f[k]?.trim()) data[k] = f[k].trim();
-      // 当前处于阻塞且本次留空：显式上报解除阻塞
-      if (!("blocked" in data) && isBlocked(task)) data.blocked = null;
+      if (f.unblock === "on") {
+        if ("blocked" in data) {
+          setFormError("不能同时填写新阻塞原因与勾选解除阻塞");
+          return;
+        }
+        data.unblock = true;
+      }
       if (Object.keys(data).length === 1) {
         setFormError(
-          "请至少填写一项进度内容（已完成、阻塞、下一步、预计完成、风险或备注）",
+          "请至少填写一项进度内容（已完成、阻塞、解除阻塞、下一步、预计完成、风险或备注）",
         );
         return;
       }
@@ -1391,6 +1489,9 @@ export default function Page() {
       // 服务端 note 必填：未填写时以动作名作为说明
       else data.note = note || actLabel[type];
     }
+    if (["accept","reject","pass","fail"].includes(type) && task.pending_targets?.submission)
+      data.submission = task.pending_targets.submission;
+    if (type==="accept" && f.complete==="on") data.complete_requirement=task.spec.requirementVersion;
     void act(type, data);
   }
   function submitEdit(form: HTMLFormElement | null, d?: Draft, save = false) {
@@ -1422,6 +1523,7 @@ export default function Page() {
           close();
           toast(done);
           setPage(next);
+          setMetric("");
         },
         (er) => {
           // 明确的 4xx（校验/权限/冲突）不应带旧键重试，清除以免“同键不同内容”误报；
@@ -1567,7 +1669,7 @@ export default function Page() {
 
   function submitSchedule(
     e: FormEvent<HTMLFormElement>,
-    d: { id: number; action: "apply" | "approve" | "reject" | "cancel" },
+    d: { id: number; action: "direct" | "apply" | "approve" | "reject" | "cancel"; request?: number },
   ) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
@@ -1577,12 +1679,12 @@ export default function Page() {
     if (d.action === "cancel") {
       void runReq(
         `/api/tasks/${d.id}/schedule/cancel`,
-        { version: task?.version ?? 0, note: "撤回" },
+        { version: task?.version ?? 0, ...(d.request ? { request: d.request } : {}), note: "撤回" },
         "已撤回工期申请",
       );
       return;
     }
-    if (d.action === "apply") {
+    if (d.action === "apply" || d.action === "direct") {
       const days = f.days !== "" ? Number(f.days) : undefined;
       const due = f.due?.trim() || undefined;
       const reason = f.reason?.trim();
@@ -1591,15 +1693,15 @@ export default function Page() {
         return;
       }
       void runReq(
-        `/api/tasks/${d.id}/schedule`,
+        `/api/tasks/${d.id}/schedule${d.action === "direct" ? "/direct" : ""}`,
         { version: task?.version ?? 0, reason, ...(days !== undefined ? { days } : {}), ...(due ? { due } : {}) },
-        "已提交工期申请，等待 TL 审批",
+        d.action === "direct" ? "排期已更新" : "已提交工期申请，等待 TL 审批",
       );
     } else {
       const note = f.note?.trim() || (d.action === "approve" ? "批准" : "驳回");
       void runReq(
         `/api/tasks/${d.id}/schedule/${d.action}`,
-        { version: task?.version ?? 0, note },
+        { version: task?.version ?? 0, ...(d.request ? { request: d.request } : {}), note },
         d.action === "approve" ? "已批准工期申请" : "已驳回工期申请",
       );
     }
@@ -1607,7 +1709,7 @@ export default function Page() {
 
   function submitDesign(
     e: FormEvent<HTMLFormElement>,
-    d: { id: number; action: "submit" | "approve" | "reject" },
+    d: { id: number; action: "submit" | "approve" | "reject"; request?: number },
   ) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
@@ -1629,7 +1731,7 @@ export default function Page() {
       const note = f.note?.trim() || (d.action === "approve" ? "批准" : "退回");
       void runReq(
         `/api/tasks/${d.id}/design/${d.action}`,
-        { version: task?.version ?? 0, note },
+        { version: task?.version ?? 0, ...(d.request ? { request: d.request } : {}), note },
         d.action === "approve" ? "已批准技术方案" : "已退回技术方案",
       );
     }
@@ -1726,18 +1828,14 @@ export default function Page() {
     );
   }
 
-  // 批量派发的实际提交：batch_key 在本次弹窗会话内复用，重试幂等不重复建单
   function submitBatchItems(items: BatchItem[]) {
-    if (!batchKey.current) batchKey.current = `ui-${Date.now()}`;
-    void runReq(
-      "/api/batches",
-      { batch_key: batchKey.current, items },
-      `已批量派发 ${items.length} 项`,
-      () => {
-        batchKey.current = "";
-        go(2);
-      },
-    );
+    const batch_key = crypto.randomUUID();
+    void guarded(async()=>{
+      const data = await request("/api/batches/preview",{items,batch_key}) as {
+        preview:string;items:Extract<Dialog,{kind:"batchPreview"}>["resolved"];
+      };
+      setDialog({kind:"batchPreview",items,batch_key,preview:data.preview,resolved:data.items});
+    },e=>setFormError(message(e)));
   }
 
   function saveChannelBinding(
@@ -1815,13 +1913,17 @@ export default function Page() {
             ...(reason.trim() ? { reason: reason.trim() } : {}),
           },
           "DELETE",
-        )) as { deleted_tasks?: number[]; notified?: string[] };
+        )) as { archived?: boolean; deleted_tasks?: number[]; notified?: string[] };
         setReqDetail(null);
         close();
         const extra = res.notified?.length
           ? `，已通知 ${res.notified.length} 位开发`
           : "";
-        toast(`已删除需求 #${r.id}${extra}`);
+        toast(
+          res.archived
+            ? `已归档需求 #${r.id}（历史任务证据已保留）${extra}`
+            : `已删除需求 #${r.id}${extra}`,
+        );
         await refresh();
       },
       (err) => setFormError(message(err)),
@@ -1832,6 +1934,7 @@ export default function Page() {
     e: FormEvent<HTMLFormElement>,
     task: TaskView,
     action: "apply" | "approve" | "reject" | "cancel",
+    requestId?: number,
   ) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<
@@ -1862,7 +1965,7 @@ export default function Page() {
     };
     void runReq(
       `/api/tasks/${task.id}/transfer/${action}`,
-      { version: task.version, ...(note ? { note } : {}) },
+      { version: task.version, ...(requestId ? { request: requestId } : {}), ...(note ? { note } : {}) },
       labelMap[action],
       () => detail(task.id),
     );
@@ -2200,15 +2303,11 @@ export default function Page() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        if (!dialog) setDialog({ kind: "search" });
-      }
       if (e.key === "Escape" && wall && !dialog) setWall(false);
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [dialog, wall]);
+  }, [dialog, wall, page]);
 
   useEffect(() => {
     const dlg = dlgRef.current;
@@ -2805,7 +2904,9 @@ export default function Page() {
           blocked ? "stop" : overdue ? "risk" : ["cal", "work", "clock", "check"][t.status];
         const hint = n > 1 && !mobile && (blocked || ready || t.status === 2),
           // 多日条显示实际阻塞原因，与设计稿中的副标题一致
-          reason = t.latest_progress?.blocked?.trim();
+          reason =
+            t.active_blocked?.blocked?.trim() ||
+            t.latest_progress?.blocked?.trim();
         const sub = hint
           ? blocked
             ? reason || "已记录阻塞原因"
@@ -2994,28 +3095,26 @@ export default function Page() {
     );
   }
   function RequirementsView() {
+    const publishedAndPending = requirementLinks.filter((r) => r.stage !== "draft");
     return (
       <>
         {isTl && (
           <div className="row when" style={{ marginBottom: 16 }}>
-            <button
-              className="btn"
-              onClick={() => setDialog({ kind: "standardize" })}
-            >
+            <button className="btn" onClick={() => setDialog({ kind: "standardize" })}>
               <Icon name="doc" />
               标准化草稿
             </button>
             <button
               className="btn"
-              onClick={() => setDialog({ kind: "batch", reqs })}
+              onClick={() => {
+                setBatchRows([emptyRow(), emptyRow()]);
+                setDialog({ kind: "batch" });
+              }}
             >
               <Icon name="board" />
               批量派发
             </button>
-            <button
-              className="btn"
-              onClick={() => setDialog({ kind: "templates" })}
-            >
+            <button className="btn" onClick={() => setDialog({ kind: "templates" })}>
               <Icon name="box" />
               组织模板 {templates.length ? `· ${templates.length}` : ""}
             </button>
@@ -3046,19 +3145,15 @@ export default function Page() {
             )}
           </>
         )}
-        <h3 className="section">需求 · {reqs.length}</h3>
-        {reqs.length ? (
+        <h3 className="section">需求 · {publishedAndPending.length}</h3>
+        {publishedAndPending.length ? (
           <div className="list">
-            {reqs.map((r) => {
+            {publishedAndPending.map((r) => {
               return (
-                <button
-                  key={r.id}
-                  className="option"
-                  onClick={() => detailReqOpen(r.id)}
-                >
+                <button key={r.id} className="option" onClick={() => openRequirement(r.id)}>
                   <Icon name="doc" />
                   <span className="txt">
-                    <b>{r.spec.title || `需求 #${r.id}`}</b>
+                    <b>{r.title || `需求 #${r.id}`}</b>
                     <small>
                       {stageName[r.stage ?? "pending"] ?? r.stage} · v{r.current}
                       {r.review === "approved"
@@ -3075,7 +3170,7 @@ export default function Page() {
           </div>
         ) : (
           <div className="empty">
-            暂无需求。可从草稿派发，或点击「标准化草稿」从原文生成。
+            {isTl ? "暂无需求，可从草稿派发或点击「标准化草稿」。" : "暂无关联的活跃需求。"}
           </div>
         )}
         <h3 className="section">已派发任务 · {rows.length}</h3>
@@ -3227,9 +3322,15 @@ export default function Page() {
               <textarea
                 name="blocked"
                 defaultValue={v("blocked")}
-                placeholder="当前阻塞；留空表示未阻塞"
+                placeholder="新增或更新阻塞原因；留空则保留当前阻塞状态"
               />
             </label>
+            {task && isBlocked(task) && (
+              <label className="checkline">
+                <input type="checkbox" name="unblock" value="on" /> 解除当前阻塞（当前：
+                {task.active_blocked?.blocked ?? task.latest_progress?.blocked}）
+              </label>
+            )}
             <label>
               下一步
               <textarea
@@ -3284,6 +3385,10 @@ export default function Page() {
             </label>
           </>
         )}
+        {type==="accept" && task?.spec.requirement && task.spec.requirementVersion &&
+          visible.filter(t=>t.spec.requirement===task.spec.requirement).length===1 &&
+          reqs.some(r=>r.id===task.spec.requirement && r.current===task.spec.requirementVersion) &&
+          <label className="row"><input type="checkbox" name="complete"/>同时确认需求 #{task.spec.requirement} v{task.spec.requirementVersion} 整体验收（分别留档）</label>}
         <label>
           {type === "progress" ? "备注" : "说明"}
           <textarea name="note" defaultValue={v("note")} placeholder={placeholder[type]} />
@@ -3300,6 +3405,17 @@ export default function Page() {
     return (
       <>
         <h2>{t.spec.title}</h2>
+        {t.spec.requirement && <p>执行基线 · R-{t.spec.requirement} v{t.spec.requirementVersion}</p>}
+        {t.dependencies?.map((d,i)=><p key={i}>前置依赖 · {d.satisfied?"已满足":"等待中"} · 协调人 {nameOf(d.coordinator)}</p>)}
+        {isTl && t.status<3 && <form className="row" onSubmit={e=>{
+          e.preventDefault();
+          runReq("/api/tasks/"+t.id+"/dependencies",{version:t.version,upstream:Number(new FormData(e.currentTarget).get("upstream"))},"前置依赖已记录");
+        }}>
+          <select name="upstream" required aria-label="前置任务" defaultValue="">
+            <option value="">选择前置任务</option>
+            {visible.filter(u=>u.id!==t.id).map(u=><option key={u.id} value={u.id}>T-{u.id} {u.spec.title}</option>)}
+          </select><button disabled={busy} className="btn">添加依赖</button>
+        </form>}
         <Tags t={t} />
         <div className="grid props">
           <span>
@@ -3333,9 +3449,9 @@ export default function Page() {
         {t.status !== 3 && ns && (
           <div className="nextact">
             <b>下一个动作</b>
-            {ns.userId && <Avatar user={userOf(ns.userId)} users={users} />}
-            <span className="who">{ns.name}</span>
-            <span>{ns.text}</span>
+            {ns.userId && !t.next_step && <Avatar user={userOf(ns.userId)} users={users} />}
+            <span className="who">{t.next_step?.actor_name ?? ns.name}</span>
+            <span>{t.next_step?.summary ?? ns.text}</span>
             {ns.agent && <AgentTag />}
           </div>
         )}
@@ -3358,13 +3474,13 @@ export default function Page() {
                   label: "批准转接",
                   icon: "check",
                   open: () =>
-                    setDialog({ kind: "transfer", id: t.id, action: "approve" }),
+                    setDialog({ kind: "transfer", id: t.id, action: "approve", request: pendTr.id }),
                 });
                 aux.push({
                   label: "驳回转接",
                   icon: "stop",
                   open: () =>
-                    setDialog({ kind: "transfer", id: t.id, action: "reject" }),
+                    setDialog({ kind: "transfer", id: t.id, action: "reject", request: pendTr.id }),
                 });
               }
             } else if (board && t.spec.assignee === board.me.id) {
@@ -3380,22 +3496,47 @@ export default function Page() {
                   label: "撤回转接",
                   icon: "stop",
                   open: () =>
-                    setDialog({ kind: "transfer", id: t.id, action: "cancel" }),
+                    setDialog({ kind: "transfer", id: t.id, action: "cancel", request: pendTr.id }),
                 });
               }
             }
           }
           if (t.status === 0 || t.status === 1) {
-            if (isDev && board && t.spec.assignee === board.me.id)
+            if (t.allowed_actions?.includes("schedule_direct"))
+              aux.push({
+                label: "直接调整排期",
+                icon: "cal",
+                open: () => setDialog({kind: "schedule", id: t.id, action: "direct"}),
+              });
+            if (t.allowed_actions?.includes("schedule_apply"))
               aux.push({
                 label: "申请调整工期",
                 icon: "cal",
                 open: () =>
                   setDialog({ kind: "schedule", id: t.id, action: "apply" }),
               });
+            if (isTl) {
+              const pendSch = t.schedule_requests.find(
+                (r) => r.status === "pending",
+              );
+              if (pendSch) {
+                aux.push({
+                  label: "批准工期",
+                  icon: "check",
+                  open: () =>
+                    setDialog({ kind: "schedule", id: t.id, action: "approve", request: pendSch.id }),
+                });
+                aux.push({
+                  label: "驳回工期",
+                  icon: "stop",
+                  open: () =>
+                    setDialog({ kind: "schedule", id: t.id, action: "reject", request: pendSch.id }),
+                });
+              }
+            }
           }
           if (t.status === 1) {
-            if (isDev && board && t.spec.assignee === board.me.id)
+            if (t.allowed_actions?.includes("design_submit"))
               aux.push({
                 label: "提交技术方案",
                 icon: "doc",
@@ -3403,38 +3544,21 @@ export default function Page() {
                   setDialog({ kind: "design", id: t.id, action: "submit" }),
               });
             if (isTl) {
-              const pendSch = t.schedule_requests.find(
-                (r) => r.status === "pending",
-              );
               const pendDes = t.design_reviews.find(
                 (d) => d.status === "pending" && (!board || d.author !== board.me.id),
               );
-              if (pendSch) {
-                aux.push({
-                  label: "批准工期",
-                  icon: "check",
-                  open: () =>
-                    setDialog({ kind: "schedule", id: t.id, action: "approve" }),
-                });
-                aux.push({
-                  label: "驳回工期",
-                  icon: "stop",
-                  open: () =>
-                    setDialog({ kind: "schedule", id: t.id, action: "reject" }),
-                });
-              }
               if (pendDes) {
                 aux.push({
                   label: "批准方案",
                   icon: "check",
                   open: () =>
-                    setDialog({ kind: "design", id: t.id, action: "approve" }),
+                    setDialog({ kind: "design", id: t.id, action: "approve", request: pendDes.id }),
                 });
                 aux.push({
                   label: "退回方案",
                   icon: "stop",
                   open: () =>
-                    setDialog({ kind: "design", id: t.id, action: "reject" }),
+                    setDialog({ kind: "design", id: t.id, action: "reject", request: pendDes.id }),
                 });
               }
             }
@@ -3737,26 +3861,7 @@ export default function Page() {
   }
   // 批量派发表单：切换「引用需求编号」时同步刷新该需求的标题/项目/负责人等字段，
 // 避免沿用上一需求的数据导致错派（P1-03）。行内字段可继续手动覆盖
-  function BatchBody({
-    initial,
-  }: {
-    initial?: Requirement;
-  }) {
-    type Row = {
-      reqId: string;
-      version?: number;
-      title: string;
-      deliverable: string;
-      project: string;
-      assignee: string;
-      priority: string;
-      difficulty: string;
-      days: string;
-      due: string;
-      goal: string;
-      acceptance: string;
-    };
-    const emptyRow = (r?: Requirement): Row => {
+    function emptyRow(r?: Requirement): BatchRow {
       const s = r ? reqSpecOf(r) : {};
       return {
         reqId: r ? String(r.id) : "",
@@ -3773,10 +3878,10 @@ export default function Page() {
         acceptance: s.acceptance ?? "",
       };
     };
-    const [rows, setRows] = useState<Row[]>(() =>
-      initial ? [emptyRow(initial), emptyRow(initial)] : [emptyRow(), emptyRow()],
-    );
-    function patch(i: number, p: Partial<Row>) {
+  function batchBody() {
+    const rows = batchRows;
+    const setRows = setBatchRows;
+    function patch(i: number, p: Partial<BatchRow>) {
       setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...p } : r)));
     }
     // 手动修改需求编号后，按编号拉取当前版本快照并回填该行（找不到则只清编号提示）
@@ -3785,7 +3890,8 @@ export default function Page() {
       const id = Number(raw);
       if (!Number.isSafeInteger(id) || id <= 0) return;
       const known = reqs.find((r) => r.id === id);
-      const apply = (r: Requirement) => patch(i, emptyRow(r));
+      const apply = (r: Requirement) => setRows(rs => rs.map((entry, index) =>
+        index === i && entry.reqId === raw ? emptyRow(r) : entry));
       if (known) {
         // 列表项有 spec；若缺则按需拉详情
         if (known.spec) {
@@ -3998,7 +4104,7 @@ export default function Page() {
             disabled={busy}
             onClick={submit}
           >
-            派发 {rows.length} 项 <Icon name="arrow" />
+            预览派发 <Icon name="arrow" />
           </button>
         </div>
       </>
@@ -4007,38 +4113,58 @@ export default function Page() {
   function SearchBody() {
     const [q, setQ] = useState("");
     const query = q.trim().toLowerCase();
+    const id = /^(t-|r-|#)?(\d+)$/.exec(query);
     const list = query
       ? visible.filter((t) =>
-          `#${t.id} ${t.spec.title} ${projectName(t)}`
-            .toLowerCase()
-            .includes(query),
+          id
+            ? id[1] !== "r-" && t.id === Number(id[2])
+            : [t.spec.title, projectName(t), nameOf(t.spec.assignee)]
+                .join(" ")
+                .toLowerCase()
+                .includes(query),
+        )
+      : [];
+    const matches = query
+      ? requirementLinks.filter((r) =>
+          id
+            ? (!id[1] || id[1] === "r-") && r.id === Number(id[2])
+            : [r.title, r.project].join(" ").toLowerCase().includes(query),
         )
       : [];
     return (
       <>
         <input
           data-autofocus
-          placeholder="输入标题、项目名或编号"
+          placeholder="标题、项目、负责人或编号（T-12、R-3）"
           value={q}
           onChange={(e) => setQ(e.target.value)}
-          aria-label="搜索任务"
+          aria-label="搜索任务与需求"
         />
         <div className="results">
-          {list.length ? (
-            list.map((t) => (
-              <button key={t.id} className="option" onClick={() => detail(t.id)}>
-                <span className="id">#{t.id}</span>
-                <span className="txt">{t.spec.title}</span>
-                <small>{projectName(t)}</small>
-              </button>
-            ))
-          ) : (
-            <p className="empty">{query ? "未找到任务" : "输入关键词开始搜索"}</p>
+          {matches.map((r) => (
+            <button key={r.id} className="option" onClick={() => openRequirement(r.id)}>
+              <span className="id">R-{r.id}</span>
+              <span className="txt">{r.title}</span>
+              <small>需求 · v{r.current}</small>
+            </button>
+          ))}
+          {list.map((t) => (
+            <button key={t.id} className="option" onClick={() => detail(t.id)}>
+              <span className="id">T-{t.id}</span>
+              <span className="txt">{t.spec.title}</span>
+              <small>
+                {projectName(t)} · {nameOf(t.spec.assignee)}
+              </small>
+            </button>
+          ))}
+          {!list.length && !matches.length && (
+            <p className="empty">{query ? "未找到可见任务或需求" : "输入关键词开始搜索"}</p>
           )}
         </div>
       </>
     );
   }
+
   function FilterBody() {
     const [p, setP] = useState(person);
     const [pr, setPr] = useState(priority);
@@ -4584,8 +4710,8 @@ export default function Page() {
       }
       case "search":
         return {
-          label: "搜索任务",
-          title: "搜索任务",
+          label: "搜索任务与需求",
+          title: "搜索任务与需求",
           body: <SearchBody />,
         };
       case "inbox":
@@ -4715,13 +4841,9 @@ export default function Page() {
           title: "菜单",
           body: (
             <>
-              {order.map((n) => (
-                <button key={n} className="option" onClick={() => go(n)}>
-                  <Icon name={tabIcons[n]} />
-                  <span className="txt">{sections[n]}</span>
-                  {n === 3 && reviews > 0 && <em className="count">{reviews}</em>}
-                </button>
-              ))}
+              <button className="option" onClick={()=>{close();setWall(true)}}>
+                <Icon name="expand"/><span className="txt">展示模式</span>
+              </button>
               <button className="option" onClick={() => setDialog({ kind: "connect" })}>
                 <Icon name="agent" />
                 <span className="txt">Agent 接入</span>
@@ -4772,7 +4894,7 @@ export default function Page() {
           ),
         };
       case "shortlist": {
-        const list = rows.filter((t) => d.ids.includes(t.id));
+        const list = visible.filter((t) => d.ids.includes(t.id));
         return {
           label: d.title,
           title: d.title,
@@ -4849,7 +4971,15 @@ export default function Page() {
             <>
               <form
                 id="dform"
-                onSubmit={(e) => submitDesign(e, { id: task.id, action: d.action })}
+                onSubmit={(e) =>
+                  submitDesign(e, {
+                    id: task.id,
+                    action: d.action,
+                    request:
+                      d.request ??
+                      task.design_reviews.find((x) => x.status === "pending")?.id,
+                  })
+                }
               >
                 {isSubmit ? (
                   <>
@@ -4920,20 +5050,28 @@ export default function Page() {
       case "schedule": {
         if (!task)
           return { label: "工期", title: "工期", body: <p>任务不可见</p> };
-        const isApply = d.action === "apply";
+        const isApply = d.action === "apply" || d.action === "direct";
         return {
-          label: isApply ? "申请调整工期" : "审批工期申请",
-          title: isApply ? "申请调整工期" : `工期审批 · #${task.id}`,
+          label: d.action === "direct" ? "直接调整排期" : isApply ? "申请调整工期" : "审批工期申请",
+          title: d.action === "direct" ? "直接调整排期" : isApply ? "申请调整工期" : `工期审批 · #${task.id}`,
           body: (
             <>
               <form
                 id="sform"
-                onSubmit={(e) => submitSchedule(e, { id: task.id, action: d.action })}
+                onSubmit={(e) =>
+                  submitSchedule(e, {
+                    id: task.id,
+                    action: d.action,
+                    request:
+                      d.request ??
+                      task.schedule_requests.find((x) => x.status === "pending")?.id,
+                  })
+                }
               >
                 {isApply ? (
                   <>
                     <label>
-                      申请理由
+                      调整理由
                       <textarea
                         name="reason"
                         required
@@ -5008,7 +5146,7 @@ export default function Page() {
                 form="sform"
                 disabled={busy}
               >
-                {isApply ? "提交申请" : d.action === "approve" ? "批准" : "驳回"}
+                {d.action === "direct" ? "确认调整" : isApply ? "提交申请" : d.action === "approve" ? "批准" : "驳回"}
               </button>
             </>
           ),
@@ -5280,12 +5418,28 @@ export default function Page() {
             </>
           ),
         };
+      case "batchPreview":
+        return {
+          label:"派发预览",title:"核对交付项与接收人",side:true,
+          body:<>
+            <p>尚未派发。确认后将通知下列负责人。</p>
+            {d.resolved.map((r,i)=><div key={i} className="batchitem">
+              <h3>{r.deliverable || r.title} · {nameOf(r.assignee)}</h3>
+              <p>{r.project_name} {r.requirement && " · R-"+r.requirement.id+" v"+r.requirement.version} · {r.due}</p>
+              <p>{r.goal}</p><p>验收 · {r.acceptance}</p>
+            </div>)}
+            {formError && <p role="alert">{formError}</p>}
+            <button className="btn" disabled={busy} onClick={()=>{setFormError("");setDialog({kind:"batch"})}}>返回编辑</button>
+            <button className="btn primary" disabled={busy} onClick={()=>runReq("/api/batches",
+              {batch_key:d.batch_key,items:d.items,preview:d.preview},"已批量派发",()=>go(2))}>确认派发 {d.items.length} 项</button>
+          </>,
+        };
       case "batch": {
         return {
           label: "批量派发",
           title: "批量派发需求",
           side: true,
-          body: <BatchBody initial={d.reqs?.[0]} />,
+          body: batchBody(),
         };
       }
       case "req": {
@@ -5299,7 +5453,7 @@ export default function Page() {
         if (!r)
           return { label: "需求", title: "需求", body: <p>需求不存在或不可见</p> };
         const spec = reqSpecOf(r);
-        const canEdit = isTl;
+        const canEdit = isTl && r.stage !== "completed";
         return {
           label: `需求 #${r.id}`,
           title: (
@@ -5384,6 +5538,18 @@ export default function Page() {
                   )}
                 </>
               )}
+              {r.acceptance_record && <p>整体验收 · {nameOf(r.acceptance_record.actor)} · v{r.acceptance_record.version} · {r.acceptance_record.note}</p>}
+              {r.delivery && <p>执行范围 · {r.delivery.items.map(x=>"T-"+x.id+" v"+x.baseline).join("、") || "未派发"}</p>}
+              {r.delivery?.items.some(x=>x.baseline!==r.current) && <p className="alert">当前内容与执行版本不同。请逐项确认沿用依据，未确认前不要签收。</p>}
+              {r.delivery?.ready && canEdit && <form onSubmit={e=>{
+                e.preventDefault();
+                runReq("/api/requirements/"+r.id+"/complete",{version:r.current,scope:r.delivery!.scope,
+                  accept_baselines:new FormData(e.currentTarget).has("baselines"),note:new FormData(e.currentTarget).get("note")},"需求整体验收已完成");
+              }}>
+                {r.delivery?.items.some(x=>x.baseline!==r.current) && <label><input type="checkbox" required name="baselines"/>我已核对差异，确认沿用上述执行版本</label>}
+                <label>端到端验证与版本沿用依据<textarea required name="note"/></label>
+                <button className="btn primary" disabled={busy}>确认整体验收 v{r.current}</button>
+              </form>}
               {r.tasks === undefined ? (
                 <p className="empty">加载中…</p>
               ) : r.tasks?.length ? (
@@ -5941,7 +6107,7 @@ export default function Page() {
                   <p>
                     该需求存在 {claimedTasks.length} 个已认领/进行中/已完成任务（
                     {claimedTasks.map((t) => `#${t.id} ${t.status}`).join("、")}
-                    ）。确认删除将同步移除这些关联任务，并自动发送邮件通知相关开发。
+                    ）。确认后归档需求与关联任务，保留交付证据和历史日报。
                   </p>
                 </div>
               ) : (
@@ -6015,7 +6181,14 @@ export default function Page() {
           body: (
             <form
               id="trform"
-              onSubmit={(e) => submitTransfer(e, task, d.action)}
+              onSubmit={(e) =>
+                submitTransfer(
+                  e,
+                  task,
+                  d.action,
+                  d.request ?? pend?.id,
+                )
+              }
             >
               {isApply ? (
                 <>
@@ -6765,6 +6938,29 @@ export default function Page() {
     setDialog({ kind: "detail", id });
   }
 
+  const linked = useRef("");
+  useEffect(() => {
+    const open = () => {
+      const match = /^#(task|req)=(\d+)$/.exec(location.hash);
+      if (!match || !board) { linked.current = ""; return; }
+      const id = Number(match[2]);
+      if (linked.current === location.hash) return;
+      if (match[1] === "task") {
+        if (!visible.some(t => t.id === id)) return;
+        detail(id);
+      } else if (isTl && reqs.some(r=>r.id===id)) detailReqOpen(id);
+      else {
+        const ids = visible.filter(t=>t.spec.requirement===id).map(t=>t.id);
+        if (isTl || !ids.length) return;
+        shortlist("关联的可见任务",ids);
+      }
+      linked.current=location.hash;
+    };
+    open();
+    window.addEventListener("hashchange",open);
+    return () => window.removeEventListener("hashchange",open);
+  },[board,reqs]);
+
   const unread = inbox.some((n) => n.id > seen);
   const dlg = dialog ? dialogContent(dialog) : undefined;
   const alerts: [string, string, string, () => number, boolean][] = [
@@ -6922,248 +7118,256 @@ export default function Page() {
             )}
           </div>
         ) : (
-          <>
-            <div className="head">
-              <div className="frame mast">
-                <button
-                  className="mark"
-                  onClick={() => go(0)}
-                  aria-label="Xteam 首页"
-                >
-                  {logo}
-                  Xteam
+          <ResponsiveShell
+            orgName={board.me.orgName}
+            userDisplayName={board.me.name}
+            userRoleLabel={roleLabel(roles)}
+            activeNav={pageKeys[page]}
+            navItems={[
+              { key: "workbench", label: homeTitle, section: "personal" },
+              {
+                key: "inbox",
+                label: "收件箱",
+                section: "personal",
+                badge: inbox.filter((n) => n.id > seen).length,
+              },
+              { key: "requirements", label: "需求中心", section: "workspace" },
+              { key: "board", label: "任务看板", section: "workspace" },
+              { key: "timeline", label: "连续时间轴", section: "workspace" },
+              { key: "reviews", label: "审核", section: "workspace", badge: reviews },
+              { key: "projects", label: "项目与设置", section: "management" },
+              { key: "legacy", label: "经典日程", section: "management" },
+            ]}
+            onNavigate={(nav) => {
+              if (nav === "inbox") return openInbox();
+              const n = pageKeys.indexOf(nav);
+              if ((page === 2 || page === 6) && (n === 2 || n === 6)) setPage(n);
+              else go(n);
+            }}
+            onOpenSearch={() => setDialog({ kind: "search" })}
+            onMore={() => setDialog({ kind: "more" })}
+            onSkill={() => setDialog({ kind: "connect" })}
+            subtitle={
+              [
+                "按成员查看每周日程",
+                "管理交付范围、版本与验收",
+                "追踪任务与交付进度",
+                "核对交付证据与审核结果",
+                "管理项目与团队成员",
+                workbenchDate,
+                "按计划日期排列，拖动空白处浏览",
+              ][page]
+            }
+            claim={
+              devScoped
+                ? {
+                    count: visible.filter((t) => t.allowed_actions?.includes("claim")).length,
+                    active: page === 2 && metric === "todo",
+                    onClick: () => showTasks("todo"),
+                  }
+                : undefined
+            }
+            shortcuts={(
+              [
+                ["blocked", "有阻塞", "#c54637"],
+                ["pending", "待改期", "#b96a18"],
+                ["done", "已完成", "#227c69"],
+              ] as const
+            ).map(([filter, label, color]) => ({
+              label,
+              color,
+              active: page === 2 && metric === filter,
+              onClick: () => showTasks(filter),
+            }))}
+            primaryAction={
+              wall ? (
+                <button className="xt2-btn" onClick={() => setWall(false)}>
+                  退出展示
                 </button>
-                <div className="row tabs" role="tablist" aria-label="工作区">
-                  {order.map((n) => (
-                    <button
-                      key={n}
-                      role="tab"
-                      aria-selected={page === n}
-                      aria-label={
-                        n === 3 && reviews > 0 ? `审核，${reviews} 项待审` : sections[n]
-                      }
-                      className={page === n ? "selected" : ""}
-                      onClick={() => go(n)}
-                    >
-                      {sections[n]}
-                      {n === 3 && reviews > 0 && <em>{reviews}</em>}
+              ) : (
+                <>
+                  <button className="xt2-btn" onClick={() => reload()} disabled={busy}>
+                    刷新
+                  </button>
+                  {page === 4 && (
+                    <button className="xt2-btn" onClick={() => setDialog({ kind: "members" })}>
+                      团队成员
                     </button>
-                  ))}
-                </div>
-                <div className="row space atend">
-                  {isTl && (
-                    <>
-                      <button
-                        className="ico desktop"
-                        title="通知台账"
-                        aria-label="通知台账"
-                        onClick={() => setDialog({ kind: "notifications" })}
-                      >
-                        <Icon name="bell" />
-                      </button>
-                      <button
-                        className="tiny desktop"
-                        title="TL 日报"
-                        aria-label="TL 日报"
-                        onClick={() => setDialog({ kind: "report" })}
-                      >
-                        日报
-                      </button>
-                      <button
-                        className="tiny desktop"
-                        title="组织设置（方案评审门槛）"
-                        aria-label="组织设置"
-                        onClick={() => setDialog({ kind: "settings" })}
-                      >
-                        设置
-                      </button>
-                    </>
                   )}
-                  <button
-                    className="ico desktop"
-                    title="个人令牌"
-                    aria-label="个人令牌"
-                    onClick={() => setDialog({ kind: "tokens" })}
-                  >
-                    <Icon name="doc" />
-                  </button>
-                  <button
-                    className="ico"
-                    title="搜索 ⌘K"
-                    aria-label="搜索任务"
-                    onClick={() => setDialog({ kind: "search" })}
-                  >
-                    <Icon name="search" />
-                  </button>
-                  <button
-                    className={"ico bell" + (unread ? "" : " quiet")}
-                    title="动态"
-                    aria-label="动态"
-                    onClick={openInbox}
-                  >
-                    <Icon name="bell" />
-                  </button>
-                  <button
-                    className="ico desktop"
-                    title="展示模式"
-                    aria-label="进入展示模式"
-                    onClick={() => setWall(true)}
-                  >
-                    <Icon name="expand" />
-                  </button>
-                  <i className="line" />
-                  <div className="user">
-                    <Avatar user={board.me} users={users} />
-                    <span className="txt">
-                      <b>{board.me.name}</b>
-                      <small>
-                        {roleNames[board.me.role] ?? board.me.role}
-                      </small>
-                    </span>
-                    <button
-                      className="tiny logout"
-                      disabled={busy}
-                      onClick={() => void logout()}
-                    >
-                      退出
-                    </button>
-                  </div>
-                  <button
-                    className="ico mobile"
-                    title="菜单"
-                    aria-label="菜单"
-                    onClick={() => setDialog({ kind: "more" })}
-                  >
-                    <Icon name="menu" />
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div className="frame stage">
-              <div className="row heading">
-                <h1>{title}</h1>
-                {page === 0 && (
-                  <>
-                    <i className="line desktop" />
-                    <div className="row alerts" role="group" aria-label="提醒">
-                      {alerts
-                        .filter((a) => !a[4])
-                        .map(([text, icon, color, count]) => (
-                          <button
-                            key={text}
-                            aria-label={`查看${text}任务`}
-                            onClick={() =>
-                              shortlist(
-                                text,
-                                visible
-                                  .filter((t) =>
-                                    text === "待我验收"
-                                      ? t.status === 2 && !!t.approved
-                                      : text === "阻塞"
-                                        ? isBlocked(t)
-                                        : late(t),
-                                  )
-                                  .map((t) => t.id),
-                              )
-                            }
-                          >
-                            <span
-                              className="icocolor"
-                              style={{ color }}
-                            >
-                              <Icon name={icon} />
-                            </span>
-                            {text} <b>{count()}</b>
-                          </button>
-                        ))}
-                    </div>
-                  </>
-                )}
-                <div className="row mainButtons space">
-                  <button
-                    className="tiny hide"
-                    onClick={() => setDialog({ kind: "members" })}
-                  >
-                    <Icon name="user" />
-                    成员
-                  </button>
+
                   {isTl && (
                     <button
-                      className="btn primary"
+                      className="xt2-btn xt2-btn-primary"
                       onClick={() => setDialog({ kind: "edit" })}
                     >
                       <Icon name="plus" />
                       新建需求
                     </button>
                   )}
-                  {isTl ? (
-                    <button
-                      className="btn"
-                      onClick={() => setDialog({ kind: "connect" })}
-                    >
-                      用 Agent 派发任务
-                    </button>
-                  ) : devScoped ? (
-                    <button
-                      className="btn"
-                      onClick={() => setDialog({ kind: "connect" })}
-                    >
-                      用 Agent 领取任务
-                    </button>
-                  ) : null}
-                </div>
-                {wall && (
-                  <button className="exit btn space" onClick={() => setWall(false)}>
-                    <Icon name="x" />
-                    退出展示
-                  </button>
-                )}
-              </div>
-              {err && (
-                <p className="alert" role="alert">
-                  {err}
-                  <button className="tiny" onClick={() => error("")}>
-                    关闭
-                  </button>
-                </p>
-              )}
+                </>
+              )
+            }
+          >
+            {err && (
+              <p role="alert" className="alert">
+                {err}
+                <button className="tiny" onClick={() => error("")}>
+                  关闭
+                </button>
+              </p>
+            )}
+            {page === 0 ? (
               <div id="body">
-                {page === 0 ? (
-                  <ScheduleView />
-                ) : page === 1 ? (
-                  <RequirementsView />
-                ) : page === 4 ? (
-                  <ProjectsView />
+                {" "}
+                <div className="row alerts" role="group" aria-label="提醒">
+                  {alerts
+                    .filter((a) => !a[4])
+                    .map(([text, icon, color, count]) => (
+                      <button
+                        key={text}
+                        aria-label={`查看${text}任务`}
+                        onClick={() =>
+                          shortlist(
+                            text,
+                            visible
+                              .filter((t) =>
+                                text === "待我验收"
+                                  ? t.status === 2 && !!t.approved
+                                  : text === "阻塞"
+                                    ? isBlocked(t)
+                                    : late(t),
+                              )
+                              .map((t) => t.id),
+                          )
+                        }
+                      >
+                        <span className="icocolor" style={{ color }}>
+                          <Icon name={icon} />
+                        </span>
+                        {text} <b>{count()}</b>
+                      </button>
+                    ))}
+                </div>
+                <ScheduleView />
+              </div>
+            ) : page === 1 ? (
+              <div id="body">
+                <RequirementsView />
+              </div>
+            ) : page === 4 ? (
+              <div id="body">
+                <ProjectsView />
+              </div>
+            ) : page === 3 ? (
+              <div id="body">
+                <Tools />
+                <ListView list={rows} />
+              </div>
+            ) : page === 5 ? (
+              benchError ? (
+                <p role="alert">
+                  工作台同步失败 · {benchError} <button onClick={() => reload()}>重试</button>
+                </p>
+              ) : (
+                <WorkbenchView
+                  data={bench}
+                  nameOf={nameOf}
+                  onOpenTask={detail}
+                  onOpenRequirement={openRequirement}
+                  onOpenTimeline={() => go(6)}
+                  tasks={visible.map(timelineInput)}
+                  onRequirements={() => go(1)}
+                  onDrilldown={showTasks}
+                />
+              )
+            ) : (
+              <>
+                <div className="xt2-view-tools">
+                  <Tools />
+                  {metric && (
+                    <button className="xt2-btn" onClick={() => setMetric("")}>
+                      {
+                        {
+                          todo: "待领取",
+                          pending: "待改期",
+                          blocked: "阻塞",
+                          in_progress: "开发中",
+                          in_review: "验收中",
+                          done: "已完成",
+                        }[metric]
+                      }{" "}
+                      ×
+                    </button>
+                  )}
+                  {project >= 0 && (
+                    <button className="xt2-btn" onClick={() => setProject(-1)}>
+                      {projects[project]?.name} ×
+                    </button>
+                  )}
+                  <button className="xt2-btn" onClick={() => setPage(page === 6 ? 2 : 6)}>
+                    {page === 6 ? "返回任务" : "时间轴"}
+                  </button>
+                </div>
+                {page === 6 ? (
+                  <TimelineView
+                    actor={board.me}
+                    members={users}
+                    projects={projects}
+                    requirements={requirementLinks.map((r) => ({
+                      id: r.id,
+                      title: r.title,
+                      version: r.current,
+                    }))}
+                    tasks={rows.map(timelineInput)}
+                    onSelectTask={detail}
+                    onConfirmReschedule={async (p, reason) => {
+                      const direct = p.permission === "direct_tl";
+                      await request("/api/tasks/" + p.taskId + "/schedule" + (direct ? "/direct" : ""), {
+                        version: p.version,
+                        due: p.proposedDue,
+                        ...(p.mode === "move" ? {} : { days: p.proposedDays }),
+                        reason: reason || "TL 在时间轴确认调整排期",
+                      });
+                      await refresh();
+                      toast(direct ? "排期已更新" : "申请已提交，批准前原排期不变");
+                    }}
+                  />
                 ) : (
-                  <>
-                    <Tools />
-                    {page === 2 && boardMode === 0 ? <BoardView /> : <ListView list={rows} />}
-                    {page === 2 && !!board?.withdrawn?.length && (
+                  <div id="body">
+                    {boardMode === 0 ? <BoardView /> : <ListView list={rows} />}
+                    {!!board?.withdrawn?.length && (
                       <details style={{ margin: "16px 0", overflowWrap: "anywhere" }}>
-                        <summary style={{ cursor: "pointer" }}>已撤回（{board.withdrawn.length}）</summary>
-                        {board.withdrawn.map(w => (
+                        <summary style={{ cursor: "pointer" }}>
+                          已撤回（{board.withdrawn.length}）
+                        </summary>
+                        {board.withdrawn.map((w) => (
                           <div key={w.id} style={{ padding: "12px 0" }}>
-                            <b>#{w.id} {w.title}</b>
-                            <div>{w.project} · {nameOf(w.assignee)} · {nameOf(w.actor)} 于 {w.at} UTC 撤回</div>
+                            <b>
+                              #{w.id} {w.title}
+                            </b>
+                            <div>
+                              {w.project} · {nameOf(w.assignee)} · {nameOf(w.actor)} 于 {w.at} UTC 撤回
+                            </div>
                             <div>原因：{w.note}</div>
                           </div>
                         ))}
                       </details>
                     )}
-                  </>
+                  </div>
                 )}
-              </div>
-            </div>
-          </>
+              </>
+            )}
+          </ResponsiveShell>
         )}
       </main>
       <dialog
         ref={dlgRef}
         className={dlg?.side ? "side" : undefined}
         aria-label={dlg?.label}
-        onClose={() => {
-          setDialog(undefined);
-          setFormError("");
+        onCancel={(event) => {
+          // 由 React 统一关闭，避免上一轮原生 close 事件清空刚打开的搜索。
+          event.preventDefault();
+          close();
         }}
         onClick={(e) => {
           const el = e.currentTarget;

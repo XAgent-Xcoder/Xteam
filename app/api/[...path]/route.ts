@@ -62,7 +62,7 @@ async function handle(
     const result = dispatch(path, req.method, token, body, sessionToken);
     // 写操作成功后异步触发真实外发渠道（email / webhook）自动投递，
     // 不阻塞当前请求响应，失败落库 failed 供通知台账重试
-    if (req.method === "POST" || req.method === "DELETE") {
+    if ((req.method === "POST" || req.method === "DELETE") && path.join("/") !== "batches/preview") {
       setImmediate(() => {
         void flushAutoNotifications().catch((err) => {
           console.error("[xteam:notify]", err);

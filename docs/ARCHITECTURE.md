@@ -79,18 +79,18 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 | POST 根路径 | TL | 创建并派发，初始版本 0 |
 | POST /{id}/withdraw | 原派发 TL | 仅待办可撤回。version、note 必填，版本加 1，归档为 4。取消待审工期、跳过未发送派发通知。根列表分列 tasks 和 withdrawn，详情保留。 |
 | POST /{id}/claim | 本人 | 待办进入开发中 |
-| POST /{id}/progress | 本人 | 开发中追加进度：note 兼容，可选 done/next/blocked/eta/risk 与 submission 关联；拒绝 days/due/status |
+| POST /{id}/progress | 本人 | 开发中追加进度：note 兼容，可选 done/next/blocked/unblock/eta/risk 与 submission 关联；省略 blocked 时保留当前开放阻塞（`active_blocked`），显式传 `unblock:true` 或 `blocked:null` 解除阻塞；拒绝 days/due/status |
 | POST /{id}/submit | 本人 | 提供 revision 和 tests（可选 evidence），进入验收中并生成新轮提交 |
 | POST /{id}/pass 或 fail | 独立审核 | 初审绑定提交 ID，通过等待 TL，失败打回 |
 | POST /{id}/accept 或 reject | TL | 初审通过后可完成，验收中可打回；均绑定提交 ID |
 | POST /{id}/schedule | 任务负责人 | 提交工期调整申请（reason 必填，days/due 至少其一），pending 重复提交 409 |
-| POST /{id}/schedule/approve 或 reject | TL | 审批或驳回；通过才改 spec 的 days/due 并 version+1，否则保留原日期 |
-| POST /{id}/schedule/cancel | 申请人 | 撤回待审批申请，撤回后可重新申请 |
+| POST /{id}/schedule/approve 或 reject | TL | 审批或驳回（必填 `request` 申请编号，缺省 400，已撤回/已处理 409）；通过才改 spec 的 days/due 并 version+1，否则保留原日期 |
+| POST /{id}/schedule/cancel | 申请人 | 撤回待审批申请（可选 `request`），撤回后可重新申请 |
 | POST /{id}/design | 任务负责人 | 开发中提交技术方案（content 必填），缺省关联任务快照需求版本；pending 重复提交 409 |
-| POST /{id}/design/approve 或 reject | TL | 批准或退回方案；只改方案状态，不改任务状态、版本与打回数 |
+| POST /{id}/design/approve 或 reject | TL | 批准或退回指定 `request` 方案（缺省 400，已处理 409）；只改方案状态，不改任务状态、版本与打回数 |
 | POST /{id}/transfer | 当前任务开发、TL 或 admin | 发起任务转接（to_assignee 与 reason 必填）；TL/admin 直接生效并 version+1，开发发起落 pending 申请 |
-| POST /{id}/transfer/approve 或 reject | TL 或 admin | 审批或驳回待审转接申请；通过才变更执行人并 version+1 |
-| POST /{id}/transfer/cancel | 申请人 | 撤回待审批转接申请，任务与版本不变 |
+| POST /{id}/transfer/approve 或 reject | TL 或 admin | 审批或驳回指定 `request` 转接申请（缺省 400，已撤回 409）；通过才变更执行人并 version+1 |
+| POST /{id}/transfer/cancel | 申请人 | 撤回待审批转接申请（可选 `request`），任务与版本不变 |
 | GET /api/settings、POST /api/settings | 全部可读，TL 或 admin 修改 | 组织规则开关 design_review_days（0–30，默认 0=关闭） |
 
 创建字段为 title、goal、acceptance、project、assignee、priority、difficulty、days、due、deliverable。deliverable 缺省时：引用了需求则取交付项标题（去首尾空白），作为业务唯一性的一部分（见「派发唯一性、交付项与请求幂等」）。
@@ -171,7 +171,7 @@ requirements 表在既有字段（id、org、author、current）上新增 stage�
 | POST /api/requirements/{id}/versions | TL | 编辑当前版本生成新版本，旧版本只读保留 |
 | POST /api/requirements/{id}/publish | TL | 派发、冻结当前版本号进任务快照，并置 stage=dispatched |
 | POST /api/requirements/{id}/review | TL 或审核者 | 标记当前版本评审通过与否 |
-| DELETE /api/requirements/{id} | TL 或 admin | 删除需求（可选 `{confirm, reason}`）；未派发或关联任务均未认领直接删，存在已认领/进行中/已完成任务时无 `confirm=true` 返回 409，确认后级联删除并通知受影响开发 |
+| DELETE /api/requirements/{id} | TL 或 admin | 删除或归档需求（可选 `{confirm, reason}`）；未派发或关联任务均未认领直接清理，存在已认领/进行中/已完成任务时无 `confirm=true` 返回 409，确认后转为软归档（`stage='archived'`，退出活跃列表但保留任务提交证据与历史日报重建）并通知受影响开发 |
 | POST /api/templates、GET /api/templates[/{id}] | TL | 组织模板存取，跨组织隔离 |
 | POST /api/requirements/{id}/attachments | TL | 上传附件（base64），内容存 .local |
 | GET /api/requirements/{id}/attachments | 可见该需求者 | 附件元数据列表 |
@@ -230,7 +230,7 @@ request_keys 表结构（任务 spec 与批次映射不重复落库）：
 
 ## 结构化进度
 
-结构化进度落在 lib/store.ts 的 progress_reports 表（XT-204）：task、submission（可选关联提交轮次，须属本任务）、reporter 上报人、note（兼容旧客户端保留）、done 已完成、next 下一步、blocked 阻塞说明（NULL 即未阻塞）、eta 预期日期、risk 风险、created。任务负责人（dev，开发中状态）POST /{id}/progress 上报：note 可单独使用（旧客户端不变），结构化字段全部可选但至少提供一项内容，version 乐观锁与既有动作一致。每条上报只追加不改写：解除阻塞是新增一条 blocked 为空的记录，旧记录保留；GET /{id} 的 progress_reports 返回完整历史（按序），latest_progress 为最新一条，progress_updated=false 即「未更新」——无任何进度记录，或最近一条早于 progressStaleDays（常量 3）天前；时区固定中国时间（UTC+8，created 存 UTC），按 UTC+8 本地日期比较，天数可配置留作扩展点，XT-305 TL 日报按同一时区汇总。progress 显式拒绝 days/due/status 字段（400 并提示调整工期走 schedule 接口、推进状态走对应动作接口）：工期与主状态只能经工期审批与状态机动作修改，进度上报不做状态流转（仍递增 version 乐观计数）。
+结构化进度落在 lib/store.ts 的 progress_reports 表（XT-204）：task、submission（可选关联提交轮次，须属本任务）、reporter 上报人、note（兼容旧客户端保留）、done 已完成、next 下一步、blocked 阻塞说明（NULL 仅表示本条未填写阻塞）、eta 预期日期、risk 风险、created。任务负责人（dev，开发中状态）POST /{id}/progress 上报：note 可单独使用（旧客户端不变），结构化字段全部可选但至少提供一项内容，version 乐观锁与既有动作一致。每条上报只追加不改写：解除阻塞需显式传 unblock=true，以 active_blocked 回读为准，旧记录保留；GET /{id} 的 progress_reports 返回完整历史（按序），latest_progress 为最新一条，progress_updated=false 即「未更新」——无任何进度记录，或最近一条早于 progressStaleDays（常量 3）天前；时区固定中国时间（UTC+8，created 存 UTC），按 UTC+8 本地日期比较，天数可配置留作扩展点，XT-305 TL 日报按同一时区汇总。progress 显式拒绝 days/due/status 字段（400 并提示调整工期走 schedule 接口、推进状态走对应动作接口）：工期与主状态分别经工期审批或 TL 直接调期、状态机动作修改，进度上报不做状态流转（仍递增 version 乐观计数）。
 
 ## 技术方案评审与组织开关
 
@@ -315,3 +315,20 @@ TL 日报（XT-305）落在 lib/workflow.ts 的 POST /api/reports/daily（仅 TL
 - 现有 submit 只校验版本和测试说明非空，不能证明测试真的运行。报告不可读时，正式版须保持验收中并标为待验证。
 - 历史日报按报告日重建状态，重算不回写旧报告；若历史事件缺失，指标标注无记录而不推测。
 - 团队试点先在独立数据库验证迁移、权限和回退。切换前记录任务数量、归属、打回数、事件顺序。发现跨组织泄露或历史错配立即停止试点写入，保全数据后再恢复。
+
+## 协作接口增量
+
+对应 [XT-403](TASKS.md#xt-403) 至 [XT-405](TASKS.md#xt-405)，均相对 /api，沿用当前本人身份与组织。命令对照见 [Skill 契约](../skills/xteam/references/api.md)。
+
+| 请求 | 读取结果或写入约束 |
+|---|---|
+| GET workbench、tasks/summary、tasks/resume[/查询词] | 按角色聚合、轻量列表、可见候选或唯一对象。恢复时对照 baseline、active_blocked、allowed_actions、next_step。只读操作不领取任务 |
+| POST batches/preview | 与批量派发同样的 batch_key 和 items。返回解析后的 items 和 preview 摘要，覆盖组织、操作者、原输入、项目、负责人和基线。无派发、无通知、无批次占位 |
+| POST batches | 携带原始 items、batch_key 和 preview。先处理同键重放，再核对摘要。旧调用可省略摘要，无法获得预览变更保护。新 Agent 禁止降级重试 |
+| POST tasks/ID/dependencies | TL 提交 version 和 upstream。校验组织、可用性和环路。新关联写 task_dependencies、任务版本递增，事件仅记协调人。开发者读 dependencies 仅见 satisfied、coordinator |
+| POST tasks/ID/schedule/direct | TL 传 version、reason 和 days 或 due。仅待办、开发中且无待批工期申请时可直调。开发者仍走 schedule 申请 |
+| GET requirements/ID | TL 可读 delivery 内的 items、ready 和 scope，及 acceptance_record。scope 绑定任务编号和版本，按原值提交。撤回不自动缩减验收范围 |
+| POST requirements/ID/complete | TL 提交 version、scope、note。执行基线与当前版本不同需显式 accept_baselines=true 并说明依据。拒绝自验、旧范围及未完成项 |
+| POST tasks/ID/accept | 原终验参数可附 complete_requirement，值为执行需求版本。仅同版本单项可合并。提交记录与 requirement_acceptances 分别留痕，失败整体回滚 |
+
+回退与权限见 [ADR-008](adr/README.md#adr-008-需求整体验收与跨人依赖)。当前轻量接口缩减了响应字段，服务端仍有逐任务读取，不能据此推断大团队性能达标。

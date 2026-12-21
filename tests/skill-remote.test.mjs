@@ -364,15 +364,15 @@ test('schedule 命令的方法、路径与请求体，可选字段缺省不发�
     assert.match(missing.stderr, /--days.*--due/);
     assert.equal(requests.length, 2);
 
-    const approve = await runCli(['schedule', 'approve', '12', '3', '同意延期'], base);
+    const approve = await runCli(['schedule', 'approve', '12', '3', '同意延期', '--request', '5'], base);
     assert.equal(approve.status, 0, approve.stderr);
     assert.deepEqual(requests[2], { method: 'POST', url: '/api/tasks/12/schedule/approve',
-      type: jsonType, body: { version: 3, note: '同意延期' } });
+      type: jsonType, body: { version: 3, request: 5, note: '同意延期' } });
 
-    const reject = await runCli(['schedule', 'reject', '12', '3'], base);
+    const reject = await runCli(['schedule', 'reject', '12', '3', '--request', '5'], base);
     assert.equal(reject.status, 0, reject.stderr);
     assert.deepEqual(requests[3], { method: 'POST', url: '/api/tasks/12/schedule/reject',
-      type: jsonType, body: { version: 3 } });
+      type: jsonType, body: { version: 3, request: 5 } });
     assert.ok(!('note' in requests[3].body));
 
     const cancel = await runCli(['schedule', 'cancel', '12', '3'], base);
@@ -410,15 +410,15 @@ test('design 命令的方法、路径与请求体，可选字段缺省不发送'
     assert.ok(!('requirement_version' in requests[1].body));
     assert.ok(!('attachment' in requests[1].body));
 
-    const approve = await runCli(['design', 'approve', '12', '3', '按此方案执行'], base);
+    const approve = await runCli(['design', 'approve', '12', '3', '按此方案执行', '--request', '2'], base);
     assert.equal(approve.status, 0, approve.stderr);
     assert.deepEqual(requests[2], { method: 'POST', url: '/api/tasks/12/design/approve',
-      type: jsonType, body: { version: 3, note: '按此方案执行' } });
+      type: jsonType, body: { version: 3, request: 2, note: '按此方案执行' } });
 
-    const reject = await runCli(['design', 'reject', '12', '3'], base);
+    const reject = await runCli(['design', 'reject', '12', '3', '--request', '2'], base);
     assert.equal(reject.status, 0, reject.stderr);
     assert.deepEqual(requests[3], { method: 'POST', url: '/api/tasks/12/design/reject',
-      type: jsonType, body: { version: 3 } });
+      type: jsonType, body: { version: 3, request: 2 } });
 
     const list = await runCli(['design', 'list', '12'], base);
     assert.equal(list.status, 0, list.stderr);
@@ -455,7 +455,7 @@ test('工期与方案动作超时回读：仅 schedule approve 带 expected_vers
   });
   try {
     const base = { XTEAM_BASE_URL: `http://127.0.0.1:${port}`, XTEAM_TIMEOUT: '1' };
-    const approve = await runCli(['schedule', 'approve', '12', '3', '同意'], base);
+    const approve = await runCli(['schedule', 'approve', '12', '3', '同意', '--request', '5'], base);
     assert.equal(approve.status, 3, approve.stderr);
     const out = JSON.parse(approve.stdout);
     assert.equal(out.unconfirmed, true);

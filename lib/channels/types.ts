@@ -26,6 +26,7 @@ export type ChannelActionBridge = {
     member: string,
     taskId: number,
     decision: "approve" | "reject",
+    requestId?: number,
   ): { ok: boolean; message: string };
 };
 

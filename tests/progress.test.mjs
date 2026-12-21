@@ -121,22 +121,26 @@ test("结构化进度：字段落库读取、note 兼容、阻塞解除保留历
   assert.equal(d.latest_progress.submission, null);
   assert.ok(d.latest_progress.created);
 
-  // note-only 兼容旧客户端：结构化字段为空
+  // note-only 兼容旧客户端：本条上报未填结构化字段（latest_progress.blocked=null），
+  // 但按 S06 开放阻塞 active_blocked 继续保留，直到显式解除
   d = call("lin", [id, "progress"], { version: 2, note: "仅备注" });
   assert.equal(d.version, 3);
   assert.equal(d.progress_reports.length, 2);
   assert.equal(d.latest_progress.note, "仅备注");
   assert.equal(d.latest_progress.done, null);
   assert.equal(d.latest_progress.blocked, null);
+  assert.equal(d.active_blocked?.blocked, "等待第三方沙箱");
 
-  // 验收 2：解除阻塞=新增 blocked 为空的记录，旧记录不删、历史完整保留
+  // 验收 2：显式解除阻塞（unblock: true 或 blocked: null），旧记录不删、历史完整保留
   d = call("lin", [id, "progress"], {
     version: 3,
     note: "沙箱恢复，阻塞解除",
+    unblock: true,
   });
   assert.equal(d.version, 4);
   assert.equal(d.progress_reports.length, 3);
   assert.equal(d.latest_progress.blocked, null);
+  assert.equal(d.active_blocked, null);
   assert.equal(d.progress_reports[0].blocked, "等待第三方沙箱");
   assert.equal(d.progress_reports[0].note, "整体推进");
   assert.equal(d.progress_updated, true);

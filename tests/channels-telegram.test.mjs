@@ -227,19 +227,20 @@ test("Telegram 子模块：私聊优先带交互按钮、未绑回退群组、We
   const afterClaim = call("tl", "GET", ["tasks", String(tLin.id)]);
   assert.equal(afterClaim.status, 1);
 
-  // 5) lin 发起转接给 chen → tl 收到带批准/驳回按钮的私聊通知
-  call("lin", "POST", ["tasks", String(tLin.id), "transfer"], {
+  // 5) lin 发起转接给 chen → tl 收到带批准/驳回按钮（绑定申请编号）的私聊通知
+  const trApplied = call("lin", "POST", ["tasks", String(tLin.id), "transfer"], {
     version: afterClaim.version,
     to_assignee: "chen",
     reason: "交接测试",
   });
+  const trReqId = trApplied.transfer_requests.at(-1).id;
   calls.length = 0;
   await flushAutoNotifications("demo");
   const trMsg = calls.find((c) => c.body.chat_id === "1001" && /转接待审批/.test(c.body.text));
   assert.ok(trMsg);
   assert.equal(
     trMsg.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data,
-    `tr:approve:${tLin.id}`,
+    `tr:approve:${tLin.id}:${trReqId}`,
   );
 
   // 6) lin 伪造点击批准按钮 → 服务端拒绝，执行人不变
@@ -248,7 +249,7 @@ test("Telegram 子模块：私聊优先带交互按钮、未绑回退群组、We
       id: "cb-2",
       from: { id: 2001 },
       message: { chat: { id: 2001 }, message_id: 2 },
-      data: `tr:approve:${tLin.id}`,
+      data: `tr:approve:${tLin.id}:${trReqId}`,
     },
   });
   assert.equal(call("tl", "GET", ["tasks", String(tLin.id)]).spec.assignee, "lin");
@@ -259,7 +260,7 @@ test("Telegram 子模块：私聊优先带交互按钮、未绑回退群组、We
       id: "cb-3",
       from: { id: 1001 },
       message: { chat: { id: 1001 }, message_id: 3 },
-      data: `tr:approve:${tLin.id}`,
+      data: `tr:approve:${tLin.id}:${trReqId}`,
     },
   });
   assert.equal(call("tl", "GET", ["tasks", String(tLin.id)]).spec.assignee, "chen");

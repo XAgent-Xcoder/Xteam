@@ -1,0 +1,266 @@
+/* 原型的统计、优先处理与需求交付。所有行都是可聚焦的操作。 */
+.xt2-metrics,
+.xt2-dash {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+.xt2-metric,
+.xt2-panel,
+.xt2-overview .xt2-timeline-card {
+  background: white;
+  border: 1px solid var(--xt2-border);
+  border-radius: 13px;
+  box-shadow: 0 2px 4px #25244804;
+  min-width: 0;
+  overflow: hidden;
+}
+.xt2-metric {
+  display: block;
+  text-align: left;
+  padding: 17px 19px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.xt2-metric > span,
+.xt2-delivery span:first-child,
+.xt2-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.xt2-metric > span {
+  color: #595a6b;
+  justify-content: space-between;
+}
+.xt2-metric strong {
+  display: block;
+  color: var(--xt2-text);
+  font-size: 30px;
+  line-height: 1.25;
+  letter-spacing: -1px;
+  margin-top: 8px;
+  font-weight: 600;
+}
+.xt2-work .violet {
+  --ink: #6255ce;
+  --tint: #eeeaff;
+}
+.xt2-work .coral {
+  --ink: #c04739;
+  --tint: #ffebe7;
+}
+.xt2-work .amber {
+  --ink: #b96a18;
+  --tint: #fff1dc;
+}
+.xt2-work .green {
+  --ink: #227c69;
+  --tint: #dff5ee;
+}
+.xt2-symbol,
+.xt2-state {
+  background: var(--tint);
+  color: var(--ink);
+  flex: none;
+}
+.xt2-symbol {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+}
+.xt2-state {
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 12px;
+  line-height: 21px;
+  max-width: 34%;
+}
+.xt2-dash {
+  align-items: start;
+  grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr);
+  gap: 18px;
+  margin: 18px 0;
+}
+.xt2-panel-head {
+  padding: 16px 20px 12px;
+  min-height: 59px;
+  justify-content: space-between;
+}
+.xt2-panel-head h2 {
+  margin: 0;
+  font-size: 16px;
+  letter-spacing: -0.2px;
+  font-weight: 600;
+}
+.xt2-work small {
+  font-size: 12px;
+  color: var(--xt2-muted);
+  font-weight: 400;
+  line-height: 1.55;
+}
+.xt2-panel-head small {
+  margin-left: 10px;
+  letter-spacing: normal;
+}
+.xt2-panel-head button {
+  font-size: 13px;
+  color: #676978;
+  padding: 4px 6px;
+  min-height: 32px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+.xt2-show-rest {
+  width: 100%;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--xt2-muted);
+  border-top: 1px solid var(--xt2-border-subtle);
+}
+.xt2-show-rest svg {
+  width: 14px;
+  height: 14px;
+}
+.xt2-show-rest[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.xt2-queue,
+.xt2-delivery {
+  background: white;
+  color: var(--xt2-text);
+  font-size: 13px;
+  line-height: 1.55;
+  text-align: left;
+}
+.xt2-queue {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  margin: 0 20px;
+  width: calc(100% - 40px);
+  min-height: 64px;
+  border-top: 1px solid #efeff4;
+  padding: 12px 0;
+}
+.xt2-queue-text,
+.xt2-delivery b {
+  flex: 1;
+  min-width: 0;
+}
+.xt2-queue small,
+.xt2-queue b,
+.xt2-delivery b {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.xt2-queue small {
+  margin-top: 3px;
+}
+.xt2-queue > svg {
+  width: 14px;
+  flex: none;
+}
+.xt2-delivery {
+  display: block;
+  width: 100%;
+  padding: 14px 20px;
+}
+.xt2-delivery + .xt2-delivery {
+  border-top: 1px solid #f1f1f6;
+}
+.xt2-progress {
+  display: block;
+  border-radius: 5px;
+  background: #efeff4;
+  margin-top: 10px;
+  height: 6px;
+}
+.xt2-progress i {
+  background: var(--xt2-primary);
+  display: block;
+  border-radius: 5px;
+  height: 100%;
+}
+.xt2-work button:not(.xt2-task-bar):hover {
+  background: #f4f4fa;
+}
+.xt2-work button:focus-visible {
+  outline: 2px solid var(--xt2-primary);
+  outline-offset: -2px;
+}
+.xt2-overview {
+  --xt2-member-col-w: 146px;
+  --xt2-today-bg: #f4f3ff;
+  --xt2-weekend-bg: #fafafd;
+}
+.xt2-overview .xt2-timeline-scroller {
+  border-top: 1px solid var(--xt2-border);
+  max-height: 410px;
+}
+.xt2-overview .xt2-task-bar {
+  min-height: 33px;
+  font-size: 12px;
+  justify-content: flex-start;
+  border-radius: 6px;
+  font-weight: 500;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+.xt2-overview .xt2-resize-handle {
+  display: none;
+}
+.xt2-overview .xt2-timeline-row-header {
+  font-size: 13px;
+}
+.xt2-overview .xt2-timeline-bg-cell {
+  min-height: 0;
+}
+@media (max-width: 1120px) {
+  .xt2-dash {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  }
+  .xt2-queue {
+    gap: 8px;
+    margin: 0 14px;
+    width: calc(100% - 28px);
+  }
+  .xt2-metric {
+    padding: 13px;
+  }
+  .xt2-metric .xt2-symbol {
+    width: 24px;
+    height: 24px;
+  }
+}
+@media (max-width: 920px) {
+  .xt2-dash {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .xt2-metrics {
+    gap: 9px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .xt2-overview {
+    --xt2-member-col-w: 104px;
+  }
+  .xt2-panel-head {
+    padding: 10px 12px;
+  }
+  .xt2-queue > .xt2-avatar {
+    display: none;
+  }
+  .xt2-metric strong {
+    font-size: 24px;
+  }
+  .xt2-delivery {
+    padding: 14px;
+  }
+  .xt2-delivery span:first-child {
+    flex-wrap: wrap;
+  }
+}
