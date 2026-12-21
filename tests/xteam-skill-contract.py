@@ -21,7 +21,12 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copytree(root / '.next', work / '.next', ignore=shutil.ignore_patterns('cache'))
     env = {k: os.environ[k] for k in ('PATH', 'HOME', 'TMPDIR') if k in os.environ}
     subprocess.run(['node', root / 'init.mjs'], cwd=work, check=True, env=env)
-    keys = json.loads((work / '.local/keys.json').read_text())
+    demo = work / '.local/demo'
+    demo.mkdir(mode=0o700)
+    (work / '.local/keys.json').rename(demo / 'keys.json')
+    (demo / '.xteam-mode').write_text('demo')
+    keys = json.loads((demo / 'keys.json').read_text())
+    env['XTEAM_MODE'] = 'demo'
     server = subprocess.Popen(['node', root / 'node_modules/next/dist/bin/next',
                                'start', '-H', '127.0.0.1', '-p', '3100'], cwd=work, env=env)
     def call(role, *args, body=None, error=None):

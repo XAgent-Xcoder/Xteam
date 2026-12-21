@@ -13,13 +13,19 @@ with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     (work / 'node_modules').symlink_to(root / 'node_modules')
     shutil.copytree(root / '.next', work / '.next', ignore=shutil.ignore_patterns('cache'))
-    subprocess.run(['node', root / 'init.mjs'], cwd=work, check=True)
-    keys = json.loads((work / '.local/keys.json').read_text())
+    env = {k: os.environ[k] for k in ('PATH', 'HOME', 'TMPDIR') if k in os.environ}
+    subprocess.run(['node', root / 'init.mjs'], cwd=work, check=True, env=env)
+    demo = work / '.local/demo'
+    demo.mkdir(mode=0o700)
+    (work / '.local/keys.json').rename(demo / 'keys.json')
+    (demo / '.xteam-mode').write_text('demo')
+    keys = json.loads((demo / 'keys.json').read_text())
+    env['XTEAM_MODE'] = 'demo'
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         port = str(probe.getsockname()[1])
     server = subprocess.Popen(['node', root / 'node_modules/next/dist/bin/next', 'start',
-                               '-H', '127.0.0.1', '-p', port], cwd=work)
+                               '-H', '127.0.0.1', '-p', port], cwd=work, env=env)
 
     def cli(role, *args, body=None):
         return json.loads(subprocess.check_output(

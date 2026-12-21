@@ -1,3 +1,4 @@
+import {runtimeMode} from "./runtime.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { z } from "zod";
@@ -77,7 +78,7 @@ function takenIds(db: ReturnType<typeof store>): Set<string> {
       (r) => r.id,
     ),
   );
-  if (existsSync(".local/team.json"))
+  if (runtimeMode()==="local" && existsSync(".local/team.json"))
     for (const m of loadTeam().members) ids.add(m.id);
   return ids;
 }
@@ -132,7 +133,7 @@ function createOrg(
     409,
     "组织编号已存在",
   );
-  if (existsSync(".local/team.json"))
+  if (runtimeMode()==="local" && existsSync(".local/team.json"))
     check(
       !loadTeam().orgs.some((o) => o.id === orgId),
       409,
@@ -168,6 +169,11 @@ function createInvitation(
     404,
     "组织不存在",
   );
+  if (runtimeMode() === "production") {
+    check(!db.prepare(`SELECT 1 FROM members m JOIN memberships s ON s.member=m.id
+      WHERE m.email=? COLLATE NOCASE AND s.org=? AND s.status='active'`).get(input.email,input.org),
+      409,"该邮箱已加入团队");
+  }
   const expires =
     Math.floor(Date.now() / 1000) + (input.expires_in ?? 7 * 24 * 3600);
   const invitation = randomBytes(24).toString("hex");
@@ -224,6 +230,8 @@ function acceptInvitation(
   let token: string | undefined;
   if (existing) {
     memberId = existing.id;
+    if (runtimeMode() === "production")
+      check(membership(db,memberId,invite.org)?.status !== "active",409,"已加入团队");
     if (authMode() !== "supabase" && !existing.token) {
       token = randomBytes(32).toString("hex");
       db.prepare("UPDATE members SET token=? WHERE id=?").run(token, memberId);
@@ -270,6 +278,7 @@ export function dispatch(
   // XT-107：会话 Cookie，透传给 authenticate（邮箱登录态）
   sessionToken = "",
 ) {
+  check(runtimeMode()!=="production" || path[0]!=="orgs",403,"生产实例只允许启动时创建组织");
   const accepting = path[0] === "invitations" && path[1] === "accept";
   const relaxed = accepting || (path[0] === "orgs" && path.length === 1);
   // 本地模式接受邀请只凭邀请令牌本身；Supabase 模式建组织与接受邀请
@@ -322,6 +331,7 @@ export function dispatch(
           ? memberRemove.parse(body)
           : memberRoles.parse(body);
       requireMemberManager(db, actor.id, input.org);
+      check(runtimeMode() !== "production" || input.member !== "owner",403,"不能移除或更改初始负责人权限");
       const row = membership(db, input.member, input.org);
       check(row, 404, "成员不存在");
       if (path[1] === "roles") {

@@ -1,3 +1,4 @@
+import { dataDir } from "./runtime.ts";
 import { deliveryScope, signRequirement, linkDependency } from "./delivery.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -60,7 +61,7 @@ const create = z
 // 归属由服务端判定与落库，Skill 只传项目名，不做任何权限或归属推断
 const draftSchema = create.partial().extend({ goal: field, project: field }).strict();
 // 需求版本化（XT-201）：创建必填 goal，编辑字段全部可选但至少一项；
-// 模板、评审与附件均属组织，附件内容存 .local/attachments/<org>/<id>
+// 模板、评审与附件均属组织，附件内容存 <数据目录>/attachments/<org>/<id>
 const reqEdit = create.partial().strict();
 // 模板是可复用骨架：只要求 name+goal，project 可留空由使用模板时补；
 // 真正创建需求时仍经 draftSchema 校验，项目缺失会被拒绝
@@ -1849,9 +1850,9 @@ export function dispatch(
     }
     // 需求版本化（XT-201）：goal-only 快速入口、TL 编辑生成新版本（旧版本只读保留）、
     // 发布时冻结当前版本号写入任务快照、评审标记、组织模板与私有附件。
-    // 旧 drafts API 行为保持不变。附件内容存 .local/attachments/<org>/<id>。
+    // 旧 drafts API 行为保持不变。附件内容存 <数据目录>/attachments/<org>/<id>。
     const attDir = (org: string) =>
-      join(".local", "attachments", org.replace(/[^a-zA-Z0-9._-]/g, "_"));
+      join(dataDir(), "attachments", org.replace(/[^a-zA-Z0-9._-]/g, "_"));
     const reqRow = (id: number) =>
       db
         .prepare("SELECT * FROM requirements WHERE id=? AND org=?")

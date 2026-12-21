@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { dataDir } from "./runtime.ts";
 import { DatabaseSync } from "node:sqlite";
 
 export type Task = {
@@ -233,7 +235,7 @@ export type RequestKey = {
 };
 
 export function store() {
-  const db = new DatabaseSync(".local/workflow.db");
+  const db = new DatabaseSync(join(dataDir(),"workflow.db"));
   db.exec(`PRAGMA busy_timeout=3000;
     CREATE TABLE IF NOT EXISTS drafts(
       id INTEGER PRIMARY KEY, author TEXT NOT NULL, spec TEXT NOT NULL,

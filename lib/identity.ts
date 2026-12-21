@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { dataDir, runtimeMode } from "./runtime.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
@@ -218,7 +220,7 @@ function teamIdentity(token: string): Identity | undefined {
 // 成员必须已激活（status='active'），unclaimed（已批准未设密）不可进工作台。
 // 仅当 Better Auth 表存在时才查（老库没跑过迁移，避免 no such table）。
 export function sessionIdentity(sessionToken: string): Identity | undefined {
-  if (!sessionToken || !existsSync(".local/workflow.db")) return undefined;
+  if (runtimeMode()!=="local" || !sessionToken || !existsSync(join(dataDir(),"workflow.db"))) return undefined;
   // Cookie 值是「原始会话 token + 点 + 签名」，库内只存原始 token。
   // 取第一个点之前的部分，并做 URL 解码（签名里的特殊字符被编码过）。
   const raw = decodeURIComponent(sessionToken.split(".")[0]);
@@ -296,11 +298,11 @@ function seedDemo(db: ReturnType<typeof store>) {
 }
 
 function demoIdentity(token: string): Identity | undefined {
-  if (!existsSync(".local/keys.json"))
+  if (!existsSync(join(dataDir(),"keys.json")))
     throw new Failure(401, "缺少身份配置，请先运行 pnpm run init");
   let keys: Record<string, string>;
   try {
-    keys = JSON.parse(readFileSync(".local/keys.json", "utf8"));
+    keys = JSON.parse(readFileSync(join(dataDir(),"keys.json"), "utf8"));
   } catch (error) {
     console.error(error);
     throw new Failure(500, "身份配置无效，请检查 .local/keys.json");
@@ -383,7 +385,7 @@ function dbIdentityBy(byEmail: string | undefined, token: string): Identity | un
 // Supabase 会话验证通过后按邮箱映射到组织成员；未匹配即未加入组织。
 export function resolveMember(email: string): Identity {
   const key = email.trim().toLowerCase();
-  if (existsSync(".local/team.json")) {
+  if (runtimeMode()==="local" && existsSync(".local/team.json")) {
     const team = validatedTeam();
     const me = key
       ? team.members.find((m) => (m.email ?? "").toLowerCase() === key)
@@ -410,7 +412,8 @@ export function resolveMember(email: string): Identity {
 }
 
 export function resolve(token: string): Identity {
-  if (existsSync(".local/team.json")) {
+  check(runtimeMode()!=="production",401,"生产环境不接受本地凭据");
+  if (runtimeMode()==="local" && existsSync(".local/team.json")) {
     const identity = teamIdentity(token);
     if (identity) return identity;
   } else {
@@ -426,7 +429,7 @@ export function resolve(token: string): Identity {
 // 再重查该成员在签发组织的 membership 当前角色与状态。令牌不含角色声明。
 // 数据库文件不存在时直接跳过，保持"缺少身份配置返回 401"的回退语义。
 export function tokenIdentity(token: string): Identity | undefined {
-  if (!token || !existsSync(".local/workflow.db")) return undefined;
+  if (!token || !existsSync(join(dataDir(),"workflow.db"))) return undefined;
   const hash = createHash("sha256").update(token).digest("hex");
   const db = store();
   try {

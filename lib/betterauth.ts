@@ -1,3 +1,4 @@
+import {runtimeMode} from "./runtime.ts";
 import { DatabaseSync } from "node:sqlite";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 
@@ -35,6 +36,7 @@ function requiredEnv(name: string): string {
 // 是否需要启用 Better Auth：显式开关或已配置密钥。默认关闭，
 // 保证既有演示/静态令牌模式零行为变化（回退语义见 ARCHITECTURE）。
 export function authEnabled(): boolean {
+  if(runtimeMode()!=="local")return false;
   return (
     process.env.XTEAM_EMAIL_AUTH === "1" ||
     !!process.env.BETTER_AUTH_SECRET?.trim()

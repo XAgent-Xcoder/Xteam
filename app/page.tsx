@@ -292,7 +292,7 @@ type InboxItem = {
   payload: Record<string, unknown>;
   sent_at: string | null;
 };
-type AuthConfig = { mode: "local" | "supabase"; url: string; anonKey: string };
+type AuthConfig = { mode: "demo" | "local" | "supabase"; url: string; anonKey: string };
 type LoadError = {
   code: string;
   title: string;
@@ -915,6 +915,7 @@ export default function Page() {
     // XT-107：本地模拟收件箱（无 SMTP 时邮件+链接落库），在「个人令牌」里供 TL 查看
     [outbox, setOutbox] = useState<OutboxItem[]>([]),
     // XT-107 邀请：TL 填收件邮箱直接开通，受邀者点链接设密码即注册成功
+    [inviteCode, setInviteCode] = useState(""),
     [inviteEmail, setInviteEmail] = useState(""),
     // 成员管理台：待审入组申请列表（TL/admin 在「成员」里审核，不再只靠邮件链接）
     [signups, setSignups] = useState<
@@ -984,6 +985,7 @@ export default function Page() {
   }
   // 登录身份变化时整体重置客户端状态，避免残留前一账号的看板缓存。
   function resetAll(message = "") {
+    setInviteCode("");
     loaded.current = "";
     org.current = "";
     setBoard(undefined);
@@ -1224,21 +1226,21 @@ export default function Page() {
           else setBenchError("身份已变化，请刷新");
         }).catch(e => setBenchError(message(e))),
       isTl
-        ? request("/api/drafts")
+        ? request("/api/drafts", undefined, override)
             .then((d) => setDrafts(d as Draft[]))
             .catch(() => setDrafts([]))
         : Promise.resolve(setDrafts([])),
-      request("/api/notifications/inbox")
+      request("/api/notifications/inbox", undefined, override)
         .then((n) => setInbox(n as InboxItem[]))
         .catch(() => setInbox([])),
       // TL 才需要的需求、模板、通知台账、个人令牌与组织开关；失败静默置空
       isTl
-        ? request("/api/requirements")
+        ? request("/api/requirements", undefined, override)
             .then((r) => setReqs(r as Requirement[]))
             .catch(() => setReqs([]))
         : Promise.resolve(setReqs([])),
-      isTl || roles.includes("admin")
-        ? request("/api/settings")
+      isTl || next.me.roles.includes("admin")
+        ? request("/api/settings", undefined, override)
             .then((s) =>
               setSettingsDays(
                 (s as { design_review_days: number }).design_review_days ?? 0,
@@ -1247,30 +1249,30 @@ export default function Page() {
             .catch(() => setSettingsDays(0))
         : Promise.resolve(setSettingsDays(0)),
       isTl
-        ? request("/api/templates")
+        ? request("/api/templates", undefined, override)
             .then((t) => setTemplates(t as OrgTemplate[]))
             .catch(() => setTemplates([]))
         : Promise.resolve(setTemplates([])),
       isTl
-        ? request("/api/notifications")
+        ? request("/api/notifications", undefined, override)
             .then((n) => setNotifRows(n as NotifyRow[]))
             .catch(() => setNotifRows([]))
         : Promise.resolve(setNotifRows([])),
-      request("/api/channels")
+      request("/api/channels", undefined, override)
         .then((c) => setChannelsData(c as ChannelsState))
         .catch(() => setChannelsData(null)),
-      request("/api/tokens")
+      request("/api/tokens", undefined, override)
         .then((t) => setTokens((t as { tokens: Token[] }).tokens))
         .catch(() => setTokens([])),
       // XT-107：模拟收件箱仅 TL 可读；非 TL 403 时静默清空（页面隐藏该区块）
-      isTl
-        ? request("/api/outbox")
+      isTl && mode === "local"
+        ? request("/api/outbox", undefined, override)
             .then((o) => setOutbox(o as OutboxItem[]))
             .catch(() => setOutbox([]))
         : Promise.resolve(setOutbox([])),
       // 成员管理台：待审入组申请仅 TL 可读；非 TL 静默清空
-      isTl
-        ? request("/api/requests")
+      isTl && mode === "local"
+        ? request("/api/requests", undefined, override)
             .then((r) =>
               setSignups(
                 (r as Array<{ id: number; email: string; name: string; status: string; created: string }>)
@@ -1319,7 +1321,7 @@ export default function Page() {
     return {
       code: "NETWORK ERROR",
       title: "无法连接服务",
-      text: "请检查本地服务是否已启动（默认 3100 端口）以及网络连接，然后重试。",
+      text: "请检查服务状态和网络连接，然后重试。",
     };
   };
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -1331,7 +1333,7 @@ export default function Page() {
         if (
           e instanceof ApiError &&
           (e.status === 401 || e.status === 403) &&
-          !board
+          !board && mode !== "supabase"
         ) {
           setLoadError(undefined);
           error(message(e));
@@ -2189,9 +2191,9 @@ export default function Page() {
     let cancelled = false,
       unsubscribe: (() => void) | undefined;
     void (async () => {
-      const cfg = (await fetch("/api/auth/config").then((r) =>
-        r.json(),
-      )) as AuthConfig;
+      const response = await fetch("/api/auth/config", {cache: "no-store"});
+      if (!response.ok) throw new Error("无法获取登录配置");
+      const cfg = await response.json() as AuthConfig;
       if (cancelled) return;
       setMode(cfg.mode);
       if (cfg.mode !== "supabase" || !cfg.url || !cfg.anonKey) return;
@@ -2219,7 +2221,7 @@ export default function Page() {
         }
       });
       unsubscribe = () => data.subscription.unsubscribe();
-    })();
+    })().catch(e => { if (!cancelled) setLoadError(loadFailure(e)); });
     return () => {
       cancelled = true;
       unsubscribe?.();
@@ -2334,6 +2336,20 @@ export default function Page() {
       error(oauth.message);
     }
   }
+  function enterDemo(role: string) {
+    void guarded(async () => {
+      const response = await fetch("/api/auth/demo", {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "x-xteam-demo": "1"},
+        body: JSON.stringify({role}),
+      });
+      if (!response.ok) throw new Error("无法进入本地演示");
+      const {token} = await response.json();
+      setKey(token);
+      await refresh(token);
+    }, e => error(message(e)));
+  }
+
   async function logout() {
     // XT-107：邮箱登录态（HttpOnly Cookie）与静态令牌态都先调服务端注销，
     // 后者会撤销会话，让旧 Cookie 立即失效；本地只清前端标记后刷新
@@ -2450,6 +2466,15 @@ export default function Page() {
     e.preventDefault();
     void guarded(
       async () => {
+        if (mode === "supabase") {
+          setInviteCode("");
+          const email = inviteEmail.trim();
+          const result = await request("/api/invitations", {
+            org: board!.me.org, email, name: email.split("@")[0], roles: ["dev"],
+          }) as {invitation: string};
+          setInviteCode(result.invitation);
+          return;
+        }
         const res = (await request("/api/invite", {
           email: inviteEmail.trim(),
         })) as { ok: boolean; reinvited?: boolean };
@@ -4444,6 +4469,18 @@ export default function Page() {
               )}
               {canManage ? (
                 <>
+                  {mode === "supabase" ? (
+                    <form onSubmit={submitInvite} className="grid">
+                      <label>开发者邮箱
+                        <input type="email" required value={inviteEmail}
+                          onChange={e => { setInviteEmail(e.target.value); setInviteCode(""); }} />
+                      </label>
+                      <button disabled={busy} className="btn">生成邀请码</button>
+                      {inviteCode && <label>请私下交给该邮箱本人，7 天内登录后输入
+                        <input readOnly value={inviteCode} onFocus={e => e.target.select()} />
+                      </label>}
+                    </form>
+                  ) : mode === "local" && <>
                   <form
                     id="inviteform"
                     onSubmit={submitInvite}
@@ -4497,6 +4534,7 @@ export default function Page() {
                     <p className="empty">暂无待审申请</p>
                   )}
 
+                  </>}
                   <h3 style={{ marginTop: 16 }}>成员 · {users.length}</h3>
                   {users.map((u) => {
                     const open = visible.filter(
@@ -6811,7 +6849,7 @@ export default function Page() {
               )}
               {/* XT-107 邀请：TL 填收件邮箱直接开通，对方点链接设密码即注册成功，
                   账号就是该邮箱。比「申请→审批」更快，适合 TL 主动拉人。 */}
-              {board?.me.roles.includes("tl") && (
+              {mode === "local" && board?.me.roles.includes("tl") && (
                 <>
                   <h3 style={{ marginTop: 16 }}>邀请成员</h3>
                   <small>
@@ -6989,11 +7027,28 @@ export default function Page() {
                   <p>{loadError.detail}</p>
                 </div>
               )}
+              {mode === "supabase" && key && loadError.code === "HTTP 403" && (
+                <form className="grid" onSubmit={e => {
+                  e.preventDefault();
+                  void guarded(async () => {
+                    await request("/api/invitations/accept", {token: inviteCode.trim()});
+                    setInviteCode("");
+                    await refresh();
+                  }, e => error(message(e)));
+                }}>
+                  <label>首次加入团队，请使用受邀邮箱登录并输入邀请码
+                    <input required value={inviteCode} onChange={e => setInviteCode(e.target.value)} />
+                  </label>
+                  {err && <small role="alert">{err}</small>}
+                  <button className="btn" disabled={busy}>接受邀请</button>
+                  <button type="button" className="btn" onClick={() => void logout()}>退出登录</button>
+                </form>
+              )}
               <div className="row">
                 <button
                   className="btn primary"
                   disabled={busy}
-                  onClick={() => reload()}
+                  onClick={() => mode ? reload() : location.reload()}
                 >
                   重试
                 </button>
@@ -7006,7 +7061,7 @@ export default function Page() {
               {logo}
               Xteam
             </div>
-            {authPage !== "none" ? (
+            {mode === "local" && authPage !== "none" ? (
               <AuthCard
                 page={authPage}
                 busy={busy}
@@ -7063,6 +7118,13 @@ export default function Page() {
                   >
                     使用 Google 登录 →
                   </button>
+                ) : mode === "demo" ? (
+                  <>
+                    <p>本地演示 · 选择角色体验模拟团队，变更仅保存在本机。</p>
+                    {Object.entries({tl:"团队负责人",lin:"林青 · 客户端开发",chen:"陈宇 · 服务端开发",review:"独立审核"}).map(([role,label]) =>
+                      <button type="button" className="btn" key={role} disabled={busy}
+                        onClick={() => enterDemo(role)}>{label}</button>)}
+                  </>
                 ) : mode === "local" ? (
                   <>
                     <label>
@@ -7119,6 +7181,7 @@ export default function Page() {
           </div>
         ) : (
           <ResponsiveShell
+            demo={mode === "demo"}
             orgName={board.me.orgName}
             userDisplayName={board.me.name}
             userRoleLabel={roleLabel(roles)}

@@ -4,31 +4,23 @@
 
 **接手 2.0**　先看 [当前工作与依赖](docs/TODO.md)，再按 [XT-403 至 XT-405 的集成记录](docs/TASKS.md#xt-403) 复核跨端协作。核心目标是 TL 和开发者各用自己的 Agent 完成派发、领取、同步、提交与验收，Web 能核对同一份结果。现行包版本为 0.1.0，2.0 已接入工作台、派发预览、需求签收和连续时间轴，待真实 Agent 与 TL 验收。十轮记录描述迭代历史，不代表已发布 1.x 或全部验收通过。
 
-[2.0 产品设计](docs/v2/README.md) · [Skill 协作与真实 Agent 验收](docs/v2/AGENT-ACCEPTANCE.md) · [五页原型验收](docs/v2/UI-ACCEPTANCE.md)（规划中，现行命令不变）
+[2.0 产品设计](docs/v2/README.md) · [Skill 协作与真实 Agent 验收](docs/v2/AGENT-ACCEPTANCE.md) · [五页原型验收](docs/v2/UI-ACCEPTANCE.md)
 
 [产品需求与长期路线](docs/PRD.md) · [技术设计与 API](docs/ARCHITECTURE.md) · [待开发](docs/TODO.md) · [已完成与验证](docs/DONE.md) · [共享 Skill](skills/xteam/SKILL.md)
 
 [开发入口](AGENTS.md) · [任务详情](docs/TASKS.md) · [技术决策](docs/adr/README.md) · [试点验收](docs/PILOT.md)
 
-## 当前版本 0.1
-
-单机原型，支持手动派发、项目默认负责人、个人任务、四列看板、进度记录、版本化提交、初审、TL 验收和打回。Web 工作台对照 docs/design/Xteam-Flow.html 实现，分为日程、看板、项目、需求、审核五个视图，桌面与窄屏均可操作。独立审核使用单独演示身份手动操作，未调用模型。无需 Supabase 或模型密钥。
-
 ## 启动
 
-使用 Node.js 24.2+ 或 26、pnpm 和 Python 3。已有依赖可直接执行 pnpm dev。pnpm 版本由 package.json 的 packageManager 固定为 10.33.2,依赖以 pnpm-lock.yaml 为准。以下命令适用于全新副本。
+使用 Node.js 24.2+ 或 26、pnpm 10.33.2 和 Python 3。全新副本先运行 `pnpm install --frozen-lockfile`。生产和演示使用同一份构建，启动时选择身份与数据目录。
 
-```sh
-pnpm install --frozen-lockfile
-pnpm run init
-pnpm dev
-```
+| 场景 | 命令 | 入口 |
+|---|---|---|
+| 本机开发 | `pnpm dev` | http://127.0.0.1:3100，带热更新的演示 |
+| 本机演示 | `pnpm build` 后 `pnpm start:demo` | http://127.0.0.1:3100，直接选择四种模拟身份 |
+| 线上单机 | `pnpm build` 后 `pnpm start:prod` 或 `pnpm start` | 127.0.0.1:3000，同机 HTTPS 反代，Supabase Google 登录 |
 
-打开 http://127.0.0.1:3100 。初始化只执行一次，已有凭据时会拒绝覆盖。网页登录只保留邮箱密码入口：首个 TL 可用初始化生成的演示凭据登录（终端复制后以 Bearer 方式调用 API，或见「在开发者终端使用 Skill」），再经「成员」管理台邀请真实成员入组，受邀者点邮件链接设密码后即以邮箱登录。演示凭据是恢复入口，不是常规登录方式。
-
-```sh
-node -p "require('./.local/keys.json').tl"   # 首个 TL 的演示凭据（恢复入口，勿外发）
-```
+**上线前先读[部署与验收](docs/DEPLOYMENT.md)**。线上必须配置项目外持久目录、组织、首位负责人及 Supabase 登录参数。缺少配置停止启动。旧 .local 保留原状，旧邮箱及 team.json 仅通过 `pnpm dev:local` 维护。新模式无需运行 init。
 
 | 身份 | 演示操作 |
 |---|---|
@@ -37,7 +29,7 @@ node -p "require('./.local/keys.json').tl"   # 首个 TL 的演示凭据（恢�
 | chen | 服务端默认负责人，用于验证看不到其他人的任务 |
 | review | 查看验收中的交付证据，给出独立初审意见 |
 
-用不同浏览器标签页分别登录，操作后点刷新。登录凭据只在当前页面内存中保存。演示密钥和 SQLite 数据存放于 .local，勿提交、共享或部署到公网。拥有本机目录读取权限的人能够获取所有演示角色。
+用不同浏览器标签页分别登录，操作后点刷新。登录凭据只在当前页面内存中保存。演示密钥和 SQLite 数据存放于 .local/demo，勿提交、共享或部署到公网。拥有本机目录读取权限的人能够获取所有演示角色。
 
 ## 在开发者终端使用 Skill
 
@@ -49,10 +41,11 @@ curl -fsSL https://<你的服务域名>/skill/install | bash
 
 脚本做全局安装：实体只放一份在 ~/.local/share/xteam-skill/xteam，再为本机已装的每个 Agent 工具建符号链接指向它——Claude Code（~/.claude/skills/xteam）、Codex（~/.codex/skills/xteam）、Qoder（~/.qoder/skills/xteam）、OpenCode（~/.config/opencode/skill/xteam，注意单数 skill）、Cursor（~/.cursor/skills/xteam）、Gemini CLI（~/.gemini/skills/xteam），以及始终创建的通用约定目录（~/.agents/skills/xteam）；XTEAM_SKILL_DIRS 可追加自定义。已装判定为对应配置目录或命令存在，遇旧的实体拷贝会先备份为 xteam.bak 再换软链。一次安装，所有工具共享同一份；重跑同一命令即升级，链接自动指向新版本，永远与服务端同版本。令牌不拼进安装命令，装完另行申领个人令牌后配置 `export XTEAM_TOKEN=<你的令牌>` 与 `export XTEAM_BASE_URL=<你的服务域名>`（令牌签发见[个人令牌](#个人令牌)，地址与安全约束见[远程接入](#远程接入)）。
 
-仅在本机演示环境，使用以下命令给当前终端配置林青的身份。只向开发 Agent 提供自己的 XTEAM_TOKEN。将 skills/xteam 作为完整目录交给支持该格式的 Agent，或直接调用脚本。
+仅在本机演示环境，确认 XTEAM_BASE_URL 指向本机后使用以下命令给当前终端配置林青的身份。只向开发 Agent 提供自己的 XTEAM_TOKEN。将 skills/xteam 作为完整目录交给支持该格式的 Agent，或直接调用脚本。
 
 ```sh
-export XTEAM_TOKEN="$(node -p "require('./.local/keys.json').lin")"
+export XTEAM_BASE_URL=http://127.0.0.1:3100
+export XTEAM_TOKEN="$(node -p "require('./.local/demo/keys.json').lin")"
 python3 skills/xteam/scripts/team.py list
 ```
 
@@ -76,21 +69,19 @@ unset XTEAM_TOKEN
 
 ## 验证和迁移
 
-pnpm test 使用临时数据库。pnpm build 执行类型检查和生产构建，pnpm start 运行构建产物。开发和生产服务使用同一端口，请勿同时启动。
+使用独立工作目录执行 `pnpm test`、`pnpm build` 和 `pnpm test:runtime`。后一项通过临时目录、临时端口和模拟会话验证同一份构建的两种启动路径。已有团队数据迁移和回退见[部署手册](docs/DEPLOYMENT.md#备份与回退)。
 
-从 /tmp 迁移时先停止服务。保留源码、当前锁文件、.gitignore 和文档。新副本推荐排除 node_modules、.next、.local，按全新副本步骤启动。需要保留个人演示数据时单独保管 .local。
+### Supabase 登录（线上）
 
-### Supabase 登录（可选）
+线上以受邀邮箱匹配组织成员，当前验证器要求 HS256 和 Google 身份。只向浏览器返回公开配置。首位负责人通过 XTEAM_OWNER_EMAIL 引导，后续成员由负责人在「项目与设置」的「团队成员」生成邀请码。
 
-设置 SUPABASE_URL、SUPABASE_ANON_KEY 和 SUPABASE_JWT_SECRET 后，网页改用 Supabase Auth 的 Google 登录：服务端自行验签访问令牌（HS256，即 Supabase 项目的 legacy JWT secret），按 .local/team.json 成员邮箱取人，未加入组织的账号得到明确提示；未配置这些环境变量时保持本地演示身份不变。Google 回跳地址需加入 Supabase 的 Redirect URLs 允许列表。
+### 团队模式（旧版开发）
 
-### 团队模式（多组织）
-
-在 .local/team.json 提供组织、成员（含个人凭据）和项目配置后，服务端按组织校验访问：成员只读本组织的项目与任务，两个组织的同名项目互不可读，跨组织派发或操作被拒，缺少身份配置时拒绝访问。删除 team.json 即回退到单机演示模式，.local/workflow.db 中的旧演示数据原样保留；团队任务归属记录在新增的 task_orgs 表，回退后可整体删除该表。团队凭据与演示凭据互不通用。
+旧版 `pnpm dev:local` 保留 .local/team.json 多组织开发与 .local/workflow.db。仅旧版初始化本机演示凭据时使用 `pnpm run init`。勿将该目录复制到生产环境。
 
 ### 组织与成员管理
 
-成员、角色与邀请保存在本地组织库（.local/workflow.db 的 organizations、memberships、invitations 表），team.json 仅作首次引导：存在时校验并把组织与成员导入组织库（只补缺，不覆盖库内的移除与角色变更），TL 同时承担成员管理（admin），可经角色变更分离；删除 team.json 的回退语义不变。角色为 admin、tl、dev、review 的组合，同一人可兼任多角色。接口权限校验全在服务端：POST /api/orgs 建组织（创建者成为管理员）、POST /api/invitations 生成带过期时间的邀请、POST /api/invitations/accept 接受邀请（本地模式凭邀请令牌返回一次性个人凭据，Supabase 模式须已验证会话且邮箱与邀请一致）、POST /api/members/remove 与 /api/members/roles 管理成员（仅组织 admin）。每次请求重查成员状态：已移除成员的现有凭据立即失效，过期或已使用的邀请被拒，跨组织读写与成员管理被拒。兼任 TL 或审核的交付人不能对本人交付的任务自审（pass/fail）或最终验收（accept/reject）。演示模式把 tl、lin、chen、review 映射到组织库的 demo 组织，可用成员管理接口调整角色（如给开发者追加 TL 与审核）演示多角色边界。
+线上一个实例对应一个组织。负责人邀请开发者后可调整角色。服务端按成员当前状态与角色授权，初始负责人受保护。接口见[组织与成员管理](docs/ARCHITECTURE.md#组织与成员管理)。
 
 ### 个人令牌
 
@@ -107,11 +98,11 @@ curl -X POST http://127.0.0.1:3100/api/tokens \
 
 ### 项目与默认负责人
 
-项目以稳定 ID 落库在本地组织库（.local/workflow.db 的 projects 表，属组织，名称组织内唯一）。演示模式的"移动端/服务端"与团队配置中的项目在打开数据库时自动迁移入库（只补缺），派发时按项目名称或稳定 ID 解析。TL 派发时可省略负责人，服务端解析项目当前有效默认负责人；默认人已离职或被移除时派发被拒并提示重新选择，绝不随机换人，TL 也可显式指定负责人覆盖。每次派发在任务 spec 中固化负责人与项目 ID 快照：之后修改默认负责人或项目改名（POST /api/projects，TL 或 admin）都不重写历史任务，改名后项目 ID 不变、按新名称派发仍归属同一项目。
+项目以稳定 ID 落库在本地组织库（当前模式数据目录中 workflow.db 的 projects 表，属组织，名称组织内唯一）。演示模式的"移动端/服务端"与团队配置中的项目在打开数据库时自动迁移入库（只补缺），派发时按项目名称或稳定 ID 解析。TL 派发时可省略负责人，服务端解析项目当前有效默认负责人；默认人已离职或被移除时派发被拒并提示重新选择，绝不随机换人，TL 也可显式指定负责人覆盖。每次派发在任务 spec 中固化负责人与项目 ID 快照：之后修改默认负责人或项目改名（POST /api/projects，TL 或 admin）都不重写历史任务，改名后项目 ID 不变、按新名称派发仍归属同一项目。
 
 ### 需求版本、模板与附件
 
-草稿并入需求模型：requirements 以 stage 区分 `draft / pending / dispatched / completed`，默认 pending。私有草稿（draft）仅创建者可见，可随时编辑、生成新版本或删除；待确认（pending）由创建者与授权评审查看、编辑并比对历史版本；派发（publish）把当前版本号固化进任务快照并置为 dispatched，原版本冻结，后续修改只生成新版本、不自动影响已派发任务；涉及已派发任务的需求变更须明确确认并通知相关负责人。需求支持版本管理与历史版本差异对比（详情接口返回全部版本，界面可比对任意两个版本的字段差异）。POST /api/requirements 只需 goal 即可先记一条需求，TL 用 POST /api/requirements/{id}/versions 编辑生成新版本，旧版本只读保留；POST /api/requirements/{id}/review（TL 或审核者）可标记评审通过与否，不影响派发校验。组织模板（POST /api/templates 存、GET /api/templates 取）属组织，跨组织不可读；需求创建时可传 template 编号套用模板。附件（POST /api/requirements/{id}/attachments，TL 上传 base64）内容只存本机 .local/attachments/<组织>/，仅 TL 与被派发到该需求的成员可见，下载接口每次重新校验访问权。旧 /api/drafts 路径由 requirements(stage='draft') 承载并保持兼容返回 `{id, spec, task}`，同时新增草稿编辑（POST /api/drafts/{id}）与删除（DELETE /api/drafts/{id}，仅作者、仅 draft 阶段）。Web「需求」视图列出私有草稿与经 /api/requirements 创建的需求，支持编辑生成新版本、派发为任务、标记评审、拆解建议、附件上传与查看（附件编号可复制）；需求标准化经 Web「标准化草稿」入口从原文生成。
+草稿并入需求模型：requirements 以 stage 区分 `draft / pending / dispatched / completed`，默认 pending。私有草稿（draft）仅创建者可见，可随时编辑、生成新版本或删除；待确认（pending）由创建者与授权评审查看、编辑并比对历史版本；派发（publish）把当前版本号固化进任务快照并置为 dispatched，原版本冻结，后续修改只生成新版本、不自动影响已派发任务；涉及已派发任务的需求变更须明确确认并通知相关负责人。需求支持版本管理与历史版本差异对比（详情接口返回全部版本，界面可比对任意两个版本的字段差异）。POST /api/requirements 只需 goal 即可先记一条需求，TL 用 POST /api/requirements/{id}/versions 编辑生成新版本，旧版本只读保留；POST /api/requirements/{id}/review（TL 或审核者）可标记评审通过与否，不影响派发校验。组织模板（POST /api/templates 存、GET /api/templates 取）属组织，跨组织不可读；需求创建时可传 template 编号套用模板。附件（POST /api/requirements/{id}/attachments，TL 上传 base64）内容只存`<数据目录>/attachments/<组织>/`，仅 TL 与被派发到该需求的成员可见，下载接口每次重新校验访问权。旧 /api/drafts 路径由 requirements(stage='draft') 承载并保持兼容返回 `{id, spec, task}`，同时新增草稿编辑（POST /api/drafts/{id}）与删除（DELETE /api/drafts/{id}，仅作者、仅 draft 阶段）。Web「需求」视图列出私有草稿与经 /api/requirements 创建的需求，支持编辑生成新版本、派发为任务、标记评审、拆解建议、附件上传与查看（附件编号可复制）；需求标准化经 Web「标准化草稿」入口从原文生成。
 
 ### 批量派发与交付项
 
@@ -155,7 +146,8 @@ TL 可生成昨日（或指定日期）的团队日报（XT-305）：POST /api/r
 将同一份 skills/xteam 提供给 TL 的 Agent，独立配置 XTEAM_TOKEN。初次本机演示时在项目根目录运行以下命令，仅把 TL 凭据传给 TL 的会话。
 
 ```sh
-export XTEAM_TOKEN="$(node -p "require('./.local/keys.json').tl")"
+export XTEAM_BASE_URL=http://127.0.0.1:3100
+export XTEAM_TOKEN="$(node -p "require('./.local/demo/keys.json').tl")"
 python3 skills/xteam/scripts/team.py list
 ```
 

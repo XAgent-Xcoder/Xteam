@@ -1,3 +1,4 @@
+import {runtimeMode} from "./runtime.ts";
 // 通知渠道适配器（XT-304）：发送端（POST /notifications/send）按行上的 channel
 // 选择适配器同步投递，成功置 sent，失败把可读原因写入 last_error 供重试；
 // 通知失败不回滚已派任务。调用方只传摘要，不传令牌等敏感信息。
@@ -82,6 +83,7 @@ export function defaultChannel(): string {
 // 2. 未设置时，自动检测已配置的真实外发通道（Resend 邮件 + 所有已启用的外部插件）；
 // 3. 均未配置时回落到 ["inbox"]，保持单机演示与既有测试行为不变。
 export function activeChannels(): string[] {
+  if(runtimeMode()==="demo")return ["inbox"];
   const raw = process.env[CHANNEL_ENV]?.trim();
   if (raw) {
     const builtin = new Set(["inbox", "webhook", "email"]);
@@ -603,7 +605,7 @@ async function deliverAsync(row: {
 // 失败记录 failed + last_error，不抛异常、不影响业务响应。
 // 设置 XTEAM_NOTIFY_AUTO_SEND=0 可关闭自动推送。
 export async function flushAutoNotifications(org?: string): Promise<void> {
-  if (process.env.XTEAM_NOTIFY_AUTO_SEND === "0") return;
+  if (runtimeMode()==="demo" || process.env.XTEAM_NOTIFY_AUTO_SEND === "0") return;
   const db = store();
   let pending: Notification[] = [];
   try {

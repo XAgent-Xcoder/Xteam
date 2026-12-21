@@ -60,6 +60,7 @@ export interface V2NavItem {
   badge?: number;
 }
 export interface ResponsiveShellProps {
+  demo?: boolean;
   orgName?: string;
   activeNav: V2NavKey;
   navItems: V2NavItem[];
@@ -88,6 +89,7 @@ const groups = {
 } as const;
 
 export function ResponsiveShell({
+  demo = false,
   orgName = "产品研发组",
   activeNav,
   navItems,
@@ -347,11 +349,11 @@ export function ResponsiveShell({
               <Glyph name="menu" />
             </button>
           )}
-          <span>{orgName === "本地演示" ? "研发空间" : orgName}</span>
+          <span>{demo ? "研发空间" : orgName}</span>
           <Glyph name="go" />
           <strong>{title}</strong>
           <div className="xt2-top-end">
-            {orgName === "本地演示" && <span>本地演示</span>}
+            {demo && <span>本地演示</span>}
             {!phone && (
               <button className="xt2-skill-link" onClick={onSkill}>
                 <Glyph name="spark" />

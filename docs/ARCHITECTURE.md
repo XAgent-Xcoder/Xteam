@@ -2,13 +2,19 @@
 
 ## 已落地的最小架构
 
-Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx 展示操作，app/api/[...path]/route.ts 解析请求，lib/identity.ts 负责身份解析与组织配置，lib/store.ts 负责 SQLite 结构与迁移，lib/workflow.ts 保留权限校验、状态流转及事件持久化。Zod 校验输入。默认单组织演示模式使用 .local/keys.json 与预置项目；存在 .local/team.json 时进入多组织模式，组织和成员来自配置文件，任务归属记录在新增的 task_orgs 表，每次请求先校验有效成员再按组织过滤任务与项目，同名项目互不可见，演示凭据与团队凭据互不通用。删除 team.json 即回退演示模式，旧数据不受影响；缺少任一身份配置时拒绝访问（401）。采用 Node 内置 SQLite 减少首次运行依赖，单进程同步读写仅适用于本地试用。
+Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx 展示操作，app/api/[...path]/route.ts 解析请求，lib/identity.ts 负责身份解析与组织配置，lib/store.ts 负责 SQLite 结构与迁移，lib/workflow.ts 保留权限校验、状态流转及事件持久化。Zod 校验输入。
+
+### 启动边界
+
+见 [ADR-009](adr/README.md#adr-009) 和[部署手册](DEPLOYMENT.md)。scripts/start.mjs 先设置运行模式、校验配置与目录，再初始化数据并启动 Next。lib/runtime.ts 统一解析目录，SQLite、附件与演示身份共用同一目录根。生产库记录身份来源并校验初始负责人。应用路由按进程模式校验数据标记，客户端无法通过请求指定模式。NODE_ENV 仅区分开发和构建运行。
 
 任务表 tasks 存派发快照 spec、状态 status、乐观版本 version、交付打回次数 returns 及本轮初审结果 approved。events 按顺序记录操作者、动作、内容和 UTC 时间。写入使用 BEGIN IMMEDIATE，在事务内核对版本、权限和状态并追加记录。版本号是任务操作序号，revision 是交付代码版本，两者独立。
 
 ## 注册登录与退出
 
-三种登录模式由环境变量切换：XT-107 邮箱登录（XTEAM_EMAIL_AUTH=1 或配置 BETTER_AUTH_SECRET）为正式路径——Better Auth 签发 HttpOnly 会话 Cookie，服务端按会话查 user→members 映射取人，准入（申请/批准/直接邀请/首次设密/重置）走 lib/admission.ts 与 lib/betterauth.ts，一次性链接 24 小时用后即焚；SUPABASE_URL 与 SUPABASE_ANON_KEY 齐备时为可选的 Supabase Auth 模式（另需 SUPABASE_JWT_SECRET，服务端自行验签 HS256 访问令牌），网页登录墙仅保留邮箱登录入口，凭据粘贴登录不再出现在 UI；两者都未配置时回落本地演示身份（keys.json），既有行为与测试不变。服务端从已验证会话取人：lib/auth.ts 校验签名、过期时间与签发方，再查 revoked_sessions 撤销名单，最后按邮箱匹配 team.json 成员（lib/identity.ts 的 resolveMember），无匹配成员返回 403"尚未加入组织"。GET /api/auth/config 下发客户端初始化配置（anon key 为公开凭据），POST /api/auth/logout 服务端撤销当前会话（按 jti 或令牌摘要记录，随过期自动清理），退出后旧凭据立即失效，未验证身份的任意字段不被采信。前端使用 supabase-js：Google 登录的 redirectTo 保留登录前页面地址，刷新后经 INITIAL_SESSION 恢复同一身份，访问令牌过期先续期再重试一次，退出或换账号时整体重置看板状态，避免残留前一账号缓存。
+GET /api/auth/config 公开模式和浏览器登录配置。线上返回 supabase，校验 HS256、issuer、有效期、用户、邮箱、Google 提供方、角色和受众，按组织成员授权。退出时撤销当前访问令牌，并由客户端退出 Supabase。Skill 使用本人签发的个人令牌。生产拒绝演示密钥、旧 Cookie 和组织自建。
+
+演示返回 demo，POST /api/auth/demo 接受四个角色之一，要求本机 Host、同源 Origin（若提供）与 x-xteam-demo 请求头。生产该路径返回 404。两个模式均关闭旧邮箱准入与模拟邮件入口。XT-107 仅在 dev:local 下维护。
 
 ## 组织与成员管理
 
@@ -16,11 +22,11 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|
-| POST /api/orgs | 已验证用户 | 建组织，创建者成为管理员，可自选初始角色与项目（项目负责人限本人） |
-| POST /api/invitations | 组织 admin | 生成邀请：邮箱、姓名、角色、过期时间（60 秒至 30 天，默认 7 天），返回一次性邀请令牌 |
+| POST /api/orgs | 已验证用户，生产禁用 | 建组织，创建者成为管理员，可自选初始角色与项目（项目负责人限本人） |
+| POST /api/invitations | TL 或组织 admin | 生成邀请：邮箱、姓名、角色、过期时间（60 秒至 30 天，默认 7 天），返回一次性邀请令牌 |
 | POST /api/invitations/accept | 邀请令牌 | 接受邀请加入：本地模式凭邀请令牌换取一次性个人凭据；Supabase 模式须已验证会话且邮箱与邀请一致。曾被移出的成员凭新邀请重新加入 |
-| POST /api/members/remove | 组织 admin | 移除成员，所有请求重查状态，现有凭据立即失效 |
-| POST /api/members/roles | 组织 admin | 变更角色，多角色即时生效；已移除成员须先重新邀请 |
+| POST /api/members/remove | TL 或组织 admin | 移除成员，所有请求重查状态，现有凭据立即失效 |
+| POST /api/members/roles | TL 或组织 admin | 变更角色，多角色即时生效；已移除成员须先重新邀请 |
 
 关键规则：过期或已使用的邀请被拒（403/409）；已移除成员凭据立即失效（403）；跨组织读写与成员管理被拒，任务归属继续按 task_orgs 过滤；交付人不能对本人交付的任务 pass/fail/reject/accept（lib/workflow.ts 在角色校验后做独立性校验）；初审与最终验收可由同一人完成（第六轮：TL 为最终把关人），自审约束仅剩「不能审本人交付」。同一凭据属于多个组织时暂不支持切换（409），组织切换留给团队看板任务（XT-106）。400 参数错误，404 邀请或成员不存在，409 编号或邀请重复。
 
@@ -28,6 +34,8 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 个人令牌供脚本与 Agent 长期代表本人调用 API。lib/store.ts 新增 personal_tokens 表（id、member、org、hash=SHA-256 摘要、purpose 用途标记、prefix 掩码前缀、issued/expires、revoked），lib/auth.ts 的 handleTokens 提供三个服务端接口：POST /api/tokens 签发（已登录成员即可，purpose 可选 64 字符内标记，expires_in 60 秒至 30 天，默认 30 天）、GET /api/tokens 列表（只含前缀掩码与元数据，不含摘要与明文）、POST /api/tokens/revoke 撤销（仅限本人令牌）。明文只在签发响应出现一次，服务端库表、日志、错误与列表都不含明文。认证链上 Bearer 先按摘要匹配 personal_tokens（lib/identity.ts 的 tokenIdentity，数据库文件不存在时跳过以保持缺配置 401 语义），命中后校验未撤销、未过期，再重查该成员在签发组织的 membership 当前角色与状态；未命中回落 Supabase 会话验证或演示凭据。令牌不携带角色声明，签发与撤销请求经 Zod strict 校验拒绝未知字段（含 roles），角色只来自服务端 membership，移除成员后其全部令牌立即失效。
 ## XT-107
+
+以下邮箱准入流程仅限旧版开发模式，线上与演示遵循上方启动边界。
 
 **邮箱注册与准入 · 单组织，已实现（真实 SMTP、Supabase 回归与跨设备联调待验收）**
 
@@ -54,7 +62,7 @@ Next.js App Router 和 Python 标准库客户端共用 REST API。app/page.tsx �
 
 公开申请按规范化邮箱查重，行为按状态分流：无记录建 pending；pending 返回 409 且不重复建记录、不重复发信；已批准待激活返回 409 并提示查收设密邮件（可补发）；已激活（active）返回 409 提示直接登录或忘记密码，**不得重建账号、覆盖角色或重置密码**；曾拒绝或移除（removed）允许重新申请，复用该邮箱记录置回 pending 并保留历史审计，重新走审批。所有分支对外提示只描述「需要做什么」，不暴露除该邮箱自身以外的账号信息。
 
-首个 TL 由初始化脚本建立：演示模式 `node init.mjs` 写入 `tl` 静态令牌并授予 admin+tl，真实多组织部署由部署者用同一脚本指定首个管理员；**自助申请一律 pending + dev，不能成为 TL**。组织始终须保留至少一名 active 的 tl/admin——成员管理接口拒绝移除组织内最后一名 tl/admin；若组织已无可用 tl/admin，`node init.mjs` 可重建演示 TL 凭据作为恢复入口，只补缺、不覆盖既有数据。
+旧开发模式使用 init.mjs 生成本地角色凭据。线上由启动器初始化负责人，不能通过自助申请获取 TL 权限。
 
 回退时关闭新增邮箱入口及会话鉴权，保留原令牌通道和已写入的身份映射。既有成员权限校验始终生效。开发与验收见[任务详情](TASKS.md#xt-107)。
 
@@ -161,7 +169,7 @@ requirements 表在既有字段（id、org、author、current）上新增 stage�
 
 需求状态与任务状态相互独立：任务仍是待办、开发中、验收中、已完成四态，不因需求阶段变化而改变。
 
-需求版本化落在 lib/store.ts 的 requirements、requirement_versions 表（XT-201）。POST /api/requirements 至少提供 goal 与 project（草稿与需求共用同一套必填：goal 写清目标，project 写明所属项目；模板可只给 name+goal，创建时由 TL 指定 project）。project 命中已有项目即归属，未命中则以该名新建项目后归属（owner 留空，派发时必须显式指定负责人，不猜测）；归属判定与落库都在服务端，Skill 只透传项目名。projectId 作为派生字段写入需求版本快照，供稳定引用与追溯。也可传 template 模板编号从组织模板创建；不显式走草稿时 stage=pending。TL 通过 POST /api/requirements/{id}/versions 编辑当前版本生成新版本：内容为上一版本与提交字段的合并，旧版本记录只读保留。发布（POST /api/requirements/{id}/publish，TL）在派发事务内把当前版本号固化进任务快照 spec.requirement 与 spec.requirementVersion，并置 stage=dispatched；之后的编辑只产生新版本，不重写已派发任务引用的旧版本与字段快照。涉及已派发任务的需求变更须明确确认并通知相关任务负责人。GET /api/requirements/{id} 返回全部版本，供界面选择两个版本做字段差异对比。GET /api/requirements 按组织过滤：TL 看全部，开发与审核者只看到有任务派发给自己的需求（审核者另含验收中的任务），未派发需求对其他成员不可见（404）；pending/draft 按上表可见范围收口。评审标记 POST /api/requirements/{id}/review（TL 或审核者，`{approved, note?}`）只改当前版本的 review 状态（approved/rejected），不影响派发必填字段校验。组织模板存 org_templates 表（属组织）：POST /api/templates 存、GET /api/templates 与 /api/templates/{id} 取（限 TL），跨组织读不到（404）。私有附件：POST /api/requirements/{id}/attachments（TL，`{name, data(base64)}`，上限约 5MB）把内容写入 .local/attachments/<组织>/<附件编号>（.local 已被 gitignore），元数据落 attachments 表；GET /api/attachments/{id} 每次下载都重新校验访问权（TL 或被派发到该需求的成员，其他人 403/404），附件编号校验十六进制格式防路径逃逸，不做通用文件服务。
+需求版本化落在 lib/store.ts 的 requirements、requirement_versions 表（XT-201）。POST /api/requirements 至少提供 goal 与 project（草稿与需求共用同一套必填：goal 写清目标，project 写明所属项目；模板可只给 name+goal，创建时由 TL 指定 project）。project 命中已有项目即归属，未命中则以该名新建项目后归属（owner 留空，派发时必须显式指定负责人，不猜测）；归属判定与落库都在服务端，Skill 只透传项目名。projectId 作为派生字段写入需求版本快照，供稳定引用与追溯。也可传 template 模板编号从组织模板创建；不显式走草稿时 stage=pending。TL 通过 POST /api/requirements/{id}/versions 编辑当前版本生成新版本：内容为上一版本与提交字段的合并，旧版本记录只读保留。发布（POST /api/requirements/{id}/publish，TL）在派发事务内把当前版本号固化进任务快照 spec.requirement 与 spec.requirementVersion，并置 stage=dispatched；之后的编辑只产生新版本，不重写已派发任务引用的旧版本与字段快照。涉及已派发任务的需求变更须明确确认并通知相关任务负责人。GET /api/requirements/{id} 返回全部版本，供界面选择两个版本做字段差异对比。GET /api/requirements 按组织过滤：TL 看全部，开发与审核者只看到有任务派发给自己的需求（审核者另含验收中的任务），未派发需求对其他成员不可见（404）；pending/draft 按上表可见范围收口。评审标记 POST /api/requirements/{id}/review（TL 或审核者，`{approved, note?}`）只改当前版本的 review 状态（approved/rejected），不影响派发必填字段校验。组织模板存 org_templates 表（属组织）：POST /api/templates 存、GET /api/templates 与 /api/templates/{id} 取（限 TL），跨组织读不到（404）。私有附件：POST /api/requirements/{id}/attachments（TL，`{name, data(base64)}`，上限约 5MB）把内容写入 `<数据目录>/attachments/<组织>/<附件编号>`，元数据落 attachments 表；GET /api/attachments/{id} 每次下载都重新校验访问权（TL 或被派发到该需求的成员，其他人 403/404），附件编号校验十六进制格式防路径逃逸，不做通用文件服务。
 
 | 方法与相对路径 | 角色 | 结果 |
 |---|---|---|

@@ -4,11 +4,15 @@
   "description": "",
   "scripts": {
     "init": "node init.mjs",
-    "dev": "next dev --webpack -H 127.0.0.1 -p 3100",
-    "test": "node --test tests/*.test.mjs",
+    "dev": "node scripts/start.mjs demo dev",
+    "test:runtime": "python3 tests/runtime-smoke.py",
+    "test": "node --import ./tests/isolated-env.mjs --test tests/*.test.mjs",
     "build": "next build --webpack",
-    "start": "next start -H 127.0.0.1 -p 3100",
-    "report:daily": "node scripts/daily-report.mjs"
+    "start": "node scripts/start.mjs production start",
+    "report:daily": "node scripts/daily-report.mjs",
+    "dev:local": "node scripts/start.mjs local dev",
+    "start:prod": "node scripts/start.mjs production start",
+    "start:demo": "node scripts/start.mjs demo start"
   },
   "type": "module",
   "private": true,

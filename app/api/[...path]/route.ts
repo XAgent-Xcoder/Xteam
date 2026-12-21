@@ -1,3 +1,8 @@
+import {
+  runtimeMode,
+  validateStorage,
+  validateProduction,
+} from "../../../lib/runtime";
 import { dispatch, failure } from "../../../lib/workflow";
 import { dispatch as orgDispatch } from "../../../lib/org";
 import { handleAuth, handleTokens } from "../../../lib/auth";
@@ -16,9 +21,44 @@ async function handle(
   // XT-107：邮箱登录态用 HttpOnly 会话 Cookie（better-auth.session_token），
   // 不带 Bearer。提取它透传给 authenticate，与个人令牌等价。
   const sessionToken =
-    req.headers.get("cookie")?.match(/better-auth\.session_token=([^;]+)/)?.[1] ||
-    "";
+    req.headers
+      .get("cookie")
+      ?.match(/better-auth\.session_token=([^;]+)/)?.[1] || "";
   try {
+    const mode = runtimeMode();
+    if (mode !== "local") {
+      validateStorage();
+      if (mode === "production") validateProduction();
+      if (
+        [
+          "register",
+          "requests",
+          "decide",
+          "invite",
+          "forgot-password",
+          "set-password",
+          "outbox",
+        ].includes(path[0])
+      )
+        return Response.json(
+          { error: "当前模式未开放此入口" },
+          { status: 404 },
+        );
+      if (mode === "demo") {
+        const host = req.headers.get("host") ?? "";
+        if (
+          !/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host) ||
+          (req.headers.has("origin") &&
+            req.headers.get("origin") !== "http://" + host)
+        )
+          return Response.json({ error: "演示服务仅限本机" }, { status: 403 });
+        if (path[0] === "channels" && req.method !== "GET")
+          return Response.json(
+            { error: "演示模式不连接外部渠道" },
+            { status: 403 },
+          );
+      }
+    }
     if (path[0] === "auth") return await handleAuth(path, req, sessionToken);
     // 可插拔外部通知渠道交互 Webhook：/api/channels/{name}/webhook（平台无关转发）
     if (path[0] === "channels" && path.length === 3 && path[2] === "webhook") {
@@ -33,15 +73,23 @@ async function handle(
       });
       return res;
     }
-    if (path[0] === "register" ||
-        path[0] === "requests" ||
-        path[0] === "decide" ||
-        path[0] === "invite" ||
-        path[0] === "forgot-password" ||
-        path[0] === "set-password" ||
-        path[0] === "outbox")
+    if (
+      path[0] === "register" ||
+      path[0] === "requests" ||
+      path[0] === "decide" ||
+      path[0] === "invite" ||
+      path[0] === "forgot-password" ||
+      path[0] === "set-password" ||
+      path[0] === "outbox"
+    )
       return Response.json(
-        await admissionDispatch(path, req.method, token, await req.json().catch(() => null), sessionToken),
+        await admissionDispatch(
+          path,
+          req.method,
+          token,
+          await req.json().catch(() => null),
+          sessionToken,
+        ),
         { headers: { "Cache-Control": "no-store" } },
       );
     const body =
@@ -62,7 +110,10 @@ async function handle(
     const result = dispatch(path, req.method, token, body, sessionToken);
     // 写操作成功后异步触发真实外发渠道（email / webhook）自动投递，
     // 不阻塞当前请求响应，失败落库 failed 供通知台账重试
-    if ((req.method === "POST" || req.method === "DELETE") && path.join("/") !== "batches/preview") {
+    if (
+      (req.method === "POST" || req.method === "DELETE") &&
+      path.join("/") !== "batches/preview"
+    ) {
       setImmediate(() => {
         void flushAutoNotifications().catch((err) => {
           console.error("[xteam:notify]", err);

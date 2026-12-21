@@ -1,3 +1,6 @@
+import { runtimeMode, validateProduction, dataDir } from "./runtime.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   createHash,
   createHmac,
@@ -15,17 +18,24 @@ import {
   type Identity,
 } from "./identity.ts";
 import { store } from "./store.ts";
-import { authEnabled, revokeSession as revokeAuthSession } from "./betterauth.ts";
+import {
+  authEnabled,
+  revokeSession as revokeAuthSession,
+} from "./betterauth.ts";
 
 // 环境变量驱动：SUPABASE_URL 与 SUPABASE_ANON_KEY 齐备时启用 Supabase Auth，
 // 否则回落到本地演示身份。HS256 会话使用 SUPABASE_JWT_SECRET 自行验签。
 export function authMode(): "supabase" | "local" {
+  if (runtimeMode() === "production") return "supabase";
+  if (runtimeMode() === "demo") return "local";
   return process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY
     ? "supabase"
     : "local";
 }
 
 export function clientConfig() {
+  if (runtimeMode() === "demo") return { mode: "demo", url: "", anonKey: "" };
+  if (runtimeMode() === "production") validateProduction();
   return {
     mode: authMode(),
     url: (process.env.SUPABASE_URL ?? "").replace(/\/$/, ""),
@@ -39,6 +49,9 @@ type Claims = {
   exp?: number;
   iss?: string;
   jti?: string;
+  role?: string;
+  aud?: string;
+  app_metadata?: { provider?: string };
 };
 
 function decodePayload(token: string): Claims {
@@ -74,6 +87,14 @@ function verifyAccess(token: string): Claims {
       throw invalid();
     const claims = decodePayload(token);
     if (!claims.sub) throw invalid();
+    if (
+      runtimeMode() === "production" &&
+      (claims.role !== "authenticated" ||
+        claims.aud !== "authenticated" ||
+        claims.app_metadata?.provider !== "google" ||
+        !claims.email)
+    )
+      throw invalid();
     if (typeof claims.exp !== "number" || claims.exp * 1000 < Date.now())
       throw invalid("登录已过期，请重新登录");
     const issuer = `${clientConfig().url}/auth/v1`;
@@ -113,7 +134,9 @@ export function revokeSession(token: string) {
   }
   const db = store();
   try {
-    db.prepare("INSERT OR REPLACE INTO revoked_sessions(jti,exp) VALUES(?,?)").run(
+    db.prepare(
+      "INSERT OR REPLACE INTO revoked_sessions(jti,exp) VALUES(?,?)",
+    ).run(
       sessionKey(token, claims),
       typeof claims.exp === "number"
         ? claims.exp
@@ -147,10 +170,12 @@ export function authenticate(token: string, sessionToken?: string): Identity {
 }
 
 // 组织管理接口放宽：Supabase 模式下已验证但未加入组织的用户可建组织、接受邀请。
-export function authenticateAny(
-  token: string,
-): { identity: Identity | null; email: string | null } {
-  if (authMode() !== "supabase") return { identity: resolve(token), email: null };
+export function authenticateAny(token: string): {
+  identity: Identity | null;
+  email: string | null;
+} {
+  if (authMode() !== "supabase")
+    return { identity: resolve(token), email: null };
   const claims = verifyAccess(token);
   if (revoked(token, claims)) throw new Failure(401, "会话已退出，请重新登录");
   const email = (claims.email ?? "").trim().toLowerCase();
@@ -170,12 +195,29 @@ export async function handleAuth(
   sessionToken = "",
 ): Promise<Response> {
   const headers = { "Cache-Control": "no-store" };
+  if (
+    runtimeMode() === "demo" &&
+    req.method === "POST" &&
+    path.length === 2 &&
+    path[1] === "demo"
+  ) {
+    check(req.headers.get("x-xteam-demo") === "1", 403, "仅限本机演示");
+    const { role } = z
+      .object({ role: z.enum(["tl", "lin", "chen", "review"]) })
+      .strict()
+      .parse(await req.json());
+    const keys = JSON.parse(readFileSync(join(dataDir(), "keys.json"), "utf8"));
+    return Response.json({ token: keys[role] }, { headers });
+  }
   if (path.length === 2 && path[1] === "config" && req.method === "GET")
     return Response.json(clientConfig(), { headers });
   if (path.length === 2 && path[1] === "logout" && req.method === "POST") {
     const token =
       req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] || "";
-    if (authMode() === "supabase" && token) revokeSession(token);
+    if (authMode() === "supabase" && token) {
+      if (runtimeMode() === "production") verifyAccess(token);
+      revokeSession(token);
+    }
     // 邮箱登录态：撤销 Better Auth 会话（按会话 token），让旧 Cookie 立即失效。
     // 必须 await，否则响应先返回、会话还没删，旧 Cookie 仍可访问。
     if (sessionToken && authEnabled()) await revokeAuthSession(sessionToken);
@@ -224,7 +266,16 @@ export function handleTokens(
       const prefix = plaintext.slice(0, 9);
       db.prepare(
         "INSERT INTO personal_tokens(id,member,org,hash,purpose,prefix,issued,expires) VALUES(?,?,?,?,?,?,?,?)",
-      ).run(id, me.id, me.org, tokenHash(plaintext), purpose, prefix, now, expires);
+      ).run(
+        id,
+        me.id,
+        me.org,
+        tokenHash(plaintext),
+        purpose,
+        prefix,
+        now,
+        expires,
+      );
       return {
         ok: true,
         id,
@@ -241,7 +292,9 @@ export function handleTokens(
         .prepare("SELECT member FROM personal_tokens WHERE id=?")
         .get(input.id) as { member: string } | undefined;
       check(row && row.member === me.id, 404, "令牌不存在");
-      db.prepare("UPDATE personal_tokens SET revoked=1 WHERE id=?").run(input.id);
+      db.prepare("UPDATE personal_tokens SET revoked=1 WHERE id=?").run(
+        input.id,
+      );
       return { ok: true, id: input.id };
     }
     throw new Failure(404, "接口不存在");

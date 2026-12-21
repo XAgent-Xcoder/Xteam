@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
+if (process.env.XTEAM_MODE && process.env.XTEAM_MODE !== "local") throw new Error("init 仅用于旧版开发");
 mkdirSync(".local", { recursive: true, mode: 0o700 });
 const keys = Object.fromEntries(
   ["tl", "lin", "chen", "review"].map((id) => [
