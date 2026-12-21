@@ -5,6 +5,7 @@ import {
   readdirSync,
   writeFileSync,
   lstatSync,
+  readFileSync,
   realpathSync,
   accessSync,
   constants,
@@ -24,32 +25,42 @@ import { store } from "../lib/store.ts";
 const [mode, command] = process.argv.slice(2);
 if (
   !["demo", "production", "local"].includes(mode) ||
-  !["dev", "start"].includes(command) ||
-  (mode === "production" && command !== "start") ||
+  !["dev", "start", "adopt"].includes(command) ||
+  (mode === "production" && command === "dev") ||
+  (mode !== "production" && command === "adopt") ||
   (mode === "local" && command !== "dev")
 )
   throw new Error("不支持的启动模式");
 if (process.env.XTEAM_MODE && process.env.XTEAM_MODE !== mode)
   throw new Error("[Xteam] XTEAM_MODE 与启动命令冲突");
 process.env.XTEAM_MODE = mode;
-process.env.NODE_ENV = command === "start" ? "production" : "development";
+process.env.NODE_ENV = command === "dev" ? "development" : "production";
 const port = process.env.PORT || (mode === "production" ? "3000" : "3100");
 if (!/^\d+$/.test(port) || +port < 1 || +port > 65535)
   throw new Error("PORT 无效");
 process.umask(0o077);
 
-function bootstrap() {
+function bootstrap(fresh = false, snapshot) {
   const db = store();
   try {
     db.exec("BEGIN IMMEDIATE");
     const issuer = productionEmail()
       ? "email"
       : process.env.SUPABASE_URL.replace(/\/$/, "");
-    const owner = process.env.XTEAM_OWNER_EMAIL.trim().toLowerCase();
+    const ownerEmail = process.env.XTEAM_OWNER_EMAIL.trim().toLowerCase();
     db.exec(
-      "CREATE TABLE IF NOT EXISTS instance_config(id INTEGER PRIMARY KEY,issuer TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS instance_config(id INTEGER PRIMARY KEY,issuer TEXT NOT NULL,org TEXT NOT NULL DEFAULT 'team',owner TEXT NOT NULL DEFAULT 'owner')",
     );
-    if (!db.prepare("SELECT 1 FROM organizations LIMIT 1").get()) {
+    const columns = db.prepare("PRAGMA table_info(instance_config)").all();
+    if (!columns.some(({ name }) => name === "org"))
+      db.exec(
+        "ALTER TABLE instance_config ADD COLUMN org TEXT NOT NULL DEFAULT 'team'",
+      );
+    if (!columns.some(({ name }) => name === "owner"))
+      db.exec(
+        "ALTER TABLE instance_config ADD COLUMN owner TEXT NOT NULL DEFAULT 'owner'",
+      );
+    if (fresh) {
       db.prepare("INSERT INTO instance_config(id,issuer) VALUES(1,?)").run(
         issuer,
       );
@@ -58,20 +69,74 @@ function bootstrap() {
       );
       db.prepare("INSERT INTO members(id,name,email) VALUES('owner',?,?)").run(
         "团队负责人",
-        process.env.XTEAM_OWNER_EMAIL.trim().toLowerCase(),
+        ownerEmail,
       );
       db.prepare(
         "INSERT INTO memberships(member,org,roles) VALUES('owner','team',?)",
       ).run(JSON.stringify(["admin", "tl"]));
     }
+    const organizations = db.prepare("SELECT id FROM organizations").all();
+    if (organizations.length !== 1)
+      throw new Error("生产实例必须恰好包含一个组织，不自动合并组织");
+    const org = organizations[0].id;
+    const owners = db
+      .prepare(
+        "SELECT m.id, ms.roles FROM members m JOIN memberships ms ON m.id=ms.member WHERE ms.org=? AND ms.status='active' AND lower(trim(m.email))=?",
+      )
+      .all(org, ownerEmail);
+    if (owners.length !== 1 || !JSON.parse(owners[0].roles).includes("tl"))
+      throw new Error("初始负责人邮箱必须唯一匹配当前组织内的启用 TL");
+    const owner = owners[0].id;
+    const existing = db
+      .prepare("SELECT issuer,org,owner FROM instance_config WHERE id=1")
+      .get();
     if (
-      db.prepare("SELECT issuer FROM instance_config WHERE id=1").get()
-        ?.issuer !== issuer ||
-      db.prepare("SELECT email FROM members WHERE id='owner'").get()?.email !==
-        owner
+      existing &&
+      (existing.issuer !== issuer ||
+        existing.org !== org ||
+        existing.owner !== owner)
     )
       throw new Error("生产身份来源或初始负责人和已有数据库不一致");
+    if (snapshot) {
+      if (
+        db.prepare("PRAGMA quick_check").get().quick_check !== "ok" ||
+        db.prepare("SELECT 1 FROM task_orgs WHERE org<>? LIMIT 1").get(org)
+      )
+        throw new Error("旧快照完整性或任务归属检查失败");
+      for (const attachment of db
+        .prepare("SELECT id,org,size FROM attachments")
+        .iterate()) {
+        const { id, size } = attachment;
+        if (attachment.org !== org || !/^[a-f0-9]+$/.test(id))
+          throw new Error("快照内附件标识或组织归属无效");
+        const attOrg = org.replace(/[^a-zA-Z0-9._-]/g, "_");
+        if (
+          attOrg === "." ||
+          attOrg === ".." ||
+          !lstatSync(join(snapshot, "attachments", attOrg), {
+            throwIfNoEntry: false,
+          })?.isDirectory()
+        )
+          throw new Error("快照缺少附件目录或附件目录是符号链接");
+        const file = lstatSync(join(snapshot, "attachments", attOrg, id), {
+          throwIfNoEntry: false,
+        });
+        if (!file?.isFile() || file.nlink !== 1 || file.size !== size)
+          throw new Error("快照附件缺失、大小不符或不是独立文件");
+      }
+      db.prepare(
+        "INSERT OR IGNORE INTO task_orgs(task,org) SELECT id,? FROM tasks",
+      ).run(org);
+      if (!existing)
+        db.prepare(
+          "INSERT INTO instance_config(id,issuer,org,owner) VALUES(1,?,?,?)",
+        ).run(issuer, org, owner);
+    } else if (!existing) {
+      throw new Error("缺少生产实例配置，请先接管并验证旧版快照");
+    }
     db.exec("COMMIT");
+    process.env.XTEAM_INSTANCE_ORG = org;
+    process.env.XTEAM_INSTANCE_OWNER = owner;
   } finally {
     db.close();
   }
@@ -88,7 +153,7 @@ async function prepare() {
     (dir === process.cwd() || dir.startsWith(process.cwd() + sep))
   )
     throw new Error("请将 XTEAM_DATA_DIR 放到项目外");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (command !== "adopt") mkdirSync(dir, { recursive: true, mode: 0o700 });
   const real = realpathSync(dir),
     root = realpathSync(".");
   if (
@@ -101,6 +166,38 @@ async function prepare() {
   if (process.platform !== "win32" && lstatSync(dir).mode & 0o077)
     throw new Error("数据目录须为专用私有目录，权限 0700");
   const marker = join(dir, ".xteam-mode");
+  const dbPath = join(dir, "workflow.db");
+  if (command === "adopt") {
+    if (!productionEmail())
+      throw new Error("旧版邮箱快照只能由生产邮箱模式接管");
+    const snapshotFlag = join(dir, ".xteam-local-snapshot");
+    const flag = lstatSync(snapshotFlag, { throwIfNoEntry: false });
+    const dbFile = lstatSync(dbPath, { throwIfNoEntry: false });
+    const attachments = lstatSync(join(dir, "attachments"), {
+      throwIfNoEntry: false,
+    });
+    if (
+      !flag?.isFile() ||
+      readFileSync(snapshotFlag, "utf8").trim() !== "local" ||
+      !dbFile?.isFile() ||
+      dbFile.nlink !== 1 ||
+      (attachments && !attachments.isDirectory()) ||
+      readdirSync(dir).some(
+        (name) =>
+          ![
+            ".xteam-local-snapshot",
+            "workflow.db",
+            "attachments",
+            "smtp.json",
+          ].includes(name),
+      )
+    )
+      throw new Error("只接受私有、独立且不含旧密钥或 SQLite 日志的旧版快照");
+    bootstrap(false, dir);
+    writeFileSync(marker, mode, { flag: "wx", mode: 0o600 });
+    console.log("[Xteam] 旧版快照已接管，未启动服务");
+    return;
+  }
   const fresh = !existsSync(marker);
   if (fresh) {
     if (
@@ -118,9 +215,9 @@ async function prepare() {
       throw new Error("拒绝链接到其他数据目录");
   }
   if (mode === "production") {
-    if (!fresh && !existsSync(join(dir, "workflow.db")))
+    if (!fresh && !existsSync(dbPath))
       throw new Error("已有生产目录缺少数据库，请检查挂载或恢复备份");
-    bootstrap();
+    bootstrap(fresh);
     return;
   }
   // 环境文件可能由 Next 再次读取，明确覆盖所有外发渠道。
@@ -151,6 +248,7 @@ try {
   console.error("[Xteam] 启动失败", error.message);
   process.exit(1);
 }
+if (command === "adopt") process.exit(0);
 const host = "127.0.0.1";
 console.log("[Xteam]", mode, "http://" + host + ":" + port);
 const next = fileURLToPath(

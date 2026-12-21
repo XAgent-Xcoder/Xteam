@@ -1,4 +1,4 @@
-import {runtimeMode} from "./runtime.ts";
+import { productionOwnerId, runtimeMode } from "./runtime.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { z } from "zod";
@@ -331,7 +331,7 @@ export function dispatch(
           ? memberRemove.parse(body)
           : memberRoles.parse(body);
       requireMemberManager(db, actor.id, input.org);
-      check(runtimeMode() !== "production" || input.member !== "owner",403,"不能移除或更改初始负责人权限");
+      check(runtimeMode() !== "production" || input.member !== productionOwnerId(),403,"不能移除或更改初始负责人权限");
       const row = membership(db, input.member, input.org);
       check(row, 404, "成员不存在");
       if (path[1] === "roles") {

@@ -11,6 +11,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import secrets
 import shutil
 import socket
+import sqlite3
 from socketserver import StreamRequestHandler, TCPServer
 import subprocess
 import tempfile
@@ -70,6 +71,10 @@ def email_login(address):
     assert link
     password = secrets.token_hex(18)
     api('set-password', data=dict(token=link[1], password=password))
+    return password_login(address, password)
+
+
+def password_login(address, password):
     request = Request(base + '/api/auth/core/sign-in/email',
                       json.dumps(dict(email=address, password=password)).encode(),
                       {'Content-Type': 'application/json', 'Origin': env['BETTER_AUTH_URL']})
@@ -206,6 +211,73 @@ with tempfile.TemporaryDirectory() as tmp:
             assert pending['email'] in mail
             api('auth/logout', data={}, Cookie=cookie)
             api('tasks', Cookie=cookie, status=401)
+        legacy = Path(tmp) / 'legacy'
+        legacy.mkdir(mode=0o700)
+        (legacy / '.local').mkdir(mode=0o700)
+        old_key = secrets.token_hex(32)
+        legacy_password = secrets.token_hex(18)
+        (legacy / '.local/keys.json').write_text(json.dumps({'tl': old_key}))
+        fixture = subprocess.run(['node', '--input-type=module', '-e', '''
+          const base = process.env.XTEAM_TEST_ROOT;
+          const {dispatch} = await import(base + '/lib/workflow.ts');
+          const {store} = await import(base + '/lib/store.ts');
+          const {handleTokens} = await import(base + '/lib/auth.ts');
+          const {provisionUser,setCredential,_resetAuthForTest} = await import(base + '/lib/betterauth.ts');
+          const call = (path, body) => dispatch(path.split('/'), body ? 'POST' : 'GET', process.env.TEST_KEY, body);
+          const {id: requirement} = call('requirements', {goal:'Legacy requirement',project:'移动端'});
+          const {id: attachment} = call(`requirements/${requirement}/attachments`, {name:'legacy.txt',data:'bGVnYWN5IGF0dGFjaG1lbnQ='});
+          const {id: task} = call('tasks', {title:'Legacy task', goal:'Carry data', acceptance:'Keep history', project:'移动端', assignee:'lin', priority:'P1', difficulty:'中等', days:1, due:'2027-01-01'});
+          const {token} = handleTokens(['tokens'], 'POST', process.env.TEST_KEY, {});
+          const email = process.env.XTEAM_OWNER_EMAIL;
+          const userId = await provisionUser({email,name:'Legacy owner'});
+          await setCredential({userId,password:process.env.TEST_PASSWORD});
+          const db = store();
+          db.prepare("UPDATE members SET email=?, auth_user_id=? WHERE id='tl'").run(email,userId);
+          db.prepare('DELETE FROM task_orgs WHERE task=?').run(task);
+          db.close();
+          _resetAuthForTest();
+          console.log(JSON.stringify({requirement,attachment,task,token}));
+        '''], cwd=legacy, env={**env, 'NODE_ENV': 'test', 'XTEAM_TEST_ROOT': str(root),
+                              'TEST_KEY': old_key, 'TEST_PASSWORD': legacy_password},
+             capture_output=True, text=True, timeout=15)
+        assert fixture.returncode == 0, fixture.stderr
+        fixture = json.loads(fixture.stdout)
+        adopted = Path(tmp) / 'adopted'
+        adopted.mkdir(mode=0o700)
+        with sqlite3.connect(legacy / '.local/workflow.db') as original, sqlite3.connect(adopted / 'workflow.db') as backup:
+            original.backup(backup)
+        shutil.copytree(legacy / '.local/attachments', adopted / 'attachments')
+        (adopted / '.xteam-local-snapshot').write_text('local\n')
+        fresh_email_storage = env['XTEAM_DATA_DIR']
+        env['XTEAM_DATA_DIR'] = str(adopted)
+        refused()
+        attach_file = adopted / 'attachments/demo' / fixture['attachment']
+        attach_file.rename(legacy / 'temporary-attachment')
+        command = launcher + ['production', 'adopt']
+        incomplete = subprocess.run(command, cwd=work, env=env, capture_output=True, timeout=10)
+        assert incomplete.returncode and '快照附件' in incomplete.stderr.decode()
+        assert not (adopted / '.xteam-mode').exists()
+        (legacy / 'temporary-attachment').rename(attach_file)
+        subprocess.run(command, cwd=work, env=env, check=True, timeout=10)
+        assert not (legacy / '.local/.xteam-mode').exists()
+        with serve('production') as cfg:
+            assert cfg['mode'] == 'email'
+            cookie = password_login(owner, legacy_password)
+            me = api('tasks', Cookie=cookie)['me']
+            assert me['id'] == 'tl' and me['org'] == 'demo'
+            api('tasks', old_key, status=401)
+            task = api(f'tasks/{fixture["task"]}', fixture['token'])
+            assert task['history'] and task['spec']['title'] == 'Legacy task'
+            req = Request(base + f'/api/attachments/{fixture["attachment"]}', headers={'Cookie': cookie})
+            with http.open(req, timeout=5) as res:
+                assert res.read() == b'legacy attachment'
+            api('members/remove', data=dict(org='demo', member='tl'), Cookie=cookie, status=403)
+            api('invite', data=dict(email='new@example.invalid'), Cookie=cookie)
+            newcomer = email_login('new@example.invalid')
+            assert api('tasks', Cookie=newcomer)['me']['org'] == 'demo'
+        with serve('production'):
+            assert api('tasks', fixture['token'])['me']['id'] == 'tl'
+        env['XTEAM_DATA_DIR'] = fresh_email_storage
         resend.shutdown()
     del env['RESEND_API_KEY'], env['RESEND_API_ENDPOINT']
     with TCPServer(('127.0.0.1', 0), SmtpSink) as smtp:

@@ -1,4 +1,4 @@
-import { productionEmail } from "./runtime.ts";
+import { productionEmail, productionOrgId, productionOwnerId } from "./runtime.ts";
 import { accountEmail } from "./account-email.ts";
 import { randomBytes, createHash } from "node:crypto";
 import { z } from "zod";
@@ -83,8 +83,7 @@ type SignupRow = {
   decided_by: string | null;
 };
 
-// 启动器为每个生产实例创建唯一的 team 组织。
-function admissionOrg() { return productionEmail() ? "team" : "demo"; }
+function admissionOrg() { return productionEmail() ? productionOrgId() : "demo"; }
 
 function nowIso() {
   return new Date().toISOString();
@@ -407,11 +406,11 @@ export async function forgotPassword(input: z.infer<typeof forgotInput>): Promis
   const row = findByEmail(input.email);
   if (row && row.status === "active") {
     // 初始负责人已由启动器授权，首次通过受控邮箱设密，不配置默认密码。
-    if (productionEmail() && row.member === "owner" && !row.authUserId) {
+    if (productionEmail() && row.member === productionOwnerId() && !row.authUserId) {
       const id = await provisionUser({email: row.email, name: row.name});
       const db = store();
       try {
-        db.prepare("UPDATE members SET auth_user_id=? WHERE id='owner' AND auth_user_id IS NULL").run(id);
+        db.prepare("UPDATE members SET auth_user_id=? WHERE id=? AND auth_user_id IS NULL").run(id, row.member);
       } finally { db.close(); }
     }
     const { token } = issueLink(row.member, admissionOrg(), "reset");

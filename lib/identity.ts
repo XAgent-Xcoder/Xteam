@@ -268,7 +268,7 @@ export function sessionIdentity(sessionToken: string): Identity | undefined {
       roles,
       org: orgRow.id,
       orgName: orgRow.name,
-      teamMode: orgRow.id !== demoOrg,
+      teamMode: productionEmail() || orgRow.id !== demoOrg,
       users: usersOf(db, orgRow.id, []),
       projects: JSON.parse(orgRow.projects),
     };
@@ -464,8 +464,7 @@ export function tokenIdentity(token: string): Identity | undefined {
       roles: ms.roles,
       org: orgRow.id,
       orgName: orgRow.name,
-      // 演示组织保持单机模式语义，其他组织按归属过滤
-      teamMode: orgRow.id !== demoOrg,
+      teamMode: runtimeMode() === "production" || orgRow.id !== demoOrg,
       users: usersOf(db, orgRow.id, []),
       projects: JSON.parse(orgRow.projects),
     };

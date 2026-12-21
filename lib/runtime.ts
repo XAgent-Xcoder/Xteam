@@ -42,6 +42,14 @@ export function productionEmail() {
   return runtimeMode() === "production" && productionAuth() === "email";
 }
 
+export function productionOrgId() {
+  return process.env.XTEAM_INSTANCE_ORG || "team";
+}
+
+export function productionOwnerId() {
+  return process.env.XTEAM_INSTANCE_OWNER || "owner";
+}
+
 export function smtpPath() {
   return productionEmail() && process.env.XTEAM_SMTP_FILE
     ? process.env.XTEAM_SMTP_FILE

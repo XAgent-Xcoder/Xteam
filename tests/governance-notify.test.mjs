@@ -99,6 +99,33 @@ test("项目新建、修改与删除：仅 TL/admin 可操作，存在未完成�
   assert.equal(oldTask.spec.project, "支付中心");
 });
 
+test("旧项目直接删除或改名后删除均不从迁移锚点恢复", (t) => {
+  const keys = sandbox(t);
+  const call = (method, path, body = null) =>
+    dispatch(path, method, keys.tl, body);
+  const { me } = call("GET", ["tasks"]);
+  const anchors = ["旧项目", "待改名", "应保留"].map((name) => ({ name, owner: "lin" }));
+  const db = store();
+  try {
+    db.prepare("UPDATE organizations SET projects=? WHERE id=?").run(
+      JSON.stringify(anchors),
+      me.org,
+    );
+  } finally {
+    db.close();
+  }
+  const projects = () => call("GET", ["projects"]);
+  const direct = projects().find((p) => p.name === "旧项目");
+  const renamed = projects().find((p) => p.name === "待改名");
+  assert.equal(call("POST", ["projects", "delete"], { id: direct.id }).ok, true);
+  assert.ok(!projects().some((p) => p.id === direct.id));
+  call("POST", ["projects"], { id: renamed.id, name: "新项目名" });
+  assert.equal(projects().find((p) => p.id === renamed.id).name, "新项目名");
+  assert.equal(call("POST", ["projects", "delete"], { id: renamed.id }).ok, true);
+  assert.ok(!projects().some((p) => p.id === renamed.id));
+  assert.ok(projects().some((p) => p.name === "应保留"));
+});
+
 test("需求删除：未派发/未认领直接删；已认领需二次确认并通知开发", async (t) => {
   const keys = sandbox(t);
   const call = (user, method, path, body = null) =>
