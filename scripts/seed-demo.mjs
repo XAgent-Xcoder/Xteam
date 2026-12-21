@@ -3,14 +3,15 @@ import { dispatch } from "../lib/workflow.ts";
 import { runtimeMode, dataDir, validateStorage } from "../lib/runtime.ts";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { chinaTodayIso, shiftBusinessDays } from "../lib/workday.ts";
 if (runtimeMode() !== "demo" || existsSync(join(dataDir(), "workflow.db")))
   throw new Error("只允许初始化空演示库");
 validateStorage();
 const keys = JSON.parse(readFileSync(join(dataDir(), "keys.json"), "utf8"));
 const call = (path, body, u = "tl") =>
   dispatch(path.split("/"), body ? "POST" : "GET", keys[u], body);
-const date = (d) =>
-  new Date(Date.now() + 28800000 + d * 86400000).toISOString().slice(0, 10);
+const today = chinaTodayIso();
+const date = (d) => shiftBusinessDays(today, d);
 call("projects/create", {
   name: "增长与运营",
   owner: "lin",
@@ -160,7 +161,7 @@ for (const [project, title, goal, acceptance, priority, tasks] of rows) {
           deliverable: name,
           assignee: user,
           due: date(offset),
-          days: state === "plan" ? 2 : 3,
+          days: state === "plan" ? 1 : offset === 0 ? 0 : 2,
         },
       ],
     };

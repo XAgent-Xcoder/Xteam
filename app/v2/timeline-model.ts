@@ -4,6 +4,8 @@
  * 日/周/月缩放保位、未排期分流、按成员/项目/需求分组、泳道不重叠排布、拖动改期预览与取消不变性）。
  */
 
+import { subtractBusinessDayIndex } from "../../lib/workday.ts";
+
 export type TimelineZoom = "day" | "week" | "month";
 export type TimelineGroupBy = "member" | "project" | "requirement";
 export type RescheduleDragMode = "move" | "resize-start" | "resize-end";
@@ -127,7 +129,257 @@ const MS_PER_DAY = 86_400_000;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
-/** T03：日、周、月每日列宽依次严格减小 */
+export interface ProjectColorToken {
+  id: string;
+  accent: string;
+  bg: string;
+  bgSoft: string;
+  border: string;
+  fg: string;
+}
+
+export interface ProjectColorAssignment {
+  key: string;
+  name: string;
+  index: number;
+  token: ProjectColorToken;
+}
+
+export type TaskStatusVisualKind =
+  | "todo"
+  | "in_progress"
+  | "in_review"
+  | "done"
+  | "blocked"
+  | "pending_schedule"
+  | "overdue";
+
+export type TaskBarDensity = "wide" | "medium" | "compact";
+
+export interface TaskStatusVisual {
+  kind: TaskStatusVisualKind;
+  label: string;
+  icon: string;
+  surfaceClass: string;
+  pillClass: string;
+  riskDot: "blocked" | "overdue" | "pending" | null;
+  isOverdue: boolean;
+}
+
+const GOLDEN_RATIO = 0.6180339887498949;
+/**
+ * 安全项目色相区间（198°–298°，晴蓝→钴蓝→靛蓝→紫罗兰→丁香紫）：
+ * 与所有状态信号色保持 ≥55° 安全间隔，彻底杜绝相似色：
+ * - 距正绿（142°，已完成）≥ 56°（不含任何青绿/绿色）
+ * - 距正红（0°/360°，阻塞）≥ 62°（不含任何红/粉/玫红）
+ * - 距橙/黄（21°–48°，逾期/待改期/验收中）≥ 150°（不含任何橙/黄/琥珀）
+ */
+const SAFE_HUE_START = 198;
+const SAFE_HUE_SPAN = 100;
+const SAFE_HUE_OFFSET = 0.08;
+
+const COLOR_TIERS = [
+  { accentS: 68, accentL: 48, bgS: 78, bgL: 92, borderS: 62, borderL: 80, fgS: 54 }, // 1–8：柔和粉彩主体
+  { accentS: 52, accentL: 44, bgS: 54, bgL: 94, borderS: 44, borderL: 82, fgS: 44 }, // 9–16：清透冷色主体
+  { accentS: 34, accentL: 46, bgS: 30, bgL: 91, borderS: 28, borderL: 78, fgS: 34 }, // 17+：莫兰迪灰调主体
+] as const;
+
+/**
+ * 动态无限项目配色生成器：
+ * 项目颜色占据任务条主体大面积底色与边框；按黄金比例在安全冷色带内连续采样，
+ * 并随项目数量自动切换饱和度/明度阶梯，支持任意数量项目且绝不与状态色相似。
+ */
+export function generateProjectColorToken(index: number): ProjectColorToken {
+  const safeIdx = Math.max(0, Math.floor(index));
+  const hue = Math.round(
+    SAFE_HUE_START +
+      (((safeIdx * GOLDEN_RATIO + SAFE_HUE_OFFSET) % 1) * SAFE_HUE_SPAN),
+  );
+  const tier = COLOR_TIERS[Math.floor(safeIdx / 8) % COLOR_TIERS.length];
+  return {
+    id: `h${hue}-t${Math.floor(safeIdx / 8)}`,
+    accent: `hsl(${hue} ${tier.accentS}% ${tier.accentL}%)`,
+    bg: `hsl(${hue} ${tier.bgS}% ${tier.bgL}%)`,
+    bgSoft: `hsl(${hue} ${tier.bgS}% ${tier.bgL}%)`,
+    border: `hsl(${hue} ${tier.borderS}% ${tier.borderL}%)`,
+    fg: `hsl(${hue} ${tier.fgS}% 23%)`,
+  };
+}
+
+const UNASSIGNED_PROJECT_TOKEN: ProjectColorToken = {
+  id: "slate",
+  accent: "hsl(215 16% 47%)",
+  bg: "hsl(215 24% 95%)",
+  bgSoft: "#ffffff",
+  border: "hsl(215 20% 82%)",
+  fg: "hsl(215 26% 26%)",
+};
+
+/** 按任务条实际像素宽度决定展示密度，避免 T+0 窄条挤占标题 */
+export function resolveBarDensity(widthPx: number): TaskBarDensity {
+  if (widthPx >= 150) return "wide";
+  if (widthPx >= 70) return "medium";
+  return "compact";
+}
+
+/**
+ * 为当前视图中的所有项目动态分配稳定且互不重复的配色。
+ * 优先按 projects 顺序分配，未在 projects 列表中的项目按出现顺序补分配，无数量上限。
+ */
+export function buildProjectColorMap(
+  projects: TimelineProject[] = [],
+  tasks: TimelineTaskInput[] = [],
+): {
+  byKey: Map<string, ProjectColorAssignment>;
+  legend: ProjectColorAssignment[];
+} {
+  const byKey = new Map<string, ProjectColorAssignment>();
+  const legend: ProjectColorAssignment[] = [];
+  let cursor = 0;
+
+  const register = (key: string, name: string, alias?: string) => {
+    const existing = byKey.get(key) ?? (alias ? byKey.get(alias) : undefined);
+    if (existing) {
+      if (!byKey.has(key)) byKey.set(key, existing);
+      if (alias && !byKey.has(alias)) byKey.set(alias, existing);
+      return existing;
+    }
+    const idx = cursor++;
+    const assignment: ProjectColorAssignment = {
+      key,
+      name,
+      index: idx,
+      token: generateProjectColorToken(idx),
+    };
+    byKey.set(key, assignment);
+    if (alias && alias !== key) byKey.set(alias, assignment);
+    legend.push(assignment);
+    return assignment;
+  };
+
+  for (const p of projects) {
+    register(p.id, p.name, p.name);
+  }
+  for (const t of tasks) {
+    if (t.status === 4) continue;
+    const rawKey = t.projectId || t.project;
+    if (!rawKey) continue;
+    const name = t.project || t.projectId || "未归属项目";
+    register(rawKey, name, t.project);
+  }
+
+  return { byKey, legend };
+}
+
+/** 解析单个任务对应的项目配色（未归属项目回落中性灰蓝） */
+export function resolveTaskProjectColor(
+  task: TimelineTaskInput,
+  byKey: Map<string, ProjectColorAssignment>,
+): ProjectColorAssignment {
+  if (task.projectId && byKey.has(task.projectId)) {
+    return byKey.get(task.projectId)!;
+  }
+  if (task.project && byKey.has(task.project)) {
+    return byKey.get(task.project)!;
+  }
+  return {
+    key: "__unassigned__",
+    name: task.project || "未归属项目",
+    index: -1,
+    token: UNASSIGNED_PROJECT_TOKEN,
+  };
+}
+
+/**
+ * 解析任务状态的视觉通道（全实线、无虚线、与项目冷色盘零重叠）：
+ * - 正常流转四态：待办纯白底(○) → 开发中项目实底(●) → 验收中底部深炭灰细进度条(◐/◕) → 已完成灰底(✓)
+ * - 风险异常三态：独占红(阻塞)/橙(逾期)/琥珀(待改期)，左侧始终保留项目色条
+ */
+export function resolveTaskStatusVisual(
+  task: TimelineTaskInput,
+  todayDay: number,
+): TaskStatusVisual {
+  const dueDay = parseIsoDay(task.due);
+  const isOverdue = task.status < 3 && dueDay !== null && dueDay < todayDay;
+
+  if (task.status === 3) {
+    return {
+      kind: "done",
+      label: "已完成",
+      icon: "✓",
+      surfaceClass: "is-status-done",
+      pillClass: "is-pill-done",
+      riskDot: null,
+      isOverdue: false,
+    };
+  }
+  if (task.blockedReason) {
+    return {
+      kind: "blocked",
+      label: "阻塞",
+      icon: "⚠",
+      surfaceClass: "is-status-blocked",
+      pillClass: "is-pill-blocked",
+      riskDot: "blocked",
+      isOverdue,
+    };
+  }
+  if (task.pendingSchedule) {
+    return {
+      kind: "pending_schedule",
+      label: "待改期",
+      icon: "◷",
+      surfaceClass: "is-status-pending",
+      pillClass: "is-pill-pending",
+      riskDot: "pending",
+      isOverdue,
+    };
+  }
+  if (isOverdue) {
+    return {
+      kind: "overdue",
+      label: "已逾期",
+      icon: "!",
+      surfaceClass: "is-status-overdue",
+      pillClass: "is-pill-overdue",
+      riskDot: "overdue",
+      isOverdue: true,
+    };
+  }
+  if (task.status === 2) {
+    return {
+      kind: "in_review",
+      label: task.approved ? "待验收" : "待初审",
+      icon: task.approved ? "◕" : "◐",
+      surfaceClass: "is-status-review",
+      pillClass: "is-pill-review",
+      riskDot: null,
+      isOverdue: false,
+    };
+  }
+  if (task.status === 1) {
+    return {
+      kind: "in_progress",
+      label: "开发中",
+      icon: "●",
+      surfaceClass: "is-status-progress",
+      pillClass: "is-pill-progress",
+      riskDot: null,
+      isOverdue: false,
+    };
+  }
+  return {
+    kind: "todo",
+    label: "待办",
+    icon: "○",
+    surfaceClass: "is-status-todo",
+    pillClass: "is-pill-todo",
+    riskDot: null,
+    isOverdue: false,
+  };
+}
+
+/** T03：日、周、月每日列宽依次严格减小（周视图 84px，让 T+0 单列能清晰展示标题） */
 export const TIMELINE_ZOOM_CONFIG: Record<
   TimelineZoom,
   {
@@ -139,15 +391,15 @@ export const TIMELINE_ZOOM_CONFIG: Record<
   }
 > = {
   day: {
-    colWidth: 96,
-    compactColWidth: 76,
+    colWidth: 108,
+    compactColWidth: 84,
     defaultBefore: 10,
     defaultAfter: 20,
     stepDays: 7,
   },
   week: {
-    colWidth: 68,
-    compactColWidth: 56,
+    colWidth: 84,
+    compactColWidth: 68,
     defaultBefore: 14,
     defaultAfter: 28,
     stepDays: 7,
@@ -321,8 +573,8 @@ export function partitionScheduledTasks(tasks: TimelineTaskInput[]): {
         Number.isFinite(task.days) &&
         task.days > 0
       ) {
-        // 例如 days=2, due=12/19 -> 12/18..12/19 共跨 2 列
-        startDay = dueDay - Math.max(0, Math.round(task.days) - 1);
+        // 按工作日倒推起点（跳过周六、周日）：T+1=前1个工作日，T+2=前2个工作日，T+3=前3个工作日
+        startDay = subtractBusinessDayIndex(dueDay, Math.round(task.days));
         endDay = dueDay;
         inferredStart = true;
       } else {
@@ -349,7 +601,9 @@ export function partitionScheduledTasks(tasks: TimelineTaskInput[]): {
       pendingStartDay =
         explicitStartDay !== null && task.pendingSchedule.newDays == null
           ? Math.min(explicitStartDay, pDue)
-          : pDue - Math.max(0, Math.round(pDays) - 1);
+          : typeof task.pendingSchedule.newDays === "number"
+            ? subtractBusinessDayIndex(pDue, Math.round(task.pendingSchedule.newDays))
+            : pDue - Math.max(0, endDay - startDay);
     }
 
     scheduled.push({

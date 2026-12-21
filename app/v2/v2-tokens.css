@@ -382,18 +382,20 @@
   background: var(--xt2-today-bg);
 }
 
-/* 任务条：禁止只用颜色表达异常，阻塞/待批/验收均含明确文字标识 */
+/* 任务条：同色系深浅搭配（Apple/Google 日历风格）
+   - 项目身份：左侧 4px 深色条 (--xt2-proj-accent) + 主体浅色柔和底 (--xt2-proj-bg) + 同色浅边框
+   - 任务状态：左侧状态小图标 (--xt2-status-color) + 宽条右侧胶囊 / 窄条风险小圆点 + 已完成轻降透明度 */
 .xt2-task-bar {
   position: relative;
   z-index: 2;
   margin: 4px 3px;
   min-height: 36px;
-  padding: 6px 10px;
+  padding: 5px 10px 5px 9px;
   border-radius: var(--xt2-radius-md);
-  border: 1px solid transparent;
-  border-left: 3px solid var(--xt2-purple-accent);
-  background: var(--xt2-purple-bg);
-  color: #35258c;
+  border: 1px solid var(--xt2-proj-border, #bfdbfe);
+  border-left: 4px solid var(--xt2-proj-accent, #4f46e5);
+  background: var(--xt2-proj-bg, #e8f1ff);
+  color: var(--xt2-proj-fg, #1e293b);
   font-size: 13px;
   line-height: 20px;
   display: flex;
@@ -402,35 +404,92 @@
   overflow: hidden;
   text-align: left;
   cursor: pointer;
+  transition:
+    box-shadow 0.14s ease,
+    transform 0.12s ease;
 }
 
-.xt2-task-bar.is-inferred {
-  border-style: dashed;
-  border-left-style: solid;
+.xt2-task-bar:hover,
+.xt2-task-bar:focus-visible {
+  box-shadow: 0 2px 10px rgba(24, 28, 37, 0.14);
 }
 
-.xt2-task-bar.tone-blue {
-  border-left-color: var(--xt2-blue-accent);
-  background: var(--xt2-blue-bg);
-  color: #1e40af;
+/* 三档宽度自适应：T+0 中窄条收紧内边距，极窄条居中展示状态图标 */
+.xt2-task-bar.is-density-medium {
+  padding: 4px 7px 4px 7px;
+  gap: 4px;
+  font-size: 12px;
 }
 
-.xt2-task-bar.is-blocked {
-  border-left-color: var(--xt2-danger);
-  background: var(--xt2-danger-bg);
-  color: var(--xt2-danger);
+.xt2-task-bar.is-density-compact {
+  padding: 4px 4px;
+  gap: 0;
+  justify-content: center;
 }
 
-.xt2-task-bar.is-pending-schedule {
-  border-left-color: var(--xt2-warning);
-  background: var(--xt2-warning-bg);
-  color: var(--xt2-warning);
+/* 状态仅控制图标色 (--xt2-status-color) 与已完成透明度，绝不覆盖项目的深左条 + 浅横条 */
+.xt2-task-bar.is-status-todo {
+  --xt2-status-color: #64748b;
 }
 
-.xt2-task-bar.is-done {
-  border-left-color: var(--xt2-success);
-  background: var(--xt2-success-bg);
-  color: var(--xt2-success);
+.xt2-task-bar.is-status-progress {
+  --xt2-status-color: #18181b;
+}
+
+.xt2-task-bar.is-status-review {
+  --xt2-status-color: #ca8a04;
+}
+
+.xt2-task-bar.is-status-done {
+  --xt2-status-color: #16a34a;
+  opacity: 0.65;
+}
+
+.xt2-task-bar.is-status-done .xt2-task-bar-title {
+  font-weight: 500;
+}
+
+.xt2-task-bar.is-status-blocked {
+  --xt2-status-color: #dc2626;
+}
+
+.xt2-task-bar.is-status-overdue {
+  --xt2-status-color: #ea580c;
+}
+
+.xt2-task-bar.is-status-pending {
+  --xt2-status-color: #d97706;
+}
+
+.xt2-task-status-icon {
+  font-size: 11px;
+  line-height: 1;
+  flex: none;
+  color: var(--xt2-status-color, #18181b);
+  font-weight: 700;
+}
+
+/* 窄条右上角 6px 实心风险圆点（不挤占标题宽度） */
+.xt2-task-risk-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  pointer-events: none;
+}
+
+.xt2-task-risk-dot.is-blocked {
+  background: #dc2626;
+}
+
+.xt2-task-risk-dot.is-overdue {
+  background: #ea580c;
+}
+
+.xt2-task-risk-dot.is-pending {
+  background: #d97706;
 }
 
 .xt2-task-bar-title {
@@ -438,6 +497,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .xt2-task-pill {
@@ -445,25 +505,117 @@
   line-height: 16px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.78);
+  background: rgba(255, 255, 255, 0.9);
+  color: #18181b;
   font-weight: 600;
   flex: none;
+  margin-left: auto;
+  border: 1px solid rgba(15, 23, 42, 0.08);
 }
 
+.xt2-task-pill.is-pill-todo {
+  background: #f1f5f9;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+
+.xt2-task-pill.is-pill-progress {
+  background: #18181b;
+  color: #ffffff;
+  border-color: #18181b;
+}
+
+.xt2-task-pill.is-pill-review {
+  background: #fef9c3;
+  color: #854d0e;
+  border-color: #fde047;
+}
+
+.xt2-task-pill.is-pill-done {
+  background: #dcfce7;
+  color: #15803d;
+  border-color: #86efac;
+}
+
+.xt2-task-pill.is-pill-blocked {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #dc2626;
+}
+
+.xt2-task-pill.is-pill-pending {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+
+.xt2-task-pill.is-pill-overdue {
+  background: #ea580c;
+  color: #ffffff;
+  border-color: #ea580c;
+}
+
+/* 待批目标区间：半透明浅琥珀实心投影条（无虚线） */
 .xt2-task-pending-ghost {
   position: relative;
   z-index: 1;
   margin: 4px 3px;
   min-height: 36px;
   border-radius: var(--xt2-radius-md);
-  border: 1.5px dashed var(--xt2-warning);
-  background: rgba(254, 243, 199, 0.35);
-  color: var(--xt2-warning);
+  border: 1px solid #f59e0b;
+  background: rgba(254, 243, 199, 0.55);
+  color: #b45309;
   font-size: 12px;
   padding: 6px 8px;
   display: flex;
   align-items: center;
   pointer-events: none;
+}
+
+/* 悬停/聚焦轻量摘要浮卡（解决 T+0 窄条完整信息查看） */
+.xt2-hover-card {
+  position: fixed;
+  z-index: 80;
+  pointer-events: none;
+  max-width: 300px;
+  background: #ffffff;
+  color: var(--xt2-text);
+  border: 1px solid var(--xt2-border);
+  border-radius: 10px;
+  box-shadow: var(--xt2-shadow-float);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.xt2-hover-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.xt2-hover-card-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--xt2-text);
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+
+.xt2-hover-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--xt2-muted);
+}
+
+.xt2-hover-card-note {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--xt2-border-subtle);
+  color: #991b1b;
 }
 
 .xt2-resize-handle {
@@ -495,24 +647,87 @@
   color: var(--xt2-muted);
 }
 
+.xt2-legend-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.xt2-legend-sep {
+  color: var(--xt2-border);
+  user-select: none;
+}
+
+.xt2-legend-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--xt2-text);
+  font-weight: 500;
+}
+
+.xt2-project-dot {
+  width: 16px;
+  height: 11px;
+  border-radius: 3px;
+  display: inline-block;
+  flex: none;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-left-width: 4px;
+}
+
 .xt2-legend-tag {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-radius: 4px;
-  font-size: 12px;
+  font-size: 11px;
+  line-height: 17px;
   font-weight: 600;
+  background: #ffffff;
+  color: #334155;
+  border: 1px solid #e2e8f0;
+}
+
+.xt2-legend-tag.is-todo {
+  color: #64748b;
+}
+
+.xt2-legend-tag.is-progress {
+  color: #18181b;
+}
+
+.xt2-legend-tag.is-review {
+  background: #fefce8;
+  color: #854d0e;
+  border-color: #fde68a;
+}
+
+.xt2-legend-tag.is-done {
+  background: #f0fdf4;
+  color: #15803d;
+  border-color: #bbf7d0;
 }
 
 .xt2-legend-tag.is-blocked {
-  background: var(--xt2-danger-bg);
-  color: var(--xt2-danger);
+  background: #fef2f2;
+  color: #dc2626;
+  border-color: #fecaca;
 }
 
 .xt2-legend-tag.is-pending {
-  background: var(--xt2-warning-bg);
-  color: var(--xt2-warning);
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+
+.xt2-legend-tag.is-overdue {
+  background: #fff7ed;
+  color: #ea580c;
+  border-color: #fed7aa;
 }
 
 /* 改期预览浮层与右侧详情抽屉 */

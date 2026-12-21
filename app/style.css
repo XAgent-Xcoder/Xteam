@@ -711,25 +711,49 @@ code {
   opacity: 0.6;
 }
 .p0 {
-  --c: #5082e8;
-  --fg: #1b448a;
-  --bg: #e7f0ff;
+  --c: hsl(235 66% 46%);
+  --fg: hsl(235 54% 24%);
+  --bg: hsl(235 68% 95%);
 }
 .p1 {
-  --c: #9274dc;
-  --fg: #583999;
-  --bg: #f0ebfc;
+  --c: hsl(174 66% 46%);
+  --fg: hsl(174 54% 24%);
+  --bg: hsl(174 68% 95%);
 }
 .p2 {
-  --c: #35a48b;
-  --fg: #146957;
-  --bg: #e0f5ee;
+  --c: hsl(273 66% 46%);
+  --fg: hsl(273 54% 24%);
+  --bg: hsl(273 68% 95%);
+}
+.p3 {
+  --c: hsl(212 66% 46%);
+  --fg: hsl(212 54% 24%);
+  --bg: hsl(212 68% 95%);
+}
+.p4 {
+  --c: hsl(311 66% 46%);
+  --fg: hsl(311 54% 24%);
+  --bg: hsl(311 68% 95%);
+}
+.p5 {
+  --c: hsl(250 66% 46%);
+  --fg: hsl(250 54% 24%);
+  --bg: hsl(250 68% 95%);
+}
+.p6 {
+  --c: hsl(188 66% 46%);
+  --fg: hsl(188 54% 24%);
+  --bg: hsl(188 68% 95%);
+}
+.p7 {
+  --c: hsl(287 66% 46%);
+  --fg: hsl(287 54% 24%);
+  --bg: hsl(287 68% 95%);
 }
 .future {
-  background: white;
-  border: 1px dashed color-mix(in srgb, var(--c) 44%, white);
-  background: color-mix(in srgb, var(--bg) 38%, white);
-  color: color-mix(in srgb, var(--fg) 74%, #686d77);
+  background: #ffffff;
+  border: 1px solid #d7dce5;
+  color: #334155;
 }
 .future:before {
   opacity: 0.62;
