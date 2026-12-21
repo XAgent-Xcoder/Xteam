@@ -1308,6 +1308,22 @@ export function dispatch(
           row.id,
           me.org,
         );
+        // 按稳定 ID 清理迁移锚点，避免已改名的项目在下次读库时按原名重建。
+        const orgRow = db
+          .prepare("SELECT projects FROM organizations WHERE id=?")
+          .get(me.org) as { projects: string } | undefined;
+        if (orgRow) {
+          const anchors = JSON.parse(orgRow.projects) as {
+            name: string;
+            owner: string;
+          }[];
+          const kept = anchors.filter((a) => `${me.org}/${a.name}` !== row.id);
+          if (kept.length !== anchors.length)
+            db.prepare("UPDATE organizations SET projects=? WHERE id=?").run(
+              JSON.stringify(kept),
+              me.org,
+            );
+        }
         return { ok: true, id: row.id, name: row.name };
       }
       check(
