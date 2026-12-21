@@ -14,6 +14,7 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   runtimeMode,
+  productionEmail,
   dataDir,
   validateProduction,
   validateStorage,
@@ -41,7 +42,9 @@ function bootstrap() {
   const db = store();
   try {
     db.exec("BEGIN IMMEDIATE");
-    const issuer = process.env.SUPABASE_URL.replace(/\/$/, "");
+    const issuer = productionEmail()
+      ? "email"
+      : process.env.SUPABASE_URL.replace(/\/$/, "");
     const owner = process.env.XTEAM_OWNER_EMAIL.trim().toLowerCase();
     db.exec(
       "CREATE TABLE IF NOT EXISTS instance_config(id INTEGER PRIMARY KEY,issuer TEXT NOT NULL)",
@@ -100,7 +103,12 @@ async function prepare() {
   const marker = join(dir, ".xteam-mode");
   const fresh = !existsSync(marker);
   if (fresh) {
-    if (readdirSync(dir).length) throw new Error("拒绝接管非空的未标记目录");
+    if (
+      readdirSync(dir).some(
+        (name) => !(productionEmail() && name === "smtp.json"),
+      )
+    )
+      throw new Error("拒绝接管非空的未标记目录");
     writeFileSync(marker, mode, { flag: "wx", mode: 0o600 });
   }
   validateStorage();

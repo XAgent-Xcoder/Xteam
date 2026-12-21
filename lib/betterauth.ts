@@ -1,4 +1,5 @@
-import {runtimeMode} from "./runtime.ts";
+import {join} from "node:path";
+import {dataDir, productionEmail, validateProduction, validateStorage, runtimeMode} from "./runtime.ts";
 import { DatabaseSync } from "node:sqlite";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 
@@ -17,7 +18,7 @@ import { betterAuth, type BetterAuthOptions } from "better-auth";
 //    只 updatePassword 不写 account 行，登录会「User not found」。
 // 3. secret/baseURL 来自环境变量；secret 缺失时明确报错，不生成弱默认值。
 
-const DB_PATH = ".local/workflow.db";
+
 
 type Auth = ReturnType<typeof betterAuth<BetterAuthOptions>>;
 let cached: { auth: Auth; db: DatabaseSync } | null = null;
@@ -36,7 +37,7 @@ function requiredEnv(name: string): string {
 // 是否需要启用 Better Auth：显式开关或已配置密钥。默认关闭，
 // 保证既有演示/静态令牌模式零行为变化（回退语义见 ARCHITECTURE）。
 export function authEnabled(): boolean {
-  if(runtimeMode()!=="local")return false;
+  if (runtimeMode() !== "local") return productionEmail();
   return (
     process.env.XTEAM_EMAIL_AUTH === "1" ||
     !!process.env.BETTER_AUTH_SECRET?.trim()
@@ -47,13 +48,14 @@ export function authEnabled(): boolean {
 // （toNextJsHandler 只需要 auth 实例）。首次创建时才连库，无 secret 时报错。
 export function ensureAuth(): Auth {
   if (cached?.auth) return cached.auth;
-  const db = new DatabaseSync(DB_PATH);
+  if (productionEmail()) { validateProduction(); validateStorage(); }
+  const db = new DatabaseSync(join(dataDir(), "workflow.db"));
   db.exec("PRAGMA busy_timeout=3000;");
-  const baseURL = process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100";
+  const baseURL = process.env.BETTER_AUTH_URL?.trim().replace(/\/$/, "") || "http://localhost:3100";
   // 信任同源 + localhost/127.0.0.1 变体：Better Auth 默认只认 baseURL 的 origin，
   // 用 IP 打开登录页时凭证校验前就被 403「Invalid origin」挡住。本地演示允许
   // localhost 与 127.0.0.1、任意端口，远程仍由部署者显式设 BETTER_AUTH_URL。
-  const trustedOrigins = [
+  const trustedOrigins = productionEmail() ? [new URL(baseURL).origin] : [
     baseURL,
     "http://localhost:3100",
     "http://127.0.0.1:3100",
@@ -195,7 +197,7 @@ export async function sessionOf(sessionToken: string): Promise<{
   // Better Auth 默认会话 cookie 名；我们不覆盖它
   const res = await auth.api.getSession({
     headers: new Headers({
-      cookie: "better-auth.session_token=" + sessionToken,
+      cookie: (productionEmail() ? "__Secure-" : "") + "better-auth.session_token=" + sessionToken,
     }),
   });
   if (!res?.session) return null;

@@ -1,3 +1,4 @@
+import { productionEmail } from "./runtime.ts";
 import { accountEmail } from "./account-email.ts";
 import { randomBytes, createHash } from "node:crypto";
 import { z } from "zod";
@@ -82,8 +83,8 @@ type SignupRow = {
   decided_by: string | null;
 };
 
-// 单组织：准入相关读写都落在演示组织。多组织扩展时由此改为按邀请携带的组织。
-export const ADMISSION_ORG = "demo";
+// 启动器为每个生产实例创建唯一的 team 组织。
+function admissionOrg() { return productionEmail() ? "team" : "demo"; }
 
 function nowIso() {
   return new Date().toISOString();
@@ -114,7 +115,7 @@ export function findByEmail(email: string): {
           "FROM members m LEFT JOIN memberships ms ON ms.member=m.id AND ms.org=? " +
           "WHERE lower(m.email)=?",
       )
-      .get(ADMISSION_ORG, email) as
+      .get(admissionOrg(), email) as
       | {
           member: string;
           email: string;
@@ -167,11 +168,11 @@ export function register(
     db.prepare(
       "INSERT INTO memberships(member, org, roles, status) VALUES(?,?,?,?) " +
         "ON CONFLICT(member, org) DO UPDATE SET status=excluded.status",
-    ).run(member, ADMISSION_ORG, JSON.stringify([]), "pending");
+    ).run(member, admissionOrg(), JSON.stringify([]), "pending");
     const signup = db.prepare(
       "INSERT INTO signup_requests(org, member, email, name, status, created) VALUES(?,?,?,?,?,?) " +
         "ON CONFLICT(org, email) DO UPDATE SET status='pending', name=excluded.name, created=excluded.created RETURNING id",
-    ).get(ADMISSION_ORG, member, email, input.name, "pending", created) as { id: number };
+    ).get(admissionOrg(), member, email, input.name, "pending", created) as { id: number };
     requestId = signup.id;
     db.exec("COMMIT");
   } catch (e) {
@@ -183,11 +184,11 @@ export function register(
   // 重新申请会复用行号，链接同时标识申请时间，不携带邮箱和授权凭据。
   const base = process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100";
   const link = base + "#/admission/" + requestId + "?at=" + encodeURIComponent(created);
-  const recipient = z.email().safeParse(process.env.XTEAM_TL_EMAIL?.trim());
+  const recipient = z.email().safeParse(process.env.XTEAM_TL_EMAIL?.trim() || (productionEmail() ? process.env.XTEAM_OWNER_EMAIL?.trim() : undefined));
   void sendMail({
-    org: ADMISSION_ORG,
+    org: admissionOrg(),
     to: recipient.success ? recipient.data : `${member}@tl-notify.local`,
-    ...accountEmail({ kind: "request", name: input.name, email, org: ADMISSION_ORG, link }),
+    ...accountEmail({ kind: "request", name: input.name, email, org: admissionOrg(), link }),
   });
   return { accepted: true, status: "pending" };
 }
@@ -208,17 +209,17 @@ export async function decide(
     if (input.requestedAt !== undefined) {
       check(db.prepare(
         "SELECT 1 FROM signup_requests WHERE org=? AND email=? AND created=? AND status='pending'",
-      ).get(ADMISSION_ORG, input.email, input.requestedAt), 409, "申请已更新，请打开最新邮件");
+      ).get(admissionOrg(), input.email, input.requestedAt), 409, "申请已更新，请打开最新邮件");
     }
     if (input.approve) {
       // 分配 dev 角色，置为 unclaimed（等待设密）
       db.prepare(
         "INSERT INTO memberships(member, org, roles, status) VALUES(?,?,?,?) " +
           "ON CONFLICT(member, org) DO UPDATE SET status=excluded.status, roles=excluded.roles",
-      ).run(row.member, ADMISSION_ORG, JSON.stringify(["dev"]), "unclaimed");
+      ).run(row.member, admissionOrg(), JSON.stringify(["dev"]), "unclaimed");
       db.prepare(
         "UPDATE signup_requests SET status='approved', decided_at=?, decided_by=? WHERE org=? AND email=?",
-      ).run(nowIso(), actor.id, ADMISSION_ORG, input.email);
+      ).run(nowIso(), actor.id, admissionOrg(), input.email);
       // Better Auth 开通账号（若未启用邮箱登录则跳过，链接仍签发）
       let authUserId: string | null = null;
       if (authEnabled()) {
@@ -227,10 +228,10 @@ export async function decide(
           "UPDATE members SET auth_user_id=? WHERE id=?",
         ).run(authUserId, row.member);
       }
-      const { token, expires } = issueLink(row.member, ADMISSION_ORG, "setup");
+      const { token, expires } = issueLink(row.member, admissionOrg(), "setup");
       const link = `${process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100"}#/set-password?token=${token}`;
       await sendMail({
-        org: ADMISSION_ORG,
+        org: admissionOrg(),
         to: input.email,
         ...accountEmail({ kind: "setup", name: row.name, link }),
       });
@@ -239,12 +240,12 @@ export async function decide(
     } else {
       db.prepare(
         "UPDATE memberships SET status='removed' WHERE member=? AND org=?",
-      ).run(row.member, ADMISSION_ORG);
+      ).run(row.member, admissionOrg());
       db.prepare(
         "UPDATE signup_requests SET status='rejected', decided_at=?, decided_by=? WHERE org=? AND email=?",
-      ).run(nowIso(), actor.id, ADMISSION_ORG, input.email);
+      ).run(nowIso(), actor.id, admissionOrg(), input.email);
       await sendMail({
-        org: ADMISSION_ORG,
+        org: admissionOrg(),
         to: input.email,
         ...accountEmail({ kind: "rejected", name: row.name, note: input.note }),
       });
@@ -274,10 +275,10 @@ export async function invite(
       throw new Failure(409, "该邮箱已是激活成员，无需重复邀请");
     if (existing && existing.status === "unclaimed") {
       // 已有未设密资格：补发邀请邮件，不重复开通
-      const { token } = issueLink(existing.member, ADMISSION_ORG, "setup");
+      const { token } = issueLink(existing.member, admissionOrg(), "setup");
       const link = `${process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100"}#/set-password?token=${token}`;
       await sendMail({
-        org: ADMISSION_ORG,
+        org: admissionOrg(),
         to: email,
         ...accountEmail({ kind: "invite", email, inviterName: actor.name, link }),
       });
@@ -296,7 +297,7 @@ export async function invite(
     db.prepare(
       "INSERT INTO memberships(member, org, roles, status) VALUES(?,?,?,?) " +
         "ON CONFLICT(member, org) DO UPDATE SET status=excluded.status, roles=excluded.roles",
-    ).run(member, ADMISSION_ORG, JSON.stringify(roles), "unclaimed");
+    ).run(member, admissionOrg(), JSON.stringify(roles), "unclaimed");
     let authUserId: string | null = null;
     if (authEnabled()) {
       authUserId = await provisionUser({ name: email, email });
@@ -305,10 +306,10 @@ export async function invite(
         member,
       );
     }
-    const { token, expires } = issueLink(member, ADMISSION_ORG, "setup");
+    const { token, expires } = issueLink(member, admissionOrg(), "setup");
     const link = `${process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100"}#/set-password?token=${token}`;
     await sendMail({
-      org: ADMISSION_ORG,
+      org: admissionOrg(),
       to: email,
       ...accountEmail({ kind: "invite", email, inviterName: actor.name, link }),
     });
@@ -384,10 +385,10 @@ export async function consumeLinkAndSetPassword(
     if (row.purpose === "setup") {
       db.prepare(
         "UPDATE memberships SET status='active' WHERE member=? AND org=?",
-      ).run(row.member, ADMISSION_ORG);
+      ).run(row.member, admissionOrg());
       db.prepare(
         "UPDATE signup_requests SET status='activated' WHERE org=? AND member=?",
-      ).run(ADMISSION_ORG, row.member);
+      ).run(admissionOrg(), row.member);
     }
     const memberRow = db
       .prepare("SELECT email FROM members WHERE id=?")
@@ -405,10 +406,18 @@ export async function forgotPassword(input: z.infer<typeof forgotInput>): Promis
 }> {
   const row = findByEmail(input.email);
   if (row && row.status === "active") {
-    const { token } = issueLink(row.member, ADMISSION_ORG, "reset");
+    // 初始负责人已由启动器授权，首次通过受控邮箱设密，不配置默认密码。
+    if (productionEmail() && row.member === "owner" && !row.authUserId) {
+      const id = await provisionUser({email: row.email, name: row.name});
+      const db = store();
+      try {
+        db.prepare("UPDATE members SET auth_user_id=? WHERE id='owner' AND auth_user_id IS NULL").run(id);
+      } finally { db.close(); }
+    }
+    const { token } = issueLink(row.member, admissionOrg(), "reset");
     const link = `${process.env.BETTER_AUTH_URL?.trim() || "http://localhost:3100"}#/reset-password?token=${token}`;
     await sendMail({
-      org: ADMISSION_ORG,
+      org: admissionOrg(),
       to: input.email,
       ...accountEmail({ kind: "reset", link }),
     });
@@ -469,7 +478,7 @@ export async function admissionDispatch(path: string[], method: string, token: s
       : sessionToken
         ? authenticate("", sessionToken)
         : null;
-  const isTl = !!me && me.roles.includes("tl") && me.org === ADMISSION_ORG;
+  const isTl = !!me && me.roles.includes("tl") && me.org === admissionOrg();
   const seg = path;
   if (method === "POST" && seg[0] === "register") {
     const input = registerInput.parse(body);
@@ -487,7 +496,7 @@ export async function admissionDispatch(path: string[], method: string, token: s
           "SELECT id, email, name, status, created, decided_at, decided_by " +
             "FROM signup_requests WHERE org=? ORDER BY id DESC",
         )
-        .all(ADMISSION_ORG) as SignupRow[];
+        .all(admissionOrg()) as SignupRow[];
     } finally {
       db.close();
     }
@@ -513,7 +522,7 @@ export async function admissionDispatch(path: string[], method: string, token: s
   if (method === "GET" && seg[0] === "outbox") {
     check(isTl, 403, "仅 TL 可查看模拟收件箱");
     check(canRevealLinks(), 404, "模拟收件箱仅在本地演示且非生产环境可用");
-    return readSimulatedInbox({ org: ADMISSION_ORG });
+    return readSimulatedInbox({ org: admissionOrg() });
   }
   throw new Failure(404, "接口不存在");
 }

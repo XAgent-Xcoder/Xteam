@@ -292,7 +292,7 @@ type InboxItem = {
   payload: Record<string, unknown>;
   sent_at: string | null;
 };
-type AuthConfig = { mode: "demo" | "local" | "supabase"; url: string; anonKey: string };
+type AuthConfig = { mode: "email" | "demo" | "local" | "supabase"; url: string; anonKey: string };
 type LoadError = {
   code: string;
   title: string;
@@ -789,7 +789,7 @@ function AuthCard({
         <>
           {!token && (
             <p className="hint">
-              未从链接读到设置凭据。请确认你打开的是邀请或批准邮件里的链接；本地演示可在已登录工作台「凭据」里查看模拟收件箱。
+              请打开邀请、审批通过或重置密码邮件中的完整链接。
             </p>
           )}
           <label>
@@ -816,7 +816,7 @@ function AuthCard({
             />
           </label>
           <button disabled={busy || !token} className="btn primary">
-            设置密码并加入 →
+            设置登录密码 →
           </button>
         </>
       )}
@@ -864,7 +864,7 @@ function AuthCard({
             />
           </label>
           <p className="hint">
-            如该邮箱已激活，会收到重置邮件；本地演示可在「凭据」查看模拟收件箱。
+            如该邮箱已激活，将收到重置密码邮件。
           </p>
           <button disabled={busy} className="btn primary">
             发送重置邮件 →
@@ -1271,7 +1271,7 @@ export default function Page() {
             .catch(() => setOutbox([]))
         : Promise.resolve(setOutbox([])),
       // 成员管理台：待审入组申请仅 TL 可读；非 TL 静默清空
-      isTl && mode === "local"
+      isTl && (mode === "local" || mode === "email")
         ? request("/api/requests", undefined, override)
             .then((r) =>
               setSignups(
@@ -2275,7 +2275,7 @@ export default function Page() {
   // 前端只需标记"我是邮箱登录态"并重新拉数据即可。用 sessionStorage 持久化
   // 这个标记（隐私模式不可用时忽略）。
   useEffect(() => {
-    if (mode !== "local" || board) return;
+    if ((mode !== "local" && mode !== "email") || board) return;
     let restored = false;
     try {
       restored = sessionStorage.getItem("xteam.emailAuth") === "1";
@@ -2434,6 +2434,8 @@ export default function Page() {
       error(body?.error || "设置密码失败");
       return;
     }
+    history.replaceState(null, "", location.pathname);
+    setSetPassToken("");
     toast("密码已设置，请登录");
     setAuthPage("none");
     setNewPass("");
@@ -2538,7 +2540,7 @@ export default function Page() {
   function syncAuthPage() {
     const hash = location.hash.replace(/^#\/?/, "");
     const [name, query] = hash.split("?");
-    if (name === "set-password") {
+    if (name === "set-password" || name === "reset-password") {
       const token = new URLSearchParams(query).get("token") ?? "";
       setSetPassToken(token);
       setAuthPage("set-password");
@@ -4480,7 +4482,7 @@ export default function Page() {
                         <input readOnly value={inviteCode} onFocus={e => e.target.select()} />
                       </label>}
                     </form>
-                  ) : mode === "local" && <>
+                  ) : (mode === "local" || mode === "email") && <>
                   <form
                     id="inviteform"
                     onSubmit={submitInvite}
@@ -6849,7 +6851,7 @@ export default function Page() {
               )}
               {/* XT-107 邀请：TL 填收件邮箱直接开通，对方点链接设密码即注册成功，
                   账号就是该邮箱。比「申请→审批」更快，适合 TL 主动拉人。 */}
-              {mode === "local" && board?.me.roles.includes("tl") && (
+              {(mode === "local" || mode === "email") && board?.me.roles.includes("tl") && (
                 <>
                   <h3 style={{ marginTop: 16 }}>邀请成员</h3>
                   <small>
@@ -7061,7 +7063,7 @@ export default function Page() {
               {logo}
               Xteam
             </div>
-            {mode === "local" && authPage !== "none" ? (
+            {(mode === "local" || mode === "email") && authPage !== "none" ? (
               <AuthCard
                 page={authPage}
                 busy={busy}
@@ -7098,11 +7100,11 @@ export default function Page() {
                 className="card"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (mode === "local") void emailLogin();
+                  if (mode === "local" || mode === "email") void emailLogin();
                   else reload();
                 }}
               >
-                <small>XTEAM / {mode === "supabase" ? "CLOUD" : "LOCAL"}</small>
+                <small>XTEAM / {mode === "supabase" || mode === "email" ? "CLOUD" : "LOCAL"}</small>
                 <h1>进入团队工作台</h1>
                 {err && (
                   <small className="danger" role="alert">
@@ -7125,7 +7127,7 @@ export default function Page() {
                       <button type="button" className="btn" key={role} disabled={busy}
                         onClick={() => enterDemo(role)}>{label}</button>)}
                   </>
-                ) : mode === "local" ? (
+                ) : (mode === "local" || mode === "email") ? (
                   <>
                     <label>
                       邮箱
@@ -7152,6 +7154,7 @@ export default function Page() {
                     <button disabled={busy} className="btn primary">
                       进入工作台 →
                     </button>
+                    {mode === "email" && <small>初始负责人首次登录，请通过「忘记密码」收取设密邮件。</small>}
                     <div className="row authlinks">
                       <a
                         href="#/forgot"

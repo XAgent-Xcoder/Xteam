@@ -1,10 +1,12 @@
 import {
   runtimeMode,
+  productionEmail,
   validateStorage,
   validateProduction,
 } from "../../../lib/runtime";
 import { dispatch, failure } from "../../../lib/workflow";
 import { dispatch as orgDispatch } from "../../../lib/org";
+import { sessionOf } from "../../../lib/betterauth";
 import { handleAuth, handleTokens } from "../../../lib/auth";
 import { admissionDispatch } from "../../../lib/admission";
 import { flushAutoNotifications } from "../../../lib/notify";
@@ -20,16 +22,26 @@ async function handle(
     req.headers.get("authorization")?.match(/^Bearer (.+)$/)?.[1] || "";
   // XT-107：邮箱登录态用 HttpOnly 会话 Cookie（better-auth.session_token），
   // 不带 Bearer。提取它透传给 authenticate，与个人令牌等价。
-  const sessionToken =
-    req.headers
-      .get("cookie")
-      ?.match(/better-auth\.session_token=([^;]+)/)?.[1] || "";
   try {
     const mode = runtimeMode();
+    const email = productionEmail();
+    const cookies = req.headers.get("cookie") ?? "";
+    const cookie = email
+      ? cookies.match(
+          /(?:^|;\s*)__Secure-better-auth\.session_token=([^;]+)/,
+        )?.[1]
+      : cookies.match(/(?:^|;\s*)better-auth\.session_token=([^;]+)/)?.[1];
+    const sessionToken =
+      email && cookie
+        ? ((await sessionOf(cookie))?.token ?? "")
+        : (cookie ?? "");
     if (mode !== "local") {
       validateStorage();
       if (mode === "production") validateProduction();
+      if (email && (path[0] === "outbox" || path[0] === "invitations"))
+        return Response.json({ error: "请使用邮箱邀请" }, { status: 404 });
       if (
+        !email &&
         [
           "register",
           "requests",

@@ -1,13 +1,14 @@
 import { logoCid, logoPng } from "./account-email.ts";
 import { resendEnabled, resendSend } from "./notify.ts";
 import { existsSync, readFileSync } from "node:fs";
+import { productionEmail, smtpPath } from "./runtime.ts";
 import { store } from "./store.ts";
 
 // XT-107：邮件投递。三条轨道，优先级从上到下：
 // 1. Resend（RESEND_API_KEY 已配置）：经 lib/notify.ts 的 resendSend 同步
 //    真实外发，与业务通知共用同一套配置与发信引擎。模板里的 CID logo
 //    转成 data URI 内嵌（Resend 不支持附件），其余正文不变。
-// 2. SMTP（.local/smtp.json 存在且未配 Resend）：nodemailer 真实投递。
+// 2. SMTP（数据目录下的 smtp.json 或生产配置文件，且未配 Resend）：nodemailer 真实投递。
 // 3. 本地模拟（两者都未配置）：不联网，把邮件写进 mail_outbox 表，
 //    一次性链接可在回执与「我的凭据」页查看。仅限非生产环境。
 //
@@ -23,12 +24,12 @@ export type SmtpConfig = {
   from: string;
 };
 
-const SMTP_PATH = ".local/smtp.json";
+
 
 export function loadSmtp(): SmtpConfig | null {
-  if (!existsSync(SMTP_PATH)) return null;
+  if (!existsSync(smtpPath())) return null;
   try {
-    const raw = JSON.parse(readFileSync(SMTP_PATH, "utf8")) as SmtpConfig;
+    const raw = JSON.parse(readFileSync(smtpPath(), "utf8")) as SmtpConfig;
     return raw?.host && raw?.from ? raw : null;
   } catch {
     return null;
@@ -39,7 +40,7 @@ export function loadSmtp(): SmtpConfig | null {
 // 读取 outbox 的端点本身要求 TL 令牌（见 admissionDispatch），并非公开接口，
 // 因此无需再按 NODE_ENV 限制——next start 默认 production 模式也能查看模拟收件箱。
 export function canRevealLinks(): boolean {
-  return !loadSmtp();
+  return !productionEmail() && !loadSmtp();
 }
 
 export type SendResult =
@@ -139,6 +140,7 @@ export async function sendMail(args: {
       return { channel: "smtp", sent: false, error: message, outboxId };
     }
   }
+  if (productionEmail()) throw new Error("线上邮件服务未配置");
   // 无 SMTP：模拟收件箱，邮件+链接落库，测试与「我的凭据」页可查
   const outboxId = recordSimulatedMail(args);
   return { channel: "simulated", sent: true, outboxId };

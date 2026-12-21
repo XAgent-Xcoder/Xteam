@@ -5,9 +5,13 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import secrets
 import shutil
 import socket
+from socketserver import StreamRequestHandler, TCPServer
 import subprocess
 import tempfile
 import time
@@ -29,6 +33,49 @@ def login(email, provider="google"):
     body = encode(b'{"alg":"HS256"}') + b'.' + encode(json.dumps(claims).encode())
     signature = hmac.digest(env['SUPABASE_JWT_SECRET'].encode(), body, hashlib.sha256)
     return (body + b'.' + encode(signature)).decode()
+
+
+class MailSink(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        message = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        mail[message['to'][0]] = message['html']
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"id":"test"}')
+
+
+class SmtpSink(StreamRequestHandler):
+    def handle(self):
+        self.wfile.write(b'220 localhost ready\r\n')
+        while line := self.rfile.readline():
+            verb = line.split()[0].upper()
+            if verb == b'QUIT':
+                self.wfile.write(b'221 bye\r\n')
+                return
+            if verb == b'DATA':
+                self.wfile.write(b'354 send message\r\n')
+                self.server.body = b''
+                while part := self.rfile.readline():
+                    if part == b'.\r\n':
+                        break
+                    self.server.body += part
+            self.wfile.write(b'250 localhost\r\n')
+
+
+def email_login(address):
+    link = re.search(r'#/\w+-password\?token=([0-9a-f]+)', mail[address])
+    assert link
+    password = secrets.token_hex(18)
+    api('set-password', data=dict(token=link[1], password=password))
+    request = Request(base + '/api/auth/core/sign-in/email',
+                      json.dumps(dict(email=address, password=password)).encode(),
+                      {'Content-Type': 'application/json', 'Origin': env['BETTER_AUTH_URL']})
+    with http.open(request, timeout=5) as res:
+        return next(c.split(';')[0] for c in res.headers.get_all('Set-Cookie')
+                    if c.startswith('__Secure-better-auth.session_token='))
 
 
 def api(path, token='', data=None, status=200, **headers):
@@ -130,4 +177,46 @@ with tempfile.TemporaryDirectory() as tmp:
     (storage / '.xteam-mode').write_text('demo')
     refused()
     refused(XTEAM_DATA_DIR=str(tmp))
+    # No Supabase variables or real email credentials in the production email profile.
+    env = {k: v for k, v in env.items() if not k.startswith('SUPABASE_')}
+    env.update(XTEAM_DATA_DIR=str(Path(tmp) / 'email'), BETTER_AUTH_SECRET=secrets.token_hex(32),
+               BETTER_AUTH_URL='https://team.example.invalid')
+    refused()
+    mail = {}
+    with HTTPServer(('127.0.0.1', 0), MailSink) as resend:
+        threading.Thread(target=resend.serve_forever, daemon=True).start()
+        env.update(RESEND_API_KEY='mock', RESEND_API_ENDPOINT=f'http://127.0.0.1:{resend.server_port}/emails')
+        refused(BETTER_AUTH_SECRET='')
+        refused(BETTER_AUTH_URL='http://team.example.invalid')
+        with serve('production') as cfg:
+            assert cfg == dict(mode='email', url='', anonKey='')
+            api('outbox', status=404)
+            api('tasks', demo, status=401)
+            api('forgot-password', data=dict(email=owner))
+            cookie = email_login(owner)
+            me = api('tasks', Cookie=cookie)['me']
+            assert me['id'] == 'owner' and me['org'] == 'team'
+            api('invite', data=dict(email=email), Cookie=cookie)
+            dev = email_login(email)
+            assert api('tasks', Cookie=dev)['me']['roles'] == ['dev']
+            api('register', data=dict(email='other@example.invalid', name='Other'))
+            pending = api('requests', Cookie=cookie)[0]
+            api('decide', data=dict(email=pending['email'], requestedAt=pending['created'],
+                                    approve=True), Cookie=cookie)
+            assert pending['email'] in mail
+            api('auth/logout', data={}, Cookie=cookie)
+            api('tasks', Cookie=cookie, status=401)
+        resend.shutdown()
+    del env['RESEND_API_KEY'], env['RESEND_API_ENDPOINT']
+    with TCPServer(('127.0.0.1', 0), SmtpSink) as smtp:
+        threading.Thread(target=smtp.serve_forever, daemon=True).start()
+        config = Path(tmp) / 'mail.json'
+        config.write_text(json.dumps({'host': '127.0.0.1', 'port': smtp.server_address[1],
+                                      'from': 'team@example.invalid'}))
+        env['XTEAM_SMTP_FILE'] = str(config)
+        with serve('production') as cfg:
+            assert cfg['mode'] == 'email'
+            api('forgot-password', data=dict(email=owner))
+            assert b'To: owner@example.invalid' in smtp.body
+        smtp.shutdown()
     print('Runtime isolation OK')

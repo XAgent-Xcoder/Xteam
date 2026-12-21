@@ -1,4 +1,4 @@
-import { runtimeMode, validateProduction, dataDir } from "./runtime.ts";
+import { runtimeMode, productionAuth, productionEmail, validateProduction, dataDir } from "./runtime.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -23,10 +23,9 @@ import {
   revokeSession as revokeAuthSession,
 } from "./betterauth.ts";
 
-// 环境变量驱动：SUPABASE_URL 与 SUPABASE_ANON_KEY 齐备时启用 Supabase Auth，
-// 否则回落到本地演示身份。HS256 会话使用 SUPABASE_JWT_SECRET 自行验签。
+// 生产邮箱使用本机 Better Auth 会话。生产环境始终拒绝旧版静态凭据。
 export function authMode(): "supabase" | "local" {
-  if (runtimeMode() === "production") return "supabase";
+  if (runtimeMode() === "production") return productionAuth() === "email" ? "local" : "supabase";
   if (runtimeMode() === "demo") return "local";
   return process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY
     ? "supabase"
@@ -36,6 +35,7 @@ export function authMode(): "supabase" | "local" {
 export function clientConfig() {
   if (runtimeMode() === "demo") return { mode: "demo", url: "", anonKey: "" };
   if (runtimeMode() === "production") validateProduction();
+  if (productionEmail()) return { mode: "email", url: "", anonKey: "" };
   return {
     mode: authMode(),
     url: (process.env.SUPABASE_URL ?? "").replace(/\/$/, ""),
@@ -158,7 +158,7 @@ export function authenticate(token: string, sessionToken?: string): Identity {
     if (viaToken) return viaToken;
   }
   // 无 Bearer（或 Bearer 非个人令牌）时，尝试会话 Cookie：邮箱登录态
-  if (sessionToken) {
+  if (sessionToken && (!token || !productionEmail())) {
     const viaSession = sessionIdentity(sessionToken);
     if (viaSession) return viaSession;
   }
