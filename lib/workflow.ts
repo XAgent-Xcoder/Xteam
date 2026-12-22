@@ -9,6 +9,7 @@ import { authenticate } from "./auth.ts";
 import { generateDraft } from "./generate.ts";
 import { planBreakdown } from "./plan.ts";
 import { reviewSuggestion } from "./review.ts";
+import { addBusinessDays, chinaTodayIso } from "./workday.ts";
 import {
   activeChannels,
   defaultChannel,
@@ -1548,9 +1549,15 @@ export function dispatch(
           400,
           "项目默认负责人已离职或已无开发权限，请重新选择负责人",
         );
+      const computedDue =
+        raw.due ??
+        (typeof raw.days === "number"
+          ? addBusinessDays(chinaTodayIso(), raw.days)
+          : undefined);
       const data = create.parse({
         ...raw,
         assignee: raw.assignee ?? project.owner,
+        ...(computedDue !== undefined ? { due: computedDue } : {}),
       });
       check(validDev(data.assignee), 400, "负责人无效");
       // 固化归属：spec 记录派发时解析的负责人与项目 ID 快照（及需求版本引用），
@@ -2457,6 +2464,9 @@ export function dispatch(
               : "项目默认负责人已离职或已无开发权限，请重新选择负责人",
           );
           merged.assignee = assignee;
+          if (merged.due === undefined && typeof merged.days === "number") {
+            merged.due = addBusinessDays(chinaTodayIso(), merged.days);
+          }
           check(create.safeParse(merged).success, 400, "缺少必填字段或字段格式有误");
           if (requirement && (merged.goal !== base.goal || merged.acceptance !== base.acceptance)) {
             const { id, version } = requirement;

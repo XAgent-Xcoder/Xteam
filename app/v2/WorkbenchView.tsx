@@ -3,7 +3,7 @@
 import React from "react";
 import { Glyph } from "./ResponsiveShell";
 import { TimelineView } from "./TimelineView";
-import type { TimelineTaskInput } from "./timeline-model";
+import type { TimelineProject, TimelineTaskInput } from "./timeline-model";
 
 export type WorkbenchMetricFilter =
   "" | "pending" | "todo" | "in_progress" | "blocked" | "in_review" | "done";
@@ -100,6 +100,7 @@ export interface WorkbenchViewProps {
   onOpenTask: (taskId: number) => void;
   onOpenRequirement: (reqId: number) => void;
   tasks: TimelineTaskInput[];
+  projects?: TimelineProject[];
   onRequirements: () => void;
   onOpenTimeline: () => void;
 }
@@ -160,6 +161,7 @@ function PanelRows({
 export function WorkbenchView({
   data,
   tasks,
+  projects = [],
   nameOf,
   onDrilldown,
   onOpenTask,
@@ -343,6 +345,7 @@ export function WorkbenchView({
         <TimelineView
           tasks={tasks}
           members={members}
+          projects={projects}
           actor={me}
           onSelectTask={onOpenTask}
           overview={{

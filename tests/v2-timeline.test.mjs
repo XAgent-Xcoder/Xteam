@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   TIMELINE_ZOOM_CONFIG,
+  buildProjectColorMap,
   buildTimelineDays,
   buildTimelineGroups,
   computeReschedulePreview,
@@ -9,9 +10,13 @@ import {
   countWeekendTasksInRange,
   formatIsoDay,
   formatMonthHeading,
+  generateProjectColorToken,
   packTimelineLanes,
   parseIsoDay,
   partitionScheduledTasks,
+  resolveBarDensity,
+  resolveTaskProjectColor,
+  resolveTaskStatusVisual,
   validateDateRange,
 } from "../app/v2/timeline-model.ts";
 
@@ -99,7 +104,8 @@ test("T03 / A10：日周月列宽严格递减、纯周末/跨年/无日期未排
 
   const inferred = scheduled.find((s) => s.task.id === 203);
   assert.equal(inferred.inferredStart, true);
-  assert.equal(inferred.startIso, "2026-12-19");
+  // 2026-12-21（周一）倒推 T+3 个工作日跳过周末（12-19/12-20）-> 2026-12-16（周三）
+  assert.equal(inferred.startIso, "2026-12-16");
 
   const winStart = parseIsoDay("2026-12-18");
   const visibleDays = buildTimelineDays(winStart, 20, winStart, true);
@@ -186,4 +192,69 @@ test("T04 / T05 / G03：拖动改期预览不篡改原数据、区分 TL 直改�
   assert.equal(conflict.valid, false);
   assert.match(conflict.conflictError, /日期冲突/);
   assert.equal(validateDateRange("2026-12-20", "2026-12-18").valid, false);
+});
+
+test("日程表双通道视觉编码：无上限动态项目配色避开红橙黄绿状态区，T+0 窄条自动降密", () => {
+  // 超过 8 个（测试 24 个项目）依然动态生成互不重复的配色，且全部位于安全冷色/珠宝色相区间 168°–328°
+  const manyProjects = Array.from({ length: 24 }, (_, i) => ({
+    id: `p-${i}`,
+    name: `项目 ${i + 1}`,
+  }));
+  const manyMap = buildProjectColorMap(manyProjects, []);
+  const accents = manyProjects.map((p) => manyMap.byKey.get(p.id).token.accent);
+  assert.equal(new Set(accents).size, 24);
+  for (let i = 0; i < 24; i++) {
+    const token = generateProjectColorToken(i);
+    const m = /^hsl\((\d+)\s/.exec(token.accent);
+    assert.ok(m, `expected hsl accent: ${token.accent}`);
+    const hue = Number(m[1]);
+    assert.ok(hue >= 198 && hue <= 298, `hue ${hue} collided with status zone`);
+  }
+
+  // 三档条宽自适应（T+0 窄条走 medium/compact，不强塞文字胶囊）
+  assert.equal(resolveBarDensity(168), "wide");
+  assert.equal(resolveBarDensity(84), "medium");
+  assert.equal(resolveBarDensity(34), "compact");
+
+  const projects = [
+    { id: "p-mobile", name: "移动端" },
+    { id: "p-server", name: "服务端" },
+    { id: "p-web", name: "Web 控制台" },
+    { id: "p-ai", name: "AI 引擎" },
+  ];
+  const tasks = [
+    { id: 1, title: "任务 A", status: 0, assignee: "lin", projectId: "p-mobile", project: "移动端", due: "2026-12-22" },
+    { id: 2, title: "任务 B", status: 1, assignee: "chen", projectId: "p-server", project: "服务端", due: "2026-12-22" },
+    { id: 3, title: "任务 C", status: 2, approved: false, assignee: "lin", project: "Web 控制台", due: "2026-12-22" },
+    { id: 4, title: "任务 D", status: 2, approved: true, assignee: "chen", project: "AI 引擎", due: "2026-12-22" },
+    { id: 5, title: "任务 E", status: 3, assignee: "lin", project: "未注册新项目", due: "2026-12-22" },
+  ];
+
+  const { byKey, legend } = buildProjectColorMap(projects, tasks);
+  assert.equal(legend.length, 5);
+  assert.equal(
+    resolveTaskProjectColor({ ...tasks[0], projectId: undefined }, byKey).token.accent,
+    resolveTaskProjectColor(tasks[0], byKey).token.accent,
+  );
+
+  // 任务状态区分与风险角标点
+  const todayDay = parseIsoDay("2026-12-21");
+  const todoV = resolveTaskStatusVisual(tasks[0], todayDay);
+  const progV = resolveTaskStatusVisual(tasks[1], todayDay);
+  const revV = resolveTaskStatusVisual(tasks[2], todayDay);
+  const accV = resolveTaskStatusVisual(tasks[3], todayDay);
+  const doneV = resolveTaskStatusVisual(tasks[4], todayDay);
+  const blockedV = resolveTaskStatusVisual({ ...tasks[1], blockedReason: "等待接口" }, todayDay);
+  const pendingV = resolveTaskStatusVisual({ ...tasks[1], pendingSchedule: { newDue: "2026-12-25" } }, todayDay);
+  const overdueV = resolveTaskStatusVisual({ ...tasks[1], due: "2026-12-18" }, todayDay);
+
+  assert.equal(todoV.kind, "todo");
+  assert.equal(progV.kind, "in_progress");
+  assert.notEqual(todoV.surfaceClass, progV.surfaceClass);
+  assert.equal(revV.label, "待初审");
+  assert.equal(accV.label, "待验收");
+  assert.equal(doneV.kind, "done");
+  assert.equal(blockedV.riskDot, "blocked");
+  assert.equal(pendingV.riskDot, "pending");
+  assert.equal(overdueV.riskDot, "overdue");
 });

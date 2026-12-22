@@ -1,5 +1,7 @@
 "use client";
 import { ResponsiveShell, TimelineView, WorkbenchView, type WorkbenchData, type WorkbenchMetricFilter } from "./v2";
+import { generateProjectColorToken } from "./v2/timeline-model";
+import { addBusinessDays, subtractBusinessDayIndex } from "../lib/workday";
 import {
   useEffect,
   useRef,
@@ -638,7 +640,7 @@ const mondayOf = (today: number) =>
 const validDue = (s?: string) => /^\d{4}-\d{2}-\d{2}$/.test(s ?? "");
 const endOf = (t: TaskView) => dayNum(t.spec.due);
 const startOf = (t: TaskView) =>
-  endOf(t) - Math.max((t.spec.days ?? 1) - 1, 0);
+  subtractBusinessDayIndex(endOf(t), t.spec.days ?? 0);
 function fmtTime(s?: string | null) {
   if (!s) return "";
   const d = new Date(s.includes("T") ? s : s.replace(" ", "T") + "Z");
@@ -2950,14 +2952,18 @@ export default function Page() {
               : t.status === 0
                 ? "future"
                 : "";
+        const pToken = generateProjectColorToken(Math.max(0, projectIndex(t)));
         return (
           <button
             key={t.id}
-            className={`task p${projectIndex(t)}${cls ? " " + cls : ""}${n === 1 ? " single" : ""}${hint ? " withhint" : ""}`}
+            className={`task${cls ? " " + cls : ""}${n === 1 ? " single" : ""}${hint ? " withhint" : ""}`}
             style={{
               gridColumn: `${2 + b - start} / span ${n}`,
               gridRow: t.lane,
-            }}
+              "--c": pToken.accent,
+              "--bg": pToken.bg,
+              "--fg": pToken.fg,
+            } as CSSProperties}
             title={`${t.spec.title} · ${t.spec.due}`}
             aria-label={`${t.spec.title}，${label}，${t.spec.due} 起共 ${n} 天`}
             onClick={() => detail(t.id)}
@@ -3301,7 +3307,21 @@ export default function Page() {
           </label>
           <label>
             预计工期
-            <select name="days" defaultValue={String(s.days ?? 1)}>
+            <select
+              name="days"
+              defaultValue={String(s.days ?? 1)}
+              onChange={(e) => {
+                const dueEl = e.currentTarget.form?.elements.namedItem(
+                  "due",
+                ) as HTMLInputElement | null;
+                if (dueEl) {
+                  dueEl.value = addBusinessDays(
+                    isoDay(new Date()),
+                    Number(e.target.value),
+                  );
+                }
+              }}
+            >
               {["0", "1", "2", "3"].map((v) => (
                 <option key={v} value={v}>
                   T+{v}
@@ -3310,8 +3330,15 @@ export default function Page() {
             </select>
           </label>
           <label>
-            截止日期
-            <input type="date" name="due" required defaultValue={s.due ?? ""} />
+            截止日期（跳过周末）
+            <input
+              type="date"
+              name="due"
+              required
+              defaultValue={
+                s.due || addBusinessDays(isoDay(new Date()), s.days ?? 1)
+              }
+            />
           </label>
         </div>
       </>
@@ -3900,7 +3927,7 @@ export default function Page() {
         priority: s.priority ?? "P1",
         difficulty: s.difficulty ?? "中等",
         days: String(s.days ?? 1),
-        due: s.due ?? "",
+        due: s.due || addBusinessDays(isoDay(new Date()), s.days ?? 1),
         goal: s.goal ?? "",
         acceptance: s.acceptance ?? "",
       };
@@ -4079,7 +4106,15 @@ export default function Page() {
                 <select
                   name={`b_days_${i}`}
                   value={r.days}
-                  onChange={(e) => patch(i, { days: e.target.value })}
+                  onChange={(e) =>
+                    patch(i, {
+                      days: e.target.value,
+                      due: addBusinessDays(
+                        isoDay(new Date()),
+                        Number(e.target.value),
+                      ),
+                    })
+                  }
                 >
                   {[0, 1, 2, 3].map((v) => (
                     <option key={v} value={v}>
@@ -4089,7 +4124,7 @@ export default function Page() {
                 </select>
               </label>
               <label>
-                截止日期
+                截止日期（跳过周末）
                 <input
                   type="date"
                   name={`b_due_${i}`}
@@ -5854,7 +5889,21 @@ export default function Page() {
                   </label>
                   <label>
                     预计工期
-                    <select name="days" defaultValue={String(spec.days ?? 1)}>
+                    <select
+                      name="days"
+                      defaultValue={String(spec.days ?? 1)}
+                      onChange={(e) => {
+                        const dueEl = e.currentTarget.form?.elements.namedItem(
+                          "due",
+                        ) as HTMLInputElement | null;
+                        if (dueEl) {
+                          dueEl.value = addBusinessDays(
+                            isoDay(new Date()),
+                            Number(e.target.value),
+                          );
+                        }
+                      }}
+                    >
                       {[0, 1, 2, 3].map((v) => (
                         <option key={v} value={v}>
                           T+{v}
@@ -5863,8 +5912,12 @@ export default function Page() {
                     </select>
                   </label>
                   <label>
-                    截止日期
-                    <input type="date" name="due" defaultValue={spec.due ?? ""} />
+                    截止日期（跳过周末）
+                    <input
+                      type="date"
+                      name="due"
+                      defaultValue={spec.due ?? ""}
+                    />
                   </label>
                 </div>
                 {formError && (
@@ -7342,6 +7395,7 @@ export default function Page() {
                   onOpenRequirement={openRequirement}
                   onOpenTimeline={() => go(6)}
                   tasks={visible.map(timelineInput)}
+                  projects={projects}
                   onRequirements={() => go(1)}
                   onDrilldown={showTasks}
                 />

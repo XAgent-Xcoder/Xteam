@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  buildProjectColorMap,
   buildTimelineDays,
   buildTimelineGroups,
   computeReschedulePreview,
@@ -9,12 +10,18 @@ import {
   countWeekendTasksInRange,
   formatIsoDay,
   formatMonthHeading,
+  PackedTimelineBar,
   parseIsoDay,
   partitionScheduledTasks,
   preserveAnchorScrollLeft,
+  ProjectColorAssignment,
   RescheduleDragMode,
   ReschedulePreview,
+  resolveBarDensity,
   ResolvedTaskSpan,
+  resolveTaskProjectColor,
+  resolveTaskStatusVisual,
+  TaskStatusVisual,
   TIMELINE_ZOOM_CONFIG,
   TimelineActor,
   TimelineGroupBy,
@@ -53,28 +60,6 @@ const GROUP_LABELS: Record<TimelineGroupBy, string> = {
   project: "按项目",
   requirement: "按需求",
 };
-
-function statusTagOf(task: TimelineTaskInput): {
-  text: string;
-  barClass: string;
-} {
-  if (task.status === 3) {
-    return { text: "已完成", barClass: "is-done" };
-  }
-  if (task.blockedReason) {
-    return { text: "阻塞", barClass: "is-blocked" };
-  }
-  if (task.pendingSchedule) {
-    return { text: "待改期", barClass: "is-pending-schedule" };
-  }
-  if (task.status === 2) {
-    return {
-      text: task.approved ? "待验收" : "待初审",
-      barClass: "tone-blue",
-    };
-  }
-  return { text: "", barClass: "" };
-}
 
 export function TimelineView({
   tasks,
@@ -149,6 +134,13 @@ export function TimelineView({
   const [scheduleError, setScheduleError] = useState("");
   const [rescheduleReason, setRescheduleReason] = useState("");
   const [submittingPreview, setSubmittingPreview] = useState(false);
+  const [hoverInfo, setHoverInfo] = useState<{
+    bar: PackedTimelineBar;
+    projColor: ProjectColorAssignment;
+    statusVis: TaskStatusVisual;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const filteredTasks = useMemo(() => {
     if (!onlyRisk) return tasks;
@@ -186,6 +178,11 @@ export function TimelineView({
             windowRange.startDay + windowRange.totalDays - 1,
           ),
     [showWeekends, scheduled, windowRange.startDay, windowRange.totalDays],
+  );
+
+  const projectColors = useMemo(
+    () => buildProjectColorMap(projects, tasks),
+    [projects, tasks],
   );
 
   const groups = useMemo(
@@ -554,12 +551,17 @@ export function TimelineView({
                 }}
               >
                 {scheduled.map((s) => {
-                  const tag = statusTagOf(s.task);
+                  const statusVis = resolveTaskStatusVisual(s.task, todayDay);
+                  const projColor = resolveTaskProjectColor(
+                    s.task,
+                    projectColors.byKey,
+                  );
                   return (
                     <li
                       key={s.task.id}
                       style={{
                         border: "1px solid var(--xt2-border)",
+                        borderLeft: `4px solid ${projColor.token.accent}`,
                         borderRadius: 8,
                         padding: "10px 12px",
                         display: "flex",
@@ -569,14 +571,27 @@ export function TimelineView({
                       }}
                     >
                       <div>
-                        <strong>
-                          T-{s.task.id} {s.task.title}
-                        </strong>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                          }}
+                        >
+                          <span
+                            className="xt2-project-dot"
+                            style={{ background: projColor.token.accent }}
+                            aria-hidden="true"
+                          />
+                          <strong>
+                            T-{s.task.id} {s.task.title}
+                          </strong>
+                        </div>
                         <div
                           className="xt2-num"
                           style={{ fontSize: 12, color: "var(--xt2-muted)" }}
                         >
-                          {s.startIso} — {s.endIso}
+                          {projColor.name} · {s.startIso} — {s.endIso}
                           {s.inferredStart ? "（推算起点）" : ""}
                         </div>
                       </div>
@@ -587,13 +602,11 @@ export function TimelineView({
                           gap: 8,
                         }}
                       >
-                        {tag.text && (
-                          <span
-                            className={`xt2-legend-tag ${tag.barClass === "is-blocked" ? "is-blocked" : "is-pending"}`}
-                          >
-                            {tag.text}
-                          </span>
-                        )}
+                        <span
+                          className={`xt2-task-pill ${statusVis.pillClass}`}
+                        >
+                          {statusVis.icon} {statusVis.label}
+                        </span>
                         <button
                           type="button"
                           className="xt2-btn"
@@ -657,10 +670,29 @@ export function TimelineView({
               ))}
 
               {/* 分组行渲染 */}
-              {groups.map((group) => (
+              {groups.map((group) => {
+                const groupProjectColor =
+                  groupBy === "project"
+                    ? (projectColors.byKey.get(
+                        group.key.replace(/^project:/, ""),
+                      ) ?? projectColors.byKey.get(group.label))
+                    : undefined;
+                return (
                 <React.Fragment key={group.key}>
                   <div className="xt2-timeline-row-header">
-                    <span className="xt2-avatar" aria-hidden="true">
+                    <span
+                      className="xt2-avatar"
+                      aria-hidden="true"
+                      style={
+                        groupProjectColor
+                          ? {
+                              background: groupProjectColor.token.bg,
+                              color: groupProjectColor.token.accent,
+                              border: `1px solid ${groupProjectColor.token.border}`,
+                            }
+                          : undefined
+                      }
+                    >
                       {group.avatarText}
                     </span>
                     <div style={{ minWidth: 0 }}>
@@ -703,7 +735,14 @@ export function TimelineView({
 
                     {/* 任务条与待批改期虚线叠加（T05） */}
                     {group.bars.map((bar) => {
-                      const tag = statusTagOf(bar.task);
+                      const statusVis = resolveTaskStatusVisual(
+                        bar.task,
+                        todayDay,
+                      );
+                      const projColor = resolveTaskProjectColor(
+                        bar.task,
+                        projectColors.byKey,
+                      );
                       const isDragging = liveDragDelta?.taskId === bar.task.id;
                       const shiftCols = isDragging
                         ? liveDragDelta.deltaDays
@@ -750,6 +789,32 @@ export function TimelineView({
                         }
                       }
 
+                      const barWidthPx = spanCols * zoomCfg.colWidth;
+                      const density = resolveBarDensity(barWidthPx);
+
+                      const barStyle = {
+                        gridColumn: `${startCol} / span ${spanCols}`,
+                        gridRow: bar.lane,
+                        "--xt2-proj-accent": projColor.token.accent,
+                        "--xt2-proj-bg": projColor.token.bg,
+                        "--xt2-proj-bg-soft": projColor.token.bgSoft,
+                        "--xt2-proj-border": projColor.token.border,
+                        "--xt2-proj-fg": projColor.token.fg,
+                      } as React.CSSProperties;
+
+                      const showHover = (el: HTMLElement) => {
+                        const rect = el.getBoundingClientRect();
+                        const x = Math.min(
+                          Math.max(12, rect.left),
+                          Math.max(12, window.innerWidth - 316),
+                        );
+                        const y =
+                          rect.bottom + 132 > window.innerHeight
+                            ? Math.max(12, rect.top - 116)
+                            : rect.bottom + 8;
+                        setHoverInfo({ bar, projColor, statusVis, x, y });
+                      };
+
                       return (
                         <React.Fragment key={bar.task.id}>
                           {ghostStartCol > 0 && (
@@ -768,13 +833,16 @@ export function TimelineView({
                           <button
                             type="button"
                             data-task-bar="1"
-                            className={`xt2-task-bar ${tag.barClass}${bar.inferredStart ? " is-inferred" : ""}`}
-                            style={{
-                              gridColumn: `${startCol} / span ${spanCols}`,
-                              gridRow: bar.lane,
-                            }}
-                            title={`T-${bar.task.id} ${bar.task.title}（${bar.startIso} 至 ${bar.endIso}${bar.inferredStart ? "，推算起点" : ""}）`}
-                            aria-label={`T-${bar.task.id} ${bar.task.title}，${tag.text || "进行中"}，计划 ${bar.startIso} 至 ${bar.endIso}`}
+                            data-project-color={projColor.token.id}
+                            data-task-status={statusVis.kind}
+                            data-density={density}
+                            className={`xt2-task-bar ${statusVis.surfaceClass} is-density-${density}`}
+                            style={barStyle}
+                            aria-label={`T-${bar.task.id} ${bar.task.title}，项目 ${projColor.name}，状态 ${statusVis.label}，计划 ${bar.startIso} 至 ${bar.endIso}`}
+                            onMouseEnter={(e) => showHover(e.currentTarget)}
+                            onMouseLeave={() => setHoverInfo(null)}
+                            onFocus={(e) => showHover(e.currentTarget)}
+                            onBlur={() => setHoverInfo(null)}
                             onClick={
                               overview
                                 ? () => onSelectTask?.(bar.task.id)
@@ -783,7 +851,10 @@ export function TimelineView({
                             onPointerDown={
                               overview
                                 ? undefined
-                                : (e) => startBarDrag(e, bar, "move")
+                                : (e) => {
+                                    setHoverInfo(null);
+                                    startBarDrag(e, bar, "move");
+                                  }
                             }
                             onKeyDown={(e) => {
                               if (overview) return;
@@ -814,27 +885,39 @@ export function TimelineView({
                                 startBarDrag(e, bar, "resize-start")
                               }
                             />
-                            {bar.clippedStart && (
+                            {density === "wide" && bar.clippedStart && (
                               <span className="xt2-num" aria-hidden="true">
                                 ←{bar.startIso.slice(5)}
                               </span>
                             )}
-                            {bar.task.status === 3 && (
-                              <span aria-hidden="true">✓</span>
-                            )}
-                            {bar.task.blockedReason && (
-                              <span aria-hidden="true">⚠</span>
-                            )}
-                            <span className="xt2-task-bar-title">
-                              {bar.task.title}
+                            <span
+                              className="xt2-task-status-icon"
+                              aria-hidden="true"
+                            >
+                              {statusVis.icon}
                             </span>
-                            {tag.text && (
-                              <span className="xt2-task-pill">{tag.text}</span>
+                            {density !== "compact" && (
+                              <span className="xt2-task-bar-title">
+                                {bar.task.title}
+                              </span>
                             )}
-                            {bar.clippedEnd && (
+                            {density === "wide" && (
+                              <span
+                                className={`xt2-task-pill ${statusVis.pillClass}`}
+                              >
+                                {statusVis.label}
+                              </span>
+                            )}
+                            {density !== "wide" && statusVis.riskDot && (
+                              <span
+                                className={`xt2-task-risk-dot is-${statusVis.riskDot}`}
+                                aria-hidden="true"
+                              />
+                            )}
+                            {density === "wide" && bar.clippedEnd && (
                               <span
                                 className="xt2-num"
-                                style={{ marginLeft: "auto" }}
+                                style={{ marginLeft: 4 }}
                                 aria-hidden="true"
                               >
                                 {bar.endIso.slice(5)}→
@@ -852,28 +935,72 @@ export function TimelineView({
                     })}
                   </div>
                 </React.Fragment>
-              ))}
+              );})}
             </div>
           </div>
         )}
 
-        {/* 底部图例与未排期折叠抽屉（A10） */}
-        {!overview && (
+        {/* 底部图例（项目色 + 状态形态）与未排期折叠抽屉（A10） */}
+        {overview ? (
+          projectColors.legend.length > 0 && (
+            <div className="xt2-timeline-footer">
+              <div className="xt2-legend-group">
+                <span style={{ fontWeight: 600 }}>项目：</span>
+                {projectColors.legend.map((p) => (
+                  <span key={p.key} className="xt2-legend-project">
+                    <i
+                      className="xt2-project-dot"
+                      style={{
+                        background: p.token.bg,
+                        borderColor: p.token.border,
+                        borderLeftColor: p.token.accent,
+                      }}
+                    />
+                    {p.name}
+                  </span>
+                ))}
+              </div>
+              <div className="xt2-legend-group">
+                <span style={{ fontWeight: 600 }}>状态：</span>
+                <span className="xt2-legend-tag is-todo">○ 待办</span>
+                <span className="xt2-legend-tag is-progress">● 开发中</span>
+                <span className="xt2-legend-tag is-review">◐ 验收中</span>
+                <span className="xt2-legend-tag is-done">✓ 已完成</span>
+                <span className="xt2-legend-tag is-blocked">⚠ 阻塞</span>
+              </div>
+            </div>
+          )
+        ) : (
           <div className="xt2-timeline-footer">
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                flexWrap: "wrap",
-              }}
-            >
-              <span className="xt2-legend-tag is-blocked">阻塞</span>
-              <span className="xt2-legend-tag is-pending">待改期</span>
-              <span>
-                电脑端拖动任务（或聚焦后按 ←/→
-                键）预览改期，触屏可从详情调整日期。
-              </span>
+            <div className="xt2-legend-group">
+              <span style={{ fontWeight: 600 }}>项目：</span>
+              {projectColors.legend.map((p) => (
+                <span key={p.key} className="xt2-legend-project">
+                  <i
+                    className="xt2-project-dot"
+                    style={{
+                      background: p.token.bg,
+                      borderColor: p.token.border,
+                      borderLeftColor: p.token.accent,
+                    }}
+                  />
+                  {p.name}
+                </span>
+              ))}
+              {projectColors.legend.length > 0 && (
+                <span className="xt2-legend-sep" aria-hidden="true">
+                  |
+                </span>
+              )}
+              <span style={{ fontWeight: 600 }}>状态：</span>
+              <span className="xt2-legend-tag is-todo">○ 待办</span>
+              <span className="xt2-legend-tag is-progress">● 开发中</span>
+              <span className="xt2-legend-tag is-review">◐ 验收中</span>
+              <span className="xt2-legend-tag is-done">✓ 已完成</span>
+              <span className="xt2-legend-tag is-blocked">⚠ 阻塞</span>
+              <span className="xt2-legend-tag is-pending">◷ 待改期</span>
+              <span className="xt2-legend-tag is-overdue">! 已逾期</span>
+              <span>拖动任务（或聚焦后按 ←/→）预览改期</span>
             </div>
 
             <button
@@ -920,6 +1047,59 @@ export function TimelineView({
           </div>
         )}
       </div>
+
+      {/* 悬停/聚焦轻量摘要浮卡（确保 T+0 等窄条完整可读） */}
+      {hoverInfo && !previewModal && (
+        <div
+          className="xt2-hover-card"
+          role="tooltip"
+          style={{ left: hoverInfo.x, top: hoverInfo.y }}
+        >
+          <div className="xt2-hover-card-head">
+            <span
+              className="xt2-project-dot"
+              style={{ background: hoverInfo.projColor.token.accent }}
+              aria-hidden="true"
+            />
+            <span style={{ fontWeight: 500 }}>
+              {hoverInfo.projColor.name}
+            </span>
+            <span
+              className={`xt2-task-pill ${hoverInfo.statusVis.pillClass}`}
+              style={{ marginLeft: "auto" }}
+            >
+              {hoverInfo.statusVis.icon} {hoverInfo.statusVis.label}
+            </span>
+          </div>
+          <div className="xt2-hover-card-title">
+            T-{hoverInfo.bar.task.id} {hoverInfo.bar.task.title}
+          </div>
+          <div className="xt2-hover-card-meta xt2-num">
+            <span>
+              {hoverInfo.bar.startIso === hoverInfo.bar.endIso
+                ? hoverInfo.bar.endIso
+                : `${hoverInfo.bar.startIso} — ${hoverInfo.bar.endIso}`}
+            </span>
+            {typeof hoverInfo.bar.task.days === "number" && (
+              <span>· T+{hoverInfo.bar.task.days}</span>
+            )}
+          </div>
+          {hoverInfo.bar.task.blockedReason && (
+            <div className="xt2-hover-card-note">
+              阻塞原因：{hoverInfo.bar.task.blockedReason}
+            </div>
+          )}
+          {!hoverInfo.bar.task.blockedReason &&
+            hoverInfo.bar.task.pendingSchedule?.reason && (
+              <div
+                className="xt2-hover-card-note"
+                style={{ color: "#92400e" }}
+              >
+                改期原因：{hoverInfo.bar.task.pendingSchedule.reason}
+              </div>
+            )}
+        </div>
+      )}
 
       {/* T04 / T05 / G03：改期预览确认弹窗（取消零提交恢复原位） */}
       {previewModal && (
