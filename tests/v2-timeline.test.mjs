@@ -154,7 +154,7 @@ test("T04 / T05 / G03：拖动改期预览不篡改原数据、区分 TL 直改�
   const originalSpan = scheduled[0];
   const snapshotBefore = JSON.stringify(originalSpan);
 
-  // T04：右移一天生成预览（12/16-12/19 -> 12/17-12/20），取消/未确认前原对象零修改
+  // T04：右移一天生成预览（12/16-12/19 -> 12/17-12/21，周日顺延），取消/未确认前原对象零修改
   const devPreview = computeReschedulePreview(originalSpan, 1, "move", {
     id: "lin",
     roles: ["dev"],
@@ -162,7 +162,7 @@ test("T04 / T05 / G03：拖动改期预览不篡改原数据、区分 TL 直改�
   assert.equal(devPreview.originalStart, "2026-12-16");
   assert.equal(devPreview.originalDue, "2026-12-19");
   assert.equal(devPreview.proposedStart, "2026-12-17");
-  assert.equal(devPreview.proposedDue, "2026-12-20");
+  assert.equal(devPreview.proposedDue, "2026-12-21");
   assert.equal(devPreview.permission, "request_dev");
   assert.equal(devPreview.valid, true);
   assert.equal(JSON.stringify(originalSpan), snapshotBefore);
@@ -257,4 +257,32 @@ test("日程表双通道视觉编码：无上限动态项目配色避开红橙�
   assert.equal(blockedV.riskDot, "blocked");
   assert.equal(pendingV.riskDot, "pending");
   assert.equal(overdueV.riskDot, "overdue");
+});
+
+test("派发日历用于时间轴倒推及拖动预览", () => {
+  const { scheduled: [span] } = partitionScheduledTasks([
+    { id: 1, title: "跨元旦", status: 0, assignee: "lin", due: "2027-01-04", days: 1 },
+  ]);
+  const actor = { id: "tl", roles: ["tl"] };
+  assert.equal(span.startIso, "2026-12-31");
+  const moved = computeReschedulePreview(span, 1, "move", actor);
+  assert.equal(moved.proposedStart, "2027-01-04");
+  assert.equal(moved.proposedDays, 1);
+  assert.equal(computeReschedulePreview(span, 1, "resize-end", actor).proposedDays, 2);
+});
+
+test("日历更新同时影响排期起点、待批改期与折叠时的周末补班列", async () => {
+  const { makeupDates } = await import("../lib/calendar.ts");
+  const calendar = { 2028: { off: ["2028-04-17"], work: ["2028-04-15"] } };
+  const keep=new Set(makeupDates(calendar).map(parseIsoDay));
+  const start = parseIsoDay("2028-04-14");
+  const visible=buildTimelineDays(start,5,start,false,keep);
+  assert.deepEqual(visible.map(d=>d.iso),["2028-04-14","2028-04-15","2028-04-17","2028-04-18"]);
+  const {scheduled}=partitionScheduledTasks([{
+    id:1,title:"补班",status:0,assignee:"lin",calendar,days:1,due:"2028-04-15",
+    pendingSchedule:{newDue:"2028-04-18"},
+  }]);
+  assert.equal(scheduled[0].startIso,"2028-04-14");
+  assert.equal(formatIsoDay(scheduled[0].pendingStartDay),"2028-04-15");
+  assert.equal(countWeekendTasksInRange(scheduled,start,start+4,keep),0);
 });

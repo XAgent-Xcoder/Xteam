@@ -1,5 +1,7 @@
 "use client";
 
+import { CalendarCells, dayMarker } from "../CalendarCells";
+import { makeupDates, type CalendarFeed } from "../../lib/calendar";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildProjectColorMap,
@@ -40,6 +42,7 @@ export interface TimelineViewProps {
   actor: TimelineActor;
   /** 组织时区下的今日 YYYY-MM-DD（演示或测试可注入固定日，如 2026-12-18） */
   todayIso?: string;
+  calendarFeed?: CalendarFeed;
   initialZoom?: TimelineZoom;
   /** 工作台只读预览与完整排期共用日期、泳道和横向滚动逻辑。 */
   overview?: { title: string; open: () => void };
@@ -68,22 +71,14 @@ export function TimelineView({
   requirements = [],
   actor,
   todayIso,
+  calendarFeed,
   overview,
   initialZoom = "week",
   initialGroupBy = "member",
   onSelectTask,
   onConfirmReschedule,
 }: TimelineViewProps) {
-  const todayDay = useMemo(() => {
-    const parsed = parseIsoDay(todayIso);
-    if (parsed !== null) return parsed;
-    // 默认取 UTC+8 自然日
-    const cn = new Date(Date.now() + 8 * 3600_000);
-    return Math.floor(
-      Date.UTC(cn.getUTCFullYear(), cn.getUTCMonth(), cn.getUTCDate()) /
-        86_400_000,
-    );
-  }, [todayIso]);
+  const todayDay = parseIsoDay(todayIso) ?? Math.floor((Date.now() + 8 * 3600_000) / 86_400_000);
 
   const [zoom, setZoom] = useState<TimelineZoom>(initialZoom);
   const [groupBy, setGroupBy] = useState<TimelineGroupBy>(initialGroupBy);
@@ -157,6 +152,11 @@ export function TimelineView({
     [filteredTasks],
   );
 
+  const calendar = calendarFeed ?? tasks[0]?.calendar;
+  const workWeekends = useMemo(
+    () => new Set(makeupDates(calendar).map(date => parseIsoDay(date)!)),
+    [calendar],
+  );
   const visibleDays = useMemo(
     () =>
       buildTimelineDays(
@@ -164,8 +164,9 @@ export function TimelineView({
         windowRange.totalDays,
         todayDay,
         showWeekends,
+        workWeekends,
       ),
-    [windowRange.startDay, windowRange.totalDays, todayDay, showWeekends],
+    [windowRange.startDay, windowRange.totalDays, todayDay, showWeekends, workWeekends],
   );
 
   const hiddenWeekendTaskCount = useMemo(
@@ -176,8 +177,9 @@ export function TimelineView({
             scheduled,
             windowRange.startDay,
             windowRange.startDay + windowRange.totalDays - 1,
+            workWeekends,
           ),
-    [showWeekends, scheduled, windowRange.startDay, windowRange.totalDays],
+    [showWeekends, workWeekends, scheduled, windowRange.startDay, windowRange.totalDays],
   );
 
   const projectColors = useMemo(
@@ -226,6 +228,7 @@ export function TimelineView({
         nextTotal,
         todayDay,
         showWeekends,
+        workWeekends,
       );
       el.scrollLeft = computeTodayScrollLeft(
         nextDays,
@@ -279,6 +282,7 @@ export function TimelineView({
         nextTotal,
         todayDay,
         showWeekends,
+        workWeekends,
       );
       scrollerRef.current.scrollLeft = preserveAnchorScrollLeft(
         nextDays,
@@ -301,7 +305,7 @@ export function TimelineView({
 
     if (el.scrollLeft < zoomCfg.colWidth * 2) {
       const addDays = 14;
-      const addedCols = showWeekends ? addDays : 10;
+      const addedCols = buildTimelineDays(windowRange.startDay - addDays, addDays, todayDay, showWeekends, workWeekends).length;
       setWindowRange((prev) => ({
         startDay: prev.startDay - addDays,
         totalDays: prev.totalDays + addDays,
@@ -352,10 +356,22 @@ export function TimelineView({
     scrollerRef.current.scrollLeft = panStateRef.current.startScroll - dx;
   }
 
+  function columnDeltaToDays(origin: number, columns: number) {
+    if (showWeekends || !columns) return columns;
+    const direction = Math.sign(columns);
+    let target = origin;
+    for (let remaining = Math.abs(columns); remaining > 0;) {
+      target += direction;
+      if (dayMarker(target, calendar) !== "周末") remaining--;
+    }
+    return target - origin;
+  }
+
   function finishPointerInteraction() {
     if (dragBarRef.current) {
       const current = dragBarRef.current;
-      const delta = liveDragDelta?.deltaDays ?? 0;
+      const delta = columnDeltaToDays(current.mode === "resize-start" ? current.span.startDay : current.span.endDay,
+        liveDragDelta?.deltaDays ?? 0);
       dragBarRef.current = null;
       setLiveDragDelta(null);
       if (current.moved && delta !== 0) {
@@ -481,6 +497,7 @@ export function TimelineView({
               <button
                 type="button"
                 className="xt2-btn"
+                title="折叠周末时保留补班日。斜纹表示休息日，班表示补班。"
                 aria-pressed={showWeekends}
                 onClick={() => setShowWeekends((v) => !v)}
               >
@@ -592,7 +609,7 @@ export function TimelineView({
                           style={{ fontSize: 12, color: "var(--xt2-muted)" }}
                         >
                           {projColor.name} · {s.startIso} — {s.endIso}
-                          {s.inferredStart ? "（推算起点）" : ""}
+                          {s.task.days != null && ` · T+${s.task.days}`}
                         </div>
                       </div>
                       <div
@@ -658,7 +675,7 @@ export function TimelineView({
               {visibleDays.map((day) => (
                 <div
                   key={day.dayIndex}
-                  className={`xt2-timeline-day-head${day.isWeekend ? " is-weekend" : ""}${day.isToday ? " is-today" : ""}`}
+                  className={`xt2-timeline-day-head${day.isWeekend && !workWeekends.has(day.dayIndex) ? " is-weekend" : ""}${day.isToday ? " is-today" : ""}`}
                 >
                   <span>{day.isToday ? "今天" : day.weekdayLabel}</span>
                   <strong className="xt2-timeline-day-num xt2-num">
@@ -728,7 +745,9 @@ export function TimelineView({
                     {visibleDays.map((day, colIdx) => (
                       <div
                         key={day.dayIndex}
-                        className={`xt2-timeline-bg-cell${day.isWeekend ? " is-weekend" : ""}${day.isToday ? " is-today" : ""}`}
+                        data-day={dayMarker(day.dayIndex, calendar)}
+                        title={dayMarker(day.dayIndex, calendar)}
+                        className={`xt2-timeline-bg-cell${day.isToday ? " is-today" : ""}`}
                         style={{ gridColumn: colIdx + 1 }}
                       />
                     ))}
@@ -838,7 +857,7 @@ export function TimelineView({
                             data-density={density}
                             className={`xt2-task-bar ${statusVis.surfaceClass} is-density-${density}`}
                             style={barStyle}
-                            aria-label={`T-${bar.task.id} ${bar.task.title}，项目 ${projColor.name}，状态 ${statusVis.label}，计划 ${bar.startIso} 至 ${bar.endIso}`}
+                            aria-label={`T-${bar.task.id} ${bar.task.title}，项目 ${projColor.name}，状态 ${statusVis.label}，计划 ${bar.startIso} 至 ${bar.endIso}${bar.task.days != null ? "，T+" + bar.task.days : ""}`}
                             onMouseEnter={(e) => showHover(e.currentTarget)}
                             onMouseLeave={() => setHoverInfo(null)}
                             onFocus={(e) => showHover(e.currentTarget)}
@@ -863,7 +882,7 @@ export function TimelineView({
                                 e.key === "ArrowLeft"
                               ) {
                                 e.preventDefault();
-                                const delta = e.key === "ArrowRight" ? 1 : -1;
+                                const delta = columnDeltaToDays(bar.endDay, e.key === "ArrowRight" ? 1 : -1);
                                 setScheduleError("");
                                 setRescheduleReason("");
                                 setPreviewModal(
@@ -879,6 +898,7 @@ export function TimelineView({
                               }
                             }}
                           >
+                            <CalendarCells days={visibleDays.slice(startCol-1, endCol).map(d=>d.dayIndex)} calendar={bar.task.calendar} />
                             <span
                               className="xt2-resize-handle is-start"
                               onPointerDown={(e) =>
@@ -900,6 +920,9 @@ export function TimelineView({
                               <span className="xt2-task-bar-title">
                                 {bar.task.title}
                               </span>
+                            )}
+                            {density === "wide" && bar.task.days != null && (
+                              <small className="xt2-num" style={{ whiteSpace: "nowrap" }}>T+{bar.task.days}</small>
                             )}
                             {density === "wide" && (
                               <span
@@ -1145,7 +1168,7 @@ export function TimelineView({
                 }}
               >
                 拟调整：{previewModal.proposedStart} —{" "}
-                {previewModal.proposedDue}（共 {previewModal.proposedDays} 天）
+                {previewModal.proposedDue}（T+{previewModal.proposedDays}）
               </div>
             </div>
 

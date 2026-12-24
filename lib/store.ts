@@ -320,6 +320,9 @@ export function store() {
       status TEXT NOT NULL DEFAULT 'pending', author TEXT NOT NULL,
       note TEXT, reviewer TEXT, reviewed_at TEXT,
       created TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS holiday_years(
+      code TEXT NOT NULL, year INTEGER NOT NULL, rules TEXT NOT NULL,
+      updated TEXT NOT NULL, PRIMARY KEY(code,year));
     CREATE TABLE IF NOT EXISTS org_settings(
       org TEXT PRIMARY KEY, design_review_days INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS transfer_requests(

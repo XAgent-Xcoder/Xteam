@@ -116,7 +116,7 @@ test("S07 / A06 / S12：同任务版本撤回替换申请后旧批准被拒（�
     request: req2,
     note: "核对后同意延至09日",
   });
-  assert.equal(approvedSch.spec.due, "2027-01-09");
+  assert.equal(approvedSch.spec.due, "2027-01-11"); // 9 日是周六，顺延至周一
   assert.equal(approvedSch.version, 2);
 
   // 2. 技术方案评审同版本替换（全程 task.version === 2）

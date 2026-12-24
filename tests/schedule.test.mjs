@@ -46,6 +46,8 @@ test("申请审批状态机：未审批/驳回保留原日期，审批后前后�
     dispatch(["tasks", ...path], body ? "POST" : "GET", keys[user], body);
 
   const task = call("tl", [], { ...spec, assignee: "lin" });
+  assert.equal(task.spec.requestedDue, "2027-01-01");
+  assert.equal(task.spec.due, "2027-01-04");
   const apply = (user, version, extra = {}) =>
     call(user, [String(task.id), "schedule"], {
       version,
@@ -68,14 +70,14 @@ test("申请审批状态机：未审批/驳回保留原日期，审批后前后�
   let d = apply("lin", 0, { days: 2 });
   assert.equal(d.version, 0);
   assert.equal(d.spec.days, 1);
-  assert.equal(d.spec.due, "2027-01-01");
+  assert.equal(d.spec.due, "2027-01-04");
   assert.equal(d.schedule_requests.length, 1);
   const first = d.schedule_requests[0];
   assert.equal(first.status, "pending");
   assert.equal(first.actor, "lin");
   assert.equal(first.new_days, 2);
   assert.equal(first.new_due, null);
-  assert.deepEqual(first.before, { days: 1, due: "2027-01-01" });
+  assert.deepEqual(first.before, { days: 1, due: "2027-01-04" });
   assert.equal(first.after, null);
 
   // 同一任务重复 pending 申请 409
@@ -89,7 +91,7 @@ test("申请审批状态机：未审批/驳回保留原日期，审批后前后�
   d = verdict("tl", "reject", 0, { request: first.id, note: "理由不充分" });
   assert.equal(d.version, 0);
   assert.equal(d.spec.days, 1);
-  assert.equal(d.spec.due, "2027-01-01");
+  assert.equal(d.spec.due, "2027-01-04");
   assert.equal(d.schedule_requests[0].status, "rejected");
   assert.equal(d.schedule_requests[0].reviewer, "tl");
   assert.ok(d.schedule_requests[0].reviewed_at);
@@ -99,7 +101,7 @@ test("申请审批状态机：未审批/驳回保留原日期，审批后前后�
   // 申请人撤回：保留原日期，撤回后可重新申请
   d = verdict("lin", "cancel", 0, { request: secondId });
   assert.equal(d.schedule_requests[1].status, "cancelled");
-  assert.equal(d.spec.due, "2027-01-01");
+  assert.equal(d.spec.due, "2027-01-04");
   d = apply("lin", 0, { days: 3, due: "2027-01-06" });
   const thirdId = d.schedule_requests[2].id;
   assert.equal(d.schedule_requests[2].status, "pending");
@@ -115,13 +117,13 @@ test("申请审批状态机：未审批/驳回保留原日期，审批后前后�
   assert.equal(d.spec.due, "2027-01-06");
   const approved = d.schedule_requests[2];
   assert.equal(approved.status, "approved");
-  assert.deepEqual(approved.before, { days: 1, due: "2027-01-01" });
+  assert.deepEqual(approved.before, { days: 1, due: "2027-01-04" });
   assert.deepEqual(approved.after, { days: 3, due: "2027-01-06" });
   assert.equal(approved.reviewer, "tl");
   assert.ok(approved.reviewed_at);
   const ev = d.history.find((e) => e.kind === "schedule");
   assert.ok(ev);
-  assert.deepEqual(ev.detail.before, { days: 1, due: "2027-01-01" });
+  assert.deepEqual(ev.detail.before, { days: 1, due: "2027-01-04" });
   assert.deepEqual(ev.detail.after, { days: 3, due: "2027-01-06" });
 
   // 已处理的申请不能再次审批：指定已处理申请返回 409

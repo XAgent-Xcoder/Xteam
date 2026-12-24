@@ -107,7 +107,7 @@ GET /api/auth/config 公开模式和浏览器登录配置。线上返回 supabas
 
 ## Web 工作台
 
-app/page.tsx 是单页客户端组件，app/style.css 提供样式，两者对照 docs/design/Xteam-Flow.html 实现（XT-005）。顶栏按「日程 / 看板 / 项目 / 需求 / 审核」切换视图，窄屏（≤730px）折叠为菜单弹窗；日程视图按成员或项目显示一周日历条（731–900px 显示三天，≤730px 转为日程列表），看板视图提供四列看板与列表两种形态并支持筛选、排序。任务详情为侧滑弹窗，依次展示属性、下一个动作（谁 · 做什么，Skill 可代办的动作标注「Agent 可执行」）、打回记录、逐轮交付记录、任务动态与版本号。
+app/page.tsx 是单页客户端组件，app/style.css 提供样式，两者对照 docs/design/Xteam-Flow.html 实现（XT-005）。顶栏按「日程 / 看板 / 项目 / 需求 / 审核」切换视图，窄屏（≤730px）折叠为菜单弹窗；日程视图按成员或项目显示一周日历条（完整七天，窄屏可横向滚动，≤730px 转为日程列表），看板视图提供四列看板与列表两种形态并支持筛选、排序。任务详情为侧滑弹窗，依次展示属性、下一个动作（谁 · 做什么，Skill 可代办的动作标注「Agent 可执行」）、打回记录、逐轮交付记录、任务动态与版本号。
 
 页面经 REST API 读写任务（GET /api/tasks、POST /api/tasks、POST /api/tasks/{id}/{action}）、草稿（GET/POST /api/drafts、POST /api/drafts/{id}/assign）、需求（/api/requirements 系列）、项目、模板、批量派发、组织设置、通知、日报与个人令牌，登录态经 /api/auth/config 与 /api/auth/logout。列头计数、角标与筛选都基于 GET /api/tasks 返回的同一份列表；可见范围完全由服务端决定（开发者只收到本人任务，页面不提供「看全部」切换）。任务快照 spec.project 可能是项目名（Skill/CLI 派发）或项目 ID（页面表单），显示时统一解析为项目名。请求失败按状态码呈现：403 说明所需角色，409 提供「重新读取」或「基于最新版本重试」，服务端错误提供重试；动作弹窗沿用服务端 Zod 校验（note 必填，空提交时提示原因）。
 
@@ -340,3 +340,13 @@ TL 日报（XT-305）落在 lib/workflow.ts 的 POST /api/reports/daily（仅 TL
 | POST tasks/ID/accept | 原终验参数可附 complete_requirement，值为执行需求版本。仅同版本单项可合并。提交记录与 requirement_acceptances 分别留痕，失败整体回滚 |
 
 回退与权限见 [ADR-008](adr/README.md#adr-008-需求整体验收与跨人依赖)。当前轻量接口缩减了响应字段，服务端仍有逐任务读取，不能据此推断大团队性能达标。
+
+## 中国工作日历
+
+全员按北京时间（UTC+8）排期。单项与批量派发在合并需求快照后，以今天起首个工作日为 T+0。手填、需求继承、批量预览和调期均避开休息日。未完成任务读取时从已保存截止日计算 spec.due，遇休息日顺延，spec.requestedDue 标出顺延前日期。日历同步不改任务版本。正式改期仍需 TL 直调或审批。终验冻结生效日期，已完成、撤回与归档任务不追溯重排。
+
+演示和生产启动器启动后立即及每 24 小时检查北京时间当年和次年的 [holiday-cn 年度数据](https://github.com/NateScarlet/holiday-cn)，只下载公开日期，不传团队数据。主源失败时尝试 jsDelivr。按年度校验日期、数量、关键节日和补班后事务更新 SQLite holiday_years，次年未发布或下载失败不覆盖缓存。优先使用缓存，其次使用内置表，均无数据时按双休。旧 local 维护模式不主动联网。内置表依据如下。
+
+- 中国大陆按国务院办公厅 [2026 年通知](https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm) 和 [2027 年通知](https://www.gov.cn/zhengce/content/202611/content_7085101.htm)。
+
+GET /api/tasks 和只读 GET /api/settings/calendar 返回 calendarFeed。页面加载后 15 秒、重新聚焦及可见状态每 5 分钟检查更新。日历或北京日期变化时回读任务与工作台。经典日程显示七天，时间轴折叠周末时保留补班列，工作台共用时间轴。今日统计使用生效日期，历史日报沿用持久化日期。

@@ -155,7 +155,7 @@ test("阻塞、临期、延期、未更新与待审计数正确，缺失进度�
   const c = post("aTl", ["tasks"], itemSpec({ assignee: "a-chen", title: "过期进度" })).id;
   const d = post("aTl", ["tasks"], itemSpec({ assignee: "a-chen", title: "无记录任务" })).id;
   // E：已延期未完成
-  const e = post("aTl", ["tasks"], itemSpec({ due: "2026-12-12", assignee: "a-chen", title: "延期任务" })).id;
+  const e = post("aTl", ["tasks"], itemSpec({ due: "2026-12-11", assignee: "a-chen", title: "延期任务" })).id;
   // F：提交待初审
   const f = post("aTl", ["tasks"], itemSpec({ assignee: "a-lin", title: "待初审" })).id;
   post("aLin", ["tasks", String(f), "claim"], { version: 0, note: "开始" });
@@ -203,10 +203,10 @@ test("阻塞、临期、延期、未更新与待审计数正确，缺失进度�
   assert.equal(rep.blocked[0].task, a);
   assert.equal(rep.blocked[0].blocked, "等待第三方接口");
   assert.equal(rep.blocked[0].assignee, "a-lin");
-  // 临期：due 等于报告日 due_in=0，次日 due_in=1；延期：E 差 2 天
+  // 临期：due 等于报告日 due_in=0，次日 due_in=1；延期：E 从周五到周一差 3 天
   assert.ok(rep.due_soon.some((x) => x.task === a && x.due_in === 0));
   assert.ok(rep.due_soon.some((x) => x.task === b && x.due_in === 1));
-  assert.ok(rep.overdue.some((x) => x.task === e && x.days_overdue === 2));
+  assert.ok(rep.overdue.some((x) => x.task === e && x.days_overdue === 3));
   // 未更新：过期进度标注已过期，无记录任务如实标注且不编造字段
   const staleById = Object.fromEntries(rep.stale.map((s) => [s.task, s]));
   assert.equal(staleById[c].progress_state, "已过期");

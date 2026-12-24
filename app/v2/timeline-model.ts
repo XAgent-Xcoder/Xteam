@@ -4,7 +4,8 @@
  * 日/周/月缩放保位、未排期分流、按成员/项目/需求分组、泳道不重叠排布、拖动改期预览与取消不变性）。
  */
 
-import { subtractBusinessDayIndex } from "../../lib/workday.ts";
+import type { CalendarFeed } from "../../lib/calendar.ts";
+import { isRestDay, subtractBusinessDayIndex } from "../../lib/workday.ts";
 
 export type TimelineZoom = "day" | "week" | "month";
 export type TimelineGroupBy = "member" | "project" | "requirement";
@@ -57,6 +58,7 @@ export interface TimelineTaskInput {
   due?: string | null;
   /** 预计投入天数（T+N）；仅在无显式 start 时辅助推算起始日并标记 inferredStart */
   days?: number | null;
+  calendar?: CalendarFeed;
   blockedReason?: string | null;
   pendingSchedule?: PendingScheduleInfo | null;
 }
@@ -479,6 +481,7 @@ export function buildTimelineDays(
   totalDays: number,
   todayDay: number,
   showWeekends = true,
+  workWeekends: Set<number> = new Set(),
 ): TimelineDayCell[] {
   const cells: TimelineDayCell[] = [];
   for (let i = 0; i < totalDays; i++) {
@@ -486,7 +489,7 @@ export function buildTimelineDays(
     const d = new Date(dayIndex * MS_PER_DAY);
     const weekday = d.getUTCDay();
     const isWeekend = weekday === 0 || weekday === 6;
-    if (!showWeekends && isWeekend) continue;
+    if (!showWeekends && isWeekend && !workWeekends.has(dayIndex)) continue;
     cells.push({
       dayIndex,
       iso: formatIsoDay(dayIndex),
@@ -573,8 +576,8 @@ export function partitionScheduledTasks(tasks: TimelineTaskInput[]): {
         Number.isFinite(task.days) &&
         task.days > 0
       ) {
-        // 按工作日倒推起点（跳过周六、周日）：T+1=前1个工作日，T+2=前2个工作日，T+3=前3个工作日
-        startDay = subtractBusinessDayIndex(dueDay, Math.round(task.days));
+        // 按工作日倒推起点（使用派发时的日历）：T+1=前1个工作日，T+2=前2个工作日，T+3=前3个工作日
+        startDay = subtractBusinessDayIndex(dueDay, Math.round(task.days), task.calendar);
         endDay = dueDay;
         inferredStart = true;
       } else {
@@ -592,18 +595,12 @@ export function partitionScheduledTasks(tasks: TimelineTaskInput[]): {
     let pendingEndDay: number | undefined;
     if (task.pendingSchedule) {
       const pDue = parseIsoDay(task.pendingSchedule.newDue) ?? endDay;
-      const pDays =
-        typeof task.pendingSchedule.newDays === "number" &&
-        task.pendingSchedule.newDays > 0
-          ? task.pendingSchedule.newDays
-          : endDay - startDay + 1;
+      const pDays = task.pendingSchedule.newDays ?? task.days ?? 0;
       pendingEndDay = pDue;
       pendingStartDay =
         explicitStartDay !== null && task.pendingSchedule.newDays == null
           ? Math.min(explicitStartDay, pDue)
-          : typeof task.pendingSchedule.newDays === "number"
-            ? subtractBusinessDayIndex(pDue, Math.round(task.pendingSchedule.newDays))
-            : pDue - Math.max(0, endDay - startDay);
+          : subtractBusinessDayIndex(pDue, Math.round(pDays), task.calendar);
     }
 
     scheduled.push({
@@ -627,6 +624,7 @@ export function countWeekendTasksInRange(
   spans: ResolvedTaskSpan[],
   rangeStartDay: number,
   rangeEndDay: number,
+  workWeekends: Set<number> = new Set(),
 ): number {
   let count = 0;
   for (const s of spans) {
@@ -635,7 +633,7 @@ export function countWeekendTasksInRange(
     if (e < b) continue;
     for (let d = b; d <= e; d++) {
       const wd = new Date(d * MS_PER_DAY).getUTCDay();
-      if (wd === 0 || wd === 6) {
+      if ((wd === 0 || wd === 6) && !workWeekends.has(d)) {
         count++;
         break;
       }
@@ -853,10 +851,28 @@ export function computeReschedulePreview(
   mode: RescheduleDragMode,
   actor: TimelineActor,
 ): ReschedulePreview {
-  const newStartDay =
-    mode === "resize-end" ? span.startDay : span.startDay + deltaDays;
-  const newEndDay =
+  let newEndDay =
     mode === "resize-start" ? span.endDay : span.endDay + deltaDays;
+  // 向左拖到休息日时取前一个工作日，避免键盘左移又弹回原日期。
+  if (mode !== "resize-start") {
+    while (isRestDay(newEndDay, span.task.calendar)) newEndDay += deltaDays < 0 ? -1 : 1;
+  }
+  let newStartDay =
+    mode === "resize-end" ? span.startDay : span.startDay + deltaDays;
+  if (mode === "move" && span.pointOnly) newStartDay = newEndDay;
+  // 移动时保留 T+N，缩放时按工作日重新计数。
+  let proposedDays = span.task.days ?? 0;
+  if (mode === "move" && span.inferredStart) {
+    newStartDay = subtractBusinessDayIndex(newEndDay, proposedDays, span.task.calendar);
+  } else if (mode !== "move" || span.task.days == null) {
+    proposedDays = 0;
+    for (let day = newStartDay; day < newEndDay; day++) {
+      if (!isRestDay(day, span.task.calendar)) proposedDays++;
+    }
+    if (span.inferredStart && newStartDay <= newEndDay) {
+      newStartDay = subtractBusinessDayIndex(newEndDay, proposedDays, span.task.calendar);
+    }
+  }
 
   const proposedStart = formatIsoDay(newStartDay);
   const proposedDue = formatIsoDay(newEndDay);
@@ -894,7 +910,7 @@ export function computeReschedulePreview(
     originalDue: span.endIso,
     proposedStart,
     proposedDue,
-    proposedDays: Math.max(1, newEndDay - newStartDay + 1),
+    proposedDays,
     valid: check.valid && permission !== "readonly",
     conflictError: check.error,
     permission,

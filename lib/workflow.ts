@@ -9,6 +9,7 @@ import { authenticate } from "./auth.ts";
 import { generateDraft } from "./generate.ts";
 import { planBreakdown } from "./plan.ts";
 import { reviewSuggestion } from "./review.ts";
+import type { CalendarFeed } from "./calendar.ts";
 import { addBusinessDays, chinaTodayIso } from "./workday.ts";
 import {
   activeChannels,
@@ -254,13 +255,9 @@ const progressAction = action
   })
   .strict();
 type ProgressInput = z.infer<typeof progressAction>;
-// 未更新判定窗口：最近一条进度早于该天数即视为未更新（单机演示按本地时区日期
-// 计算，组织时区与天数可配置留作扩展点，XT-305 日报将按组织时区汇总）
+// 进度与排期统一使用北京时间自然日。
 const progressStaleDays = 3;
-const localDay = (d: Date) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-    d.getDate(),
-  ).padStart(2, "0")}`;
+const localDay = (d: Date) => chinaTodayIso(d.getTime());
 // TL 日报（XT-305）：events.at 与 CURRENT_TIMESTAMP 均为 UTC，日报按组织时区
 // 的自然日切分——报告日 D 的本地 00:00–24:00 先换算回 UTC 区间再过滤，
 // 跨午夜事件归属由时区偏移决定（临界时刻属于哪一天以本地日历日为准）。
@@ -306,6 +303,26 @@ export function dispatch(
   const db = store();
   try {
     db.exec(method === "POST" ? "BEGIN IMMEDIATE" : "BEGIN");
+    let feed: CalendarFeed | undefined;
+    const calendarFeed = (): CalendarFeed => feed ??= Object.fromEntries(
+      db.prepare("SELECT year,rules FROM holiday_years WHERE code='CN' ORDER BY year").all()
+        .map(row => [String(row.year), JSON.parse(String(row.rules))]),
+    );
+    if (path[0] === "settings" && path[1] === "calendar" && path.length === 2) {
+      check(method === "GET", 404, "接口不存在");
+      return { calendarFeed: calendarFeed() };
+    }
+    const workDue = (date: string) => addBusinessDays(date, 0, calendarFeed());
+    // 新公告生效时，未结任务从库内约定日顺延；终验冻结生效日。
+    function currentSpec(row: Task) {
+      const spec = JSON.parse(row.spec);
+      if (row.status >= 3 || row.archived_at) return spec;
+      const due = workDue(spec.due);
+      return {
+        ...spec, calendar: "CN", due,
+        ...(due !== spec.due ? { requestedDue: spec.requestedDue ?? spec.due } : {}),
+      };
+    }
     const get = (id: number) =>
       db.prepare("SELECT * FROM tasks WHERE id=?").get(id) as Task | undefined;
     const projectsOf = () =>
@@ -356,8 +373,7 @@ export function dispatch(
           : me.roles.includes("review") && row.status === 2));
     // 结构化进度（XT-204）：完整历史 + 最新一条 + 未更新判定。
     // 「未更新」=无任何进度记录，或最近一条早于 progressStaleDays 天前；
-    // created 存 UTC（SQLite CURRENT_TIMESTAMP），按本地时区日期比较，
-    // 组织时区配置留作扩展点
+    // created 存 UTC（SQLite CURRENT_TIMESTAMP），按北京时间日期比较。
     // XT-402（S06/A05）：区分「本次上报是否提及阻塞」与「任务当前开放阻塞」。
     // - blocked 非空字符串：开启或更新开放阻塞（blocked_mode='set'）；
     // - blocked_mode='clear'（显式传 unblock=true 或 blocked=null/""）：解除开放阻塞；
@@ -405,11 +421,7 @@ export function dispatch(
     };
     const view = (row: Task) => {
       const progress = progressView(row.id);
-      const specSnapshot = JSON.parse(row.spec) as {
-        assignee?: string;
-        requirement?: number;
-        requirementVersion?: number;
-      };
+      const specSnapshot = currentSpec(row);
       const submissions = db
         .prepare(
           "SELECT id,round,actor,revision,tests,evidence,status,reviewer,reviewed_at,acceptor,accepted_at,created FROM submissions WHERE task=? ORDER BY round,id",
@@ -423,6 +435,7 @@ export function dispatch(
           .all(row.id) as ScheduleRequest[]
       ).map((r) => ({
         ...r,
+        ...(r.status === "pending" && r.new_due ? { new_due: workDue(r.new_due) } : {}),
         before: JSON.parse(r.before),
         after: r.after ? JSON.parse(r.after) : null,
       }));
@@ -609,7 +622,7 @@ export function dispatch(
         archived: isArchived,
         archived_at: row.archived_at ?? null,
         archive_reason: row.archive_reason ?? null,
-        spec: JSON.parse(row.spec),
+        spec: specSnapshot,
         stage: isArchived ? "已归档" : stages[row.status],
         progress_reports: progress.reports,
         latest_progress: progress.latest,
@@ -1061,7 +1074,7 @@ export function dispatch(
           status: "ambiguous",
           query: q,
           candidates: matched.map((r) => {
-            const s = JSON.parse(r.spec) as {
+            const s = currentSpec(r) as {
               title?: string;
               project?: string;
               assignee?: string;
@@ -1198,6 +1211,7 @@ export function dispatch(
         },
         projects: projectsOf(),
         users: me.users,
+        calendarFeed: calendarFeed(),
         tasks: rows
           .filter((r) => r.status !== WITHDRAWN && !r.archived_at && visible(r))
           .map(view),
@@ -1550,9 +1564,9 @@ export function dispatch(
           "项目默认负责人已离职或已无开发权限，请重新选择负责人",
         );
       const computedDue =
-        raw.due ??
+        raw.due ? workDue(raw.due) :
         (typeof raw.days === "number"
-          ? addBusinessDays(chinaTodayIso(), raw.days)
+          ? addBusinessDays(chinaTodayIso(), raw.days, calendarFeed())
           : undefined);
       const data = create.parse({
         ...raw,
@@ -1564,6 +1578,8 @@ export function dispatch(
       // 之后变更项目默认负责人、改名或编辑需求生成新版本，都不重写历史任务
       const spec = {
         ...data,
+        calendar: "CN",
+        ...(raw.due && raw.due !== data.due ? { requestedDue: raw.due } : {}),
         projectId: project.id,
         ...(requirement
           ? { requirement: requirement.id, requirementVersion: requirement.version }
@@ -2465,7 +2481,7 @@ export function dispatch(
           );
           merged.assignee = assignee;
           if (merged.due === undefined && typeof merged.days === "number") {
-            merged.due = addBusinessDays(chinaTodayIso(), merged.days);
+            merged.due = addBusinessDays(chinaTodayIso(), merged.days, calendarFeed());
           }
           check(create.safeParse(merged).success, 400, "缺少必填字段或字段格式有误");
           if (requirement && (merged.goal !== base.goal || merged.acceptance !== base.acceptance)) {
@@ -2522,7 +2538,9 @@ export function dispatch(
               .get(requirement.id,requirement.version,String(merged.deliverable??merged.title).trim());
             check(!existing,409,"该交付项已派发，请重新核对");
           }
-          return {...merged, requirement, current, project_id:project.id, project_name:project.name,
+          const due = workDue(String(merged.due));
+          return {...merged, due, ...(due !== merged.due ? { requestedDue: merged.due } : {}),
+            calendar: "CN", requirement, current, project_id:project.id, project_name:project.name,
             default_owner:project.owner, info_version:project.info_version};
         });
         const preview = createHash("sha256").update(JSON.stringify(canonical({
@@ -2794,8 +2812,9 @@ export function dispatch(
         }
       };
       const open = existed.filter((t) => statusAt(t) < 3);
+      const isToday = date === zonedDay(Date.now(), tz);
       const specs = new Map(
-        existed.map((t) => [t.id, JSON.parse(t.spec) as Record<string, unknown>]),
+        existed.map((t) => [t.id, (isToday ? currentSpec(t) : JSON.parse(t.spec)) as Record<string, unknown>]),
       );
       const brief = (t: Task) => ({
         task: t.id,
@@ -3392,7 +3411,7 @@ export function dispatch(
     // 携带旧版本号的审批请求按数据库最新状态返回 409
     if (path[2] === "schedule") {
       check(method === "POST", 404, "操作不存在");
-      const spec = JSON.parse(row.spec);
+      const spec = currentSpec(row);
       const direct = path.length === 4 && path[3] === "direct";
       if (path.length === 3 || direct) {
         const input = scheduleApply.parse(body);
@@ -3426,8 +3445,10 @@ export function dispatch(
           "已有待审批的工期申请，请等待审批或先撤回",
         );
         const before = { days: spec.days, due: spec.due };
+        const due = input.due && workDue(input.due);
         if (direct) {
-          const after = { days: input.days ?? spec.days, due: input.due ?? spec.due };
+          const after = { days: input.days ?? spec.days, due: due ?? spec.due };
+          if (input.due) spec.requestedDue = due !== input.due ? input.due : undefined;
           db.prepare("UPDATE tasks SET spec=?, version=version+1 WHERE id=?")
             .run(JSON.stringify({...spec,...after}), id);
           event(id, "schedule", { direct:true, reason:input.reason, before, after, reviewer:me.id });
@@ -3452,7 +3473,7 @@ export function dispatch(
           request: reqId,
           reason: input.reason,
           ...(input.days !== undefined ? { days: input.days } : {}),
-          ...(input.due !== undefined ? { due: input.due } : {}),
+          ...(due ? { due, requestedDue: input.due } : {}),
           before,
         });
         return view(get(id)!);
@@ -3525,8 +3546,9 @@ export function dispatch(
       // 前后值随审批记录与事件可追溯
       const after = {
         days: req.new_days ?? spec.days,
-        due: req.new_due ?? spec.due,
+        due: req.new_due ? workDue(req.new_due) : spec.due,
       };
+      if (req.new_due) spec.requestedDue = after.due !== req.new_due ? req.new_due : undefined;
       db.prepare("UPDATE tasks SET spec=?, version=version+1 WHERE id=?").run(
         JSON.stringify({ ...spec, ...after }),
         id,
@@ -3948,6 +3970,9 @@ export function dispatch(
     if (kind === "pass" || kind === "fail")
       check(!row.approved, 409, "本轮已审核");
     const back = from === 2 && to === 1;
+    // 终验时冻结本次实际日期，后续日历更新不能改变历史。
+    if (kind === "accept")
+      db.prepare("UPDATE tasks SET spec=? WHERE id=?").run(JSON.stringify(currentSpec(row)), id);
     db.prepare(
       "UPDATE tasks SET status=?, version=version+1, returns=returns+?, approved=? WHERE id=?",
     ).run(to, Number(back), Number(kind === "pass" || kind === "accept"), id);

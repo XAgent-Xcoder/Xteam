@@ -537,7 +537,7 @@ code {
 .calrow {
   position: relative;
   display: grid;
-  grid-template-columns: var(--left) repeat(5, minmax(0, 1fr));
+  grid-template-columns: var(--left) repeat(7, minmax(0, 1fr));
   grid-template-rows: repeat(var(--lanes, 1), var(--rh));
   border-top: 1px solid #e9ebef;
 }
@@ -1851,9 +1851,7 @@ body:has(dialog[open]) {
   .foot .footnote {
     display: none;
   }
-  .calrow {
-    grid-template-columns: var(--left) repeat(3, minmax(0, 1fr));
-  }
+
   .who {
     padding-inline: 11px;
   }
@@ -2127,3 +2125,40 @@ body:has(dialog[open]) {
   gap: 8px;
   margin: 8px 0;
 }
+
+@media (min-width: 731px) {
+  .calendar { overflow-x: auto; }
+  .calendar .calrow { min-width: calc(var(--left) + 7 * 116px); }
+  .calendar .who, .calendar .first { position: sticky; left: 0; z-index: 3; background: white; }
+}
+.calendar-overlay {
+  position: absolute;
+  inset-block: 0;
+  pointer-events: none;
+}
+.stripe[data-day], .xt2-timeline-bg-cell[data-day] {
+  position: relative;
+  background-color: #f4f5f8;
+}
+[data-day="休"], [data-day="周末"] {
+  background-image: repeating-linear-gradient(135deg, transparent 0 5px, #42537816 5px 7px);
+}
+.stripe[data-day="班"], .xt2-timeline-bg-cell[data-day="班"] {
+  background-color: #e6f7ef;
+}
+[data-day="班"]::after, [data-day="休"]::after {
+  content: attr(data-day);
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  font: 600 11px/14px system-ui;
+  color: #63708b;
+}
+[data-day="班"]::after { color: #167052; }
+.calendar-overlay[data-day="休"]::after { content: none; }
+.calendar-overlay[data-day="班"] { box-shadow: inset 0 -3px #38a47f; }
+
+.task .by { white-space: nowrap; }
+.task.single .by .brandtext, .task.single .by .pip,
+.agenda .task .by .brandtext, .agenda .task .by .pip { display: none; }
+.task.single .by { gap: 4px; }

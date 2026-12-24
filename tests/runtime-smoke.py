@@ -133,7 +133,7 @@ with tempfile.TemporaryDirectory() as tmp:
     base = 'http://127.0.0.1:' + port
     owner = 'owner@example.invalid'
     storage = Path(tmp) / 'live'
-    env = dict(PATH=os.environ['PATH'], HOME=tmp, PORT=port, NEXT_TELEMETRY_DISABLED='1',
+    env = dict(PATH=os.environ['PATH'], HOME=tmp, PORT=port, NEXT_TELEMETRY_DISABLED='1', XTEAM_CALENDAR_SYNC='0',
                SUPABASE_URL='https://test.example.invalid',
                SUPABASE_ANON_KEY='sb_publishable_' + secrets.token_hex(16),
                SUPABASE_JWT_SECRET=secrets.token_hex(32), XTEAM_OWNER_EMAIL=owner,

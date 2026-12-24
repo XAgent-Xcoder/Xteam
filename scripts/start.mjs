@@ -20,6 +20,7 @@ import {
   validateProduction,
   validateStorage,
 } from "../lib/runtime.ts";
+import { syncCalendars } from "../lib/calendar-sync.ts";
 import { store } from "../lib/store.ts";
 
 const [mode, command] = process.argv.slice(2);
@@ -249,6 +250,19 @@ try {
   process.exit(1);
 }
 if (command === "adopt") process.exit(0);
+// 使用独立的启动器计时，避免 Next 多 worker 重复下载。离线不阻塞启动。
+if (process.env.XTEAM_CALENDAR_SYNC !== "0" && mode !== "local") {
+  async function updateCalendars() {
+    try {
+      const {failed} = await syncCalendars();
+      if (failed.length) console.warn("[Xteam] 日历未更新，沿用缓存或内置规则", failed.join(", "));
+    } catch {
+      console.warn("[Xteam] 日历同步失败，保留原规则");
+    }
+  }
+  void updateCalendars();
+  setInterval(updateCalendars, 24 * 3600_000).unref();
+}
 const host = "127.0.0.1";
 console.log("[Xteam]", mode, "http://" + host + ":" + port);
 const next = fileURLToPath(

@@ -1,8 +1,10 @@
+import { calendarRestDay, type CalendarFeed } from "./calendar.ts";
+
 /**
- * 工作日（跳过周六、周日休息日）日期计算工具。
+ * 工作日（按中国大陆日历跳过休息日）日期计算工具。
  * 前后端共用，零外部依赖，所有日期按 YYYY-MM-DD 的 UTC 整日运算，避免本地时区偏移。
  *
- * 口径约定：
+ * 无节假日和补班时的示例：
  * - T+0 = 1 个工作日（当天开始当天验收；若当天是周末则顺延至下周一）
  * - T+1 = 2 个工作日（当天 + 1 个工作日，如周五 T+1 -> 下周一）
  * - T+2 = 3 个工作日（如周五 T+2 -> 下周二）
@@ -63,53 +65,63 @@ export function chinaTodayIso(nowMs: number = Date.now()): string {
   return `${y}-${mo}-${d}`;
 }
 
-/**
- * 从基准整日序号偏移 offset 个工作日（支持正数、0、负数），跳过周六与周日：
- * - offset >= 0：若 base 是周末先顺延至下周一，再向前走 offset 个工作日。
- * - offset < 0：若 base 是周末先回退至上周五，再向后走 |offset| 个工作日。
- */
+export function isRestDay(index: number, calendar?: CalendarFeed) {
+  const weekend = isWeekendDayIndex(index);
+  return calendarRestDay(formatIsoDate(index), weekend, calendar);
+}
+
+/** 先沿偏移方向找到工作日，再移动指定工作日数。 */
 export function shiftBusinessDayIndex(
   baseDayIndex: number,
   offset: number,
+  calendar?: CalendarFeed,
 ): number {
   const n = Math.trunc(Number.isFinite(offset) ? offset : 0);
   let cur = baseDayIndex;
   if (n >= 0) {
-    while (isWeekendDayIndex(cur)) cur += 1;
+    while (isRestDay(cur, calendar)) cur += 1;
     let remaining = n;
     while (remaining > 0) {
       cur += 1;
-      if (!isWeekendDayIndex(cur)) remaining -= 1;
+      if (!isRestDay(cur, calendar)) remaining -= 1;
     }
     return cur;
   }
-  while (isWeekendDayIndex(cur)) cur -= 1;
+  while (isRestDay(cur, calendar)) cur -= 1;
   let remaining = -n;
   while (remaining > 0) {
     cur -= 1;
-    if (!isWeekendDayIndex(cur)) remaining -= 1;
+    if (!isRestDay(cur, calendar)) remaining -= 1;
   }
   return cur;
 }
 
 /**
- * 从基准日期 baseIso 起加 N 个工作日（T+N），跳过周六、周日休息日。
+ * 从基准日期 baseIso 起加 N 个工作日（T+N），按中国大陆日历跳过休息日。
  * 例：周五 T+0=周五，T+1=周一，T+2=周二，T+3=周三。
  */
-export function addBusinessDays(baseIso: string, days: number): string {
+export function addBusinessDays(
+  baseIso: string,
+  days: number,
+  calendar?: CalendarFeed,
+): string {
   const start = parseIsoDate(baseIso);
   if (start === null) return baseIso;
   const n = Math.max(0, Math.floor(Number.isFinite(days) ? days : 0));
-  return formatIsoDate(shiftBusinessDayIndex(start, n));
+  return formatIsoDate(shiftBusinessDayIndex(start, n, calendar));
 }
 
 /**
- * 从基准日期 baseIso 起按工作日偏移（支持正负偏移），跳过周六、周日。
+ * 从基准日期 baseIso 起按工作日偏移（支持正负偏移），按中国大陆日历计算。
  */
-export function shiftBusinessDays(baseIso: string, offset: number): string {
+export function shiftBusinessDays(
+  baseIso: string,
+  offset: number,
+  calendar?: CalendarFeed,
+): string {
   const start = parseIsoDate(baseIso);
   if (start === null) return baseIso;
-  return formatIsoDate(shiftBusinessDayIndex(start, offset));
+  return formatIsoDate(shiftBusinessDayIndex(start, offset, calendar));
 }
 
 /**
@@ -119,6 +131,7 @@ export function shiftBusinessDays(baseIso: string, offset: number): string {
 export function subtractBusinessDayIndex(
   dueDayIndex: number,
   days: number,
+  calendar?: CalendarFeed,
 ): number {
   const n = Math.max(0, Math.floor(Number.isFinite(days) ? days : 0));
   if (n === 0) return dueDayIndex;
@@ -126,7 +139,7 @@ export function subtractBusinessDayIndex(
   let remaining = n;
   while (remaining > 0) {
     cur -= 1;
-    if (!isWeekendDayIndex(cur)) remaining -= 1;
+    if (!isRestDay(cur, calendar)) remaining -= 1;
   }
   return cur;
 }

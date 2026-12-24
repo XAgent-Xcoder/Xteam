@@ -1,7 +1,9 @@
 "use client";
 import { ResponsiveShell, TimelineView, WorkbenchView, type WorkbenchData, type WorkbenchMetricFilter } from "./v2";
 import { generateProjectColorToken } from "./v2/timeline-model";
-import { addBusinessDays, subtractBusinessDayIndex } from "../lib/workday";
+import type { CalendarFeed } from "../lib/calendar";
+import { CalendarCells, dayMarker } from "./CalendarCells";
+import { chinaTodayIso, addBusinessDays, isRestDay, subtractBusinessDayIndex } from "../lib/workday";
 import {
   useEffect,
   useRef,
@@ -15,6 +17,7 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 type User = { name: string; id: string; role: string; roles: string[] };
 type Me = User & { org: string; orgName: string };
 type Spec = {
+  requestedDue?: string;
   title: string;
   project: string;
   goal: string;
@@ -177,6 +180,8 @@ type Attachment = { id: string; name: string; size: number; author: string; crea
       difficulty: string;
       days: string;
       due: string;
+      manualDue?: boolean;
+      inheritedDue?: boolean;
       goal: string;
       acceptance: string;
     };
@@ -279,6 +284,7 @@ type ProjectRow = {
   info_at?: string | null;
 };
 type Board = {
+  calendarFeed?: CalendarFeed;
   me: Me;
   users: User[];
   projects: ProjectRow[];
@@ -621,8 +627,6 @@ const AgentTag = () => (
 
 /* ---------- 日期（今天与本周按真实当前日期计算） ---------- */
 const pad = (n: number) => String(n).padStart(2, "0");
-const isoDay = (d: Date) =>
-  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const dayNum = (s: string) =>
   Math.round(Date.parse(s + "T00:00:00Z") / 86400000);
 const dateOf = (n: number) => new Date(n * 86400000);
@@ -639,14 +643,13 @@ const mondayOf = (today: number) =>
   today - ((dateOf(today).getUTCDay() + 6) % 7);
 const validDue = (s?: string) => /^\d{4}-\d{2}-\d{2}$/.test(s ?? "");
 const endOf = (t: TaskView) => dayNum(t.spec.due);
-const startOf = (t: TaskView) =>
-  subtractBusinessDayIndex(endOf(t), t.spec.days ?? 0);
 function fmtTime(s?: string | null) {
   if (!s) return "";
   const d = new Date(s.includes("T") ? s : s.replace(" ", "T") + "Z");
   if (isNaN(+d)) return s;
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(
-    d.getMinutes(),
+  d.setTime(d.getTime() + 8 * 3600_000);
+  return `${d.getUTCMonth() + 1}月${d.getUTCDate()}日 ${pad(d.getUTCHours())}:${pad(
+    d.getUTCMinutes(),
   )}`;
 }
 const isReturned = (t: TaskView) =>
@@ -1046,6 +1049,30 @@ export default function Page() {
     ? board.tasks.filter((t) => !devScoped || t.spec.assignee === board.me.id)
     : [];
   const projects = board?.projects ?? [];
+  const calendar = board?.calendarFeed;
+  const startOf = (t: TaskView) =>
+    subtractBusinessDayIndex(endOf(t), t.spec.days ?? 0, calendar);
+  const suggestedDue = (days: number) => addBusinessDays(chinaTodayIso(), days, calendar);
+  // 自动建议留给服务端在派发时推算，避免草稿保存时提前锁死截止日。
+  function explicitDue(form: HTMLFormElement) {
+    const due = form.elements.namedItem("due") as HTMLInputElement;
+    return due.dataset.manual === "true" || due.dataset.inherited === "true";
+  }
+  function refreshDue(control: HTMLSelectElement) {
+    const due = control.form?.elements.namedItem("due") as HTMLInputElement | null;
+    if (!due) return;
+    due.value = suggestedDue(Number(control.value));
+    due.dataset.manual = "false";
+    showDueHint(due);
+  }
+  function showDueHint(input: HTMLInputElement) {
+    if (input.nextElementSibling) input.nextElementSibling.textContent = dueHint(input.value);
+  }
+  function dueHint(date?: string) {
+    if (!date) return "";
+    const actual = addBusinessDays(date, 0, calendar);
+    return actual !== date ? `休息日，截止顺延至 ${actual}` : "";
+  }
   const projectIndex = (t: TaskView) => {
     let i = projects.findIndex((p) => p.id === t.spec.projectId);
     if (i < 0) i = projects.findIndex((p) => p.name === t.spec.project);
@@ -1080,11 +1107,12 @@ export default function Page() {
     return a;
   })();
 
-  const todayN = dayNum(isoDay(new Date()));
+  const today = chinaTodayIso();
+  const todayN = dayNum(today);
   const late = (t: TaskView) => t.status !== 3 && endOf(t) < todayN;
   const reviews = visible.filter((t) => t.status === 2).length;
   const mobile = width > 0 && width <= 730;
-  const cols = width > 730 && width <= 900 ? 3 : 5;
+  const cols = 7;
   const selectedId =
     dialog &&
     (dialog.kind === "detail" ||
@@ -1106,6 +1134,7 @@ export default function Page() {
     const a = t.schedule_requests.find((r) => r.status === "pending");
     return {
       ...t.spec,
+      calendar,
       id: t.id,
       version: t.version,
       status: t.status,
@@ -1208,6 +1237,40 @@ export default function Page() {
       );
     return result;
   }
+  // 日历或北京时间日期变化时局部刷新，避免打断正在填写的表单。
+  useEffect(() => {
+    if (!board) return;
+    const current = board;
+    let active = true;
+    async function sync() {
+      if (document.hidden) return;
+      try {
+        const state = await request("/api/settings/calendar") as Pick<Board, "calendarFeed">;
+        if (!active || (chinaTodayIso() === today &&
+          JSON.stringify(current.calendarFeed) === JSON.stringify(state.calendarFeed))) return;
+        // 日历变化可能同时改变验收截止和临期统计，回读服务端的生效日期。
+        const [next, workbench] = await Promise.all([
+          request("/api/tasks") as Promise<Board>,
+          request("/api/workbench") as Promise<WorkbenchData>,
+        ]);
+        if (active && next.me.id === current.me.id && next.me.org === current.me.org &&
+          workbench.me.id === next.me.id && workbench.me.org === next.me.org) {
+          setBoard(next);
+          setBench(workbench);
+        }
+      } catch { /* 离线保留上一次回读结果 */ }
+    }
+    const initial = window.setTimeout(sync, 15000);
+    const timer = window.setInterval(sync, 300000);
+    window.addEventListener("focus", sync);
+    return () => {
+      active = false;
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+      window.removeEventListener("focus", sync);
+    };
+  }, [board?.me, key]);
+
   async function refresh(override?: string) {
     const next = (await request("/api/tasks", undefined, override)) as Board;
     // 组织变化（换账号或被调整组织）时重置选择与过滤，不残留上一组织的数据
@@ -1537,6 +1600,7 @@ export default function Page() {
           setFormError(message(er));
         },
       );
+    const due = explicitDue(form) ? fields.due : undefined;
     if (save) {
       // 草稿：goal 与 project 必填，其余字段可选；只提交已填写字段。
       // 项目归属在创建时落定（命中已有项目即归属，未命中服务端新建同名项目）
@@ -1561,6 +1625,7 @@ export default function Page() {
         "due",
       ] as const)
         if (fields[k]) draft[k] = fields[k];
+      if (!due) delete draft.due;
       if (f.days !== "" && !isNaN(fields.days)) draft.days = fields.days;
       void run("/api/drafts", draft, "已保存私有草稿", 1);
     } else if (d) {
@@ -1571,7 +1636,7 @@ export default function Page() {
       const scope = `draft-assign-${d.id}`;
       void run(
         `/api/drafts/${d.id}/assign`,
-        { ...fields, request_key: opKey(scope) },
+        { ...fields, due, request_key: opKey(scope) },
         `已派发给 ${nameOf(fields.assignee)} · 草稿 #${d.id}`,
         2,
         scope,
@@ -1585,7 +1650,7 @@ export default function Page() {
       const scope = "create-task";
       void run(
         "/api/tasks",
-        { ...fields, request_key: opKey(scope) },
+        { ...fields, due, request_key: opKey(scope) },
         `已派发给 ${nameOf(fields.assignee)}`,
         2,
         scope,
@@ -1608,7 +1673,7 @@ export default function Page() {
     if (f.difficulty) payload.difficulty = f.difficulty;
     if (f.days !== undefined && f.days !== "" && !isNaN(Number(f.days)))
       payload.days = Number(f.days);
-    if (f.due) payload.due = f.due;
+    if (f.due && explicitDue(form)) payload.due = f.due;
     if (!Object.keys(payload).length) {
       setFormError("请至少修改一项内容");
       return;
@@ -2003,8 +2068,6 @@ export default function Page() {
       async () => {
         const payload: Record<string, unknown> = {};
         if (f.date) payload.date = f.date;
-        const tz = Number(f.tz_offset);
-        if (f.tz_offset !== "" && !isNaN(tz)) payload.tz_offset = tz;
         if (f.send === "on") {
           payload.send = true;
           if (f.recipient) payload.recipient = f.recipient;
@@ -2098,6 +2161,7 @@ export default function Page() {
       "due",
     ] as const)
       if (f[k] !== undefined && f[k].trim() !== "") payload[k] = f[k].trim();
+    if (!explicitDue(e.currentTarget)) delete payload.due;
     if (f.days !== undefined && f.days !== "") payload.days = Number(f.days);
     if (f.project) payload.project = f.project;
     if (f.assignee) payload.assignee = f.assignee;
@@ -2845,17 +2909,30 @@ export default function Page() {
   }
   function ScheduleView() {
     const start = mondayOf(todayN) + weekOffset,
-      // 五天视图按整周切换，保持周一到周五对齐；三天视图按三天切换
-      step = cols === 3 ? 3 : 7,
+      step = cols,
       days = Array.from({ length: cols }, (_, i) => start + i),
       last = start + cols - 1,
       g = !!group && !mobile;
+    // 跨周条只画到本周最后一个工作日，避免把验收徽标放在周末或假日上。
+    function spanInWeek(t: TaskView) {
+      let b = Math.max(startOf(t), start);
+      let e = Math.min(endOf(t), last);
+      if (t.status < 3) {
+        while (b <= e && isRestDay(b, calendar)) b++;
+        while (e >= b && isRestDay(e, calendar)) e--;
+      }
+      return { b, e };
+    }
     const scope = rows
-      .filter((t) => validDue(t.spec.due) && endOf(t) >= start && startOf(t) <= last)
+      .filter(t => {
+        if (!validDue(t.spec.due) || endOf(t) < start || startOf(t) > last) return false;
+        const { b, e } = spanInWeek(t);
+        return b <= e;
+      })
       .sort((a, b) => startOf(a) - startOf(b));
     const members = users.filter(
       (u) =>
-        u.roles.includes("dev") &&
+        (u.roles.includes("dev") || scope.some(t => t.spec.assignee === u.id)) &&
         (!devScoped || u.id === board?.me.id) &&
         (project < 0 || scope.some((t) => t.spec.assignee === u.id)),
     );
@@ -2892,6 +2969,8 @@ export default function Page() {
         <div
           key={d}
           className={(head ? "day" : "stripe") + (d === todayN ? " today" : "")}
+          data-day={head ? undefined : dayMarker(d, calendar)}
+          title={head ? undefined : dayMarker(d, calendar)}
           style={{ gridColumn: i + 2 }}
         >
           {head && (
@@ -2906,8 +2985,7 @@ export default function Page() {
     const withLanes = (list: TaskView[]): Lane[] => {
       const lanes: number[] = [];
       return list.map((t) => {
-        const b = Math.max(startOf(t), start),
-          e = Math.min(endOf(t), last);
+        const { b, e } = spanInWeek(t);
         let l = lanes.findIndex((x) => x < b);
         if (l < 0) l = lanes.length;
         lanes[l] = e;
@@ -2916,8 +2994,7 @@ export default function Page() {
     };
     const bars = (list: Lane[]) =>
       list.map((t) => {
-        const b = Math.max(startOf(t), start),
-          e = Math.min(endOf(t), last),
+        const { b, e } = spanInWeek(t),
           n = e - b + 1,
           blocked = isBlocked(t),
           ready = t.status === 2 && !!t.approved,
@@ -2964,19 +3041,23 @@ export default function Page() {
               "--bg": pToken.bg,
               "--fg": pToken.fg,
             } as CSSProperties}
-            title={`${t.spec.title} · ${t.spec.due}`}
-            aria-label={`${t.spec.title}，${label}，${t.spec.due} 起共 ${n} 天`}
+            title={`${t.spec.title} · T+${t.spec.days} · 北京时间 · 截止 ${t.spec.due}`}
+            aria-label={`${t.spec.title}，${label}，T+${t.spec.days}，截止 ${t.spec.due}`}
             onClick={() => detail(t.id)}
           >
+            {!mobile && <CalendarCells days={days.slice(b-start,e-start+1)} calendar={calendar} />}
             <b>{t.spec.title}</b>
             <span className="by">
-              {mobile ? `${domOf(b)}${b === e ? "" : "–" + domOf(e)}日 · ` : ""}
-              {hint ? "" : <Icon name={icon} />}
-              {sub}
-              <span className="pip">·</span>
-              <span className="brandtext">
-                {g ? nameOf(t.spec.assignee) : projectName(t)}
-              </span>
+              <span>T+{t.spec.days}{mobile ? ` · ${fmtDue(t.spec.due)}截止` :
+                endOf(t) > last ? ` → ${monthOf(endOf(t))}/${domOf(endOf(t))}截止` : ""}</span>
+              {hint || mobile || n === 1 ? null : <Icon name={icon} />}
+              {(mobile || endOf(t) <= last || n > 2) && sub}
+              {(mobile || endOf(t) <= last || n > 2) && <>
+                <span className="pip">·</span>
+                <span className="brandtext">
+                  {g ? nameOf(t.spec.assignee) : projectName(t)}
+                </span>
+              </>}
             </span>
             {hint && (
               <span className="hint">
@@ -3122,7 +3203,7 @@ export default function Page() {
             <i className="dotdash" />
             待办
           </span>
-          <span className="footnote">空白表示暂无排期</span>
+          <span className="footnote">{mobile ? "按实际截止日显示" : "斜纹为休息日，班为周末补班"}</span>
         </div>
       </>
     );
@@ -3261,13 +3342,10 @@ export default function Page() {
                 ""
               }
               placeholder="选择已有项目或输入新项目名"
-              onChange={(e) =>
-                setOwner(
-                  projects.find((p) => p.name === e.target.value)?.owner ??
-                    devs[0]?.id ??
-                    "",
-                )
-              }
+              onChange={(e) => {
+                const next = projects.find(p => p.name === e.target.value)?.owner ?? devs[0]?.id ?? "";
+                setOwner(next);
+              }}
             />
             <datalist id="project-names">
               {projects.map((p) => (
@@ -3280,7 +3358,7 @@ export default function Page() {
             <select
               name="assignee"
               value={owner}
-              onChange={(e) => setOwner(e.target.value)}
+              onChange={(e) => { setOwner(e.target.value); }}
             >
               {devs.map((u) => (
                 <option key={u.id} value={u.id}>
@@ -3310,17 +3388,7 @@ export default function Page() {
             <select
               name="days"
               defaultValue={String(s.days ?? 1)}
-              onChange={(e) => {
-                const dueEl = e.currentTarget.form?.elements.namedItem(
-                  "due",
-                ) as HTMLInputElement | null;
-                if (dueEl) {
-                  dueEl.value = addBusinessDays(
-                    isoDay(new Date()),
-                    Number(e.target.value),
-                  );
-                }
-              }}
+              onChange={(e) => refreshDue(e.currentTarget)}
             >
               {["0", "1", "2", "3"].map((v) => (
                 <option key={v} value={v}>
@@ -3330,15 +3398,19 @@ export default function Page() {
             </select>
           </label>
           <label>
-            截止日期（跳过周末）
+            截止日期（中国工作日）
             <input
               type="date"
               name="due"
+              data-inherited={!!s.due}
+              data-manual={!!s.due}
+              onChange={e => { e.currentTarget.dataset.manual = String(!!e.target.value); showDueHint(e.currentTarget); }}
               required
               defaultValue={
-                s.due || addBusinessDays(isoDay(new Date()), s.days ?? 1)
+                s.due || suggestedDue(s.days ?? 1)
               }
             />
+            <small role="status">{dueHint(s.due)}</small>
           </label>
         </div>
       </>
@@ -3491,6 +3563,7 @@ export default function Page() {
           <span>
             <small>截止</small>
             {fmtDue(t.spec.due)}
+            {t.spec.requestedDue && <small>原定 {t.spec.requestedDue}，休息日顺延</small>}
           </span>
           <span>
             <small>打回</small>
@@ -3927,7 +4000,9 @@ export default function Page() {
         priority: s.priority ?? "P1",
         difficulty: s.difficulty ?? "中等",
         days: String(s.days ?? 1),
-        due: s.due || addBusinessDays(isoDay(new Date()), s.days ?? 1),
+        due: s.due || suggestedDue(s.days ?? 1),
+        manualDue: !!s.due,
+        inheritedDue: !!s.due,
         goal: s.goal ?? "",
         acceptance: s.acceptance ?? "",
       };
@@ -3936,7 +4011,15 @@ export default function Page() {
     const rows = batchRows;
     const setRows = setBatchRows;
     function patch(i: number, p: Partial<BatchRow>) {
-      setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...p } : r)));
+      setRows(rs => rs.map((r, j) => {
+        if (j !== i) return r;
+        const next = { ...r, ...p };
+        if ("due" in p) next.manualDue = !!p.due;
+        if ("days" in p) next.manualDue = false;
+        if (!next.manualDue && "days" in p)
+          next.due = suggestedDue(Number(next.days));
+        return next;
+      }));
     }
     // 手动修改需求编号后，按编号拉取当前版本快照并回填该行（找不到则只清编号提示）
     function loadRequirement(i: number, raw: string) {
@@ -3984,7 +4067,7 @@ export default function Page() {
           ...(r.priority ? { priority: r.priority } : {}),
           ...(r.difficulty ? { difficulty: r.difficulty } : {}),
           ...(r.days !== "" ? { days: Number(r.days) } : {}),
-          ...(r.due ? { due: r.due } : {}),
+          ...(r.due && (r.manualDue || r.inheritedDue) ? { due: r.due } : {}),
         });
       }
       if (!items.length) {
@@ -4107,13 +4190,7 @@ export default function Page() {
                   name={`b_days_${i}`}
                   value={r.days}
                   onChange={(e) =>
-                    patch(i, {
-                      days: e.target.value,
-                      due: addBusinessDays(
-                        isoDay(new Date()),
-                        Number(e.target.value),
-                      ),
-                    })
+                    patch(i, { days: e.target.value })
                   }
                 >
                   {[0, 1, 2, 3].map((v) => (
@@ -4124,13 +4201,14 @@ export default function Page() {
                 </select>
               </label>
               <label>
-                截止日期（跳过周末）
+                截止日期（中国工作日）
                 <input
                   type="date"
                   name={`b_due_${i}`}
                   value={r.due}
                   onChange={(e) => patch(i, { due: e.target.value })}
                 />
+                <small role="status">{dueHint(r.due)}</small>
               </label>
             </div>
             <label>
@@ -4453,7 +4531,7 @@ export default function Page() {
                   <b>{row.name}</b><small>{row.email}</small>
                 </span>
               </div>
-              <p>申请时间 · {new Date(row.created).toLocaleString()}</p>
+              <p>申请时间 · {fmtTime(row.created)}</p>
               <p>批准后将以开发者身份加入团队，并收到设置密码的邮件。</p>
               <label>拒绝原因（可选，仅拒绝时发送）
                 <textarea key={row.created} id="signup-note" maxLength={500} />
@@ -4548,7 +4626,7 @@ export default function Page() {
                         <span className="txt" style={{ overflowWrap: "anywhere" }}>
                           <b>{s.name}</b>
                           <small>
-                            {s.email} · {new Date(s.created).toLocaleString()}
+                            {s.email} · {fmtTime(s.created)}
                           </small>
                         </span>
                         <button
@@ -5168,7 +5246,8 @@ export default function Page() {
                       </label>
                       <label>
                         新截止日期
-                        <input type="date" name="due" defaultValue="" />
+                        <input type="date" name="due" defaultValue="" onChange={e => showDueHint(e.currentTarget)} />
+                        <small role="status" />
                       </label>
                     </div>
                     <small>新估时或新截止日期至少提供一项。</small>
@@ -5892,17 +5971,7 @@ export default function Page() {
                     <select
                       name="days"
                       defaultValue={String(spec.days ?? 1)}
-                      onChange={(e) => {
-                        const dueEl = e.currentTarget.form?.elements.namedItem(
-                          "due",
-                        ) as HTMLInputElement | null;
-                        if (dueEl) {
-                          dueEl.value = addBusinessDays(
-                            isoDay(new Date()),
-                            Number(e.target.value),
-                          );
-                        }
-                      }}
+                      onChange={(e) => refreshDue(e.currentTarget)}
                     >
                       {[0, 1, 2, 3].map((v) => (
                         <option key={v} value={v}>
@@ -5912,12 +5981,16 @@ export default function Page() {
                     </select>
                   </label>
                   <label>
-                    截止日期（跳过周末）
+                    截止日期（中国工作日）
                     <input
                       type="date"
                       name="due"
-                      defaultValue={spec.due ?? ""}
+                      data-inherited={!!spec.due}
+                      data-manual={!!spec.due}
+                      onChange={e => { e.currentTarget.dataset.manual = String(!!e.target.value); showDueHint(e.currentTarget); }}
+                      defaultValue={spec.due || suggestedDue(spec.days ?? 1)}
                     />
+                    <small role="status">{dueHint(spec.due)}</small>
                   </label>
                 </div>
                 {formError && (
@@ -6416,7 +6489,7 @@ export default function Page() {
                 {p.info_at && (
                   <small>
                     项目信息最后由 {p.info_by} 更新于{" "}
-                    {new Date(p.info_at).toLocaleString()}
+                    {fmtTime(p.info_at)}
                   </small>
                 )}
                 <small>
@@ -6651,17 +6724,8 @@ export default function Page() {
               <form id="rpform2" onSubmit={(e) => generateReport(e)}>
                 <div className="grid">
                   <label>
-                    报告日期（缺省为组织时区昨日）
+                    报告日期（默认北京时间昨日）
                     <input type="date" name="date" defaultValue="" />
-                  </label>
-                  <label>
-                    时区偏移（分钟，默认 UTC+8=480）
-                    <input
-                      type="number"
-                      name="tz_offset"
-                      defaultValue="480"
-                      step="30"
-                    />
                   </label>
                 </div>
                 <label className="checkline">
@@ -6884,7 +6948,7 @@ export default function Page() {
                               : expired
                                 ? "已过期"
                                 : "有效"}{" "}
-                            · 过期于 {new Date(t.expires * 1000).toLocaleDateString()}
+                            · 过期于 {new Date(t.expires * 1000).toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })}
                           </small>
                         </span>
                         {!t.revoked && !expired && (
@@ -6953,7 +7017,7 @@ export default function Page() {
                             <b>{m.subject}</b>
                             <small>
                               收件人 {m.recipient} · {m.status} ·{" "}
-                              {new Date(m.created).toLocaleString()}
+                              {fmtTime(m.created)}
                             </small>
                           </span>
                         </summary>
@@ -7430,8 +7494,10 @@ export default function Page() {
                 </div>
                 {page === 6 ? (
                   <TimelineView
+                    todayIso={today}
                     actor={board.me}
                     members={users}
+                    calendarFeed={calendar}
                     projects={projects}
                     requirements={requirementLinks.map((r) => ({
                       id: r.id,
