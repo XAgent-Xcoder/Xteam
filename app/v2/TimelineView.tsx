@@ -624,6 +624,11 @@ export function TimelineView({
                         >
                           {statusVis.icon} {statusVis.label}
                         </span>
+                        {statusVis.isOverdue && (
+                          <span className="xt2-task-pill is-pill-overdue">
+                            逾期
+                          </span>
+                        )}
                         <button
                           type="button"
                           className="xt2-btn"
@@ -931,6 +936,15 @@ export function TimelineView({
                                 {statusVis.label}
                               </span>
                             )}
+                            {density === "wide" && statusVis.isOverdue && (
+                              <span
+                                className="xt2-task-pill is-pill-overdue"
+                                style={{ marginLeft: 4 }}
+                                title="已逾期"
+                              >
+                                逾期
+                              </span>
+                            )}
                             {density !== "wide" && statusVis.riskDot && (
                               <span
                                 className={`xt2-task-risk-dot is-${statusVis.riskDot}`}
@@ -1022,7 +1036,7 @@ export function TimelineView({
               <span className="xt2-legend-tag is-done">✓ 已完成</span>
               <span className="xt2-legend-tag is-blocked">⚠ 阻塞</span>
               <span className="xt2-legend-tag is-pending">◷ 待改期</span>
-              <span className="xt2-legend-tag is-overdue">! 已逾期</span>
+              <span className="xt2-legend-tag is-overdue">! 逾期标记（叠加在当前状态上）</span>
               <span>拖动任务（或聚焦后按 ←/→）预览改期</span>
             </div>
 

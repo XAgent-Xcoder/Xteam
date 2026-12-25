@@ -153,8 +153,7 @@ export type TaskStatusVisualKind =
   | "in_review"
   | "done"
   | "blocked"
-  | "pending_schedule"
-  | "overdue";
+  | "pending_schedule";
 
 export type TaskBarDensity = "wide" | "medium" | "compact";
 
@@ -294,8 +293,9 @@ export function resolveTaskProjectColor(
 
 /**
  * 解析任务状态的视觉通道（全实线、无虚线、与项目冷色盘零重叠）：
- * - 正常流转四态：待办纯白底(○) → 开发中项目实底(●) → 验收中底部深炭灰细进度条(◐/◕) → 已完成灰底(✓)
- * - 风险异常三态：独占红(阻塞)/橙(逾期)/琥珀(待改期)，左侧始终保留项目色条
+ * - 标签/图标/药丸始终反映工作流状态：待办(○) → 开发中(●) → 待初审/待验收(◐/◕) → 已完成(✓)，以及阻塞(⚠)/待改期(◷)
+ * - 逾期不是状态而是风险属性：以 isOverdue、风险圆点与橙色状态图标叠加在当前状态上，不覆盖状态标签
+ * - 左侧始终保留项目色条
  */
 export function resolveTaskStatusVisual(
   task: TimelineTaskInput,
@@ -303,6 +303,8 @@ export function resolveTaskStatusVisual(
 ): TaskStatusVisual {
   const dueDay = parseIsoDay(task.due);
   const isOverdue = task.status < 3 && dueDay !== null && dueDay < todayDay;
+  const flowSurface = (statusSurface: string) =>
+    isOverdue ? "is-status-overdue" : statusSurface;
 
   if (task.status === 3) {
     return {
@@ -337,26 +339,15 @@ export function resolveTaskStatusVisual(
       isOverdue,
     };
   }
-  if (isOverdue) {
-    return {
-      kind: "overdue",
-      label: "已逾期",
-      icon: "!",
-      surfaceClass: "is-status-overdue",
-      pillClass: "is-pill-overdue",
-      riskDot: "overdue",
-      isOverdue: true,
-    };
-  }
   if (task.status === 2) {
     return {
       kind: "in_review",
       label: task.approved ? "待验收" : "待初审",
       icon: task.approved ? "◕" : "◐",
-      surfaceClass: "is-status-review",
+      surfaceClass: flowSurface("is-status-review"),
       pillClass: "is-pill-review",
-      riskDot: null,
-      isOverdue: false,
+      riskDot: isOverdue ? "overdue" : null,
+      isOverdue,
     };
   }
   if (task.status === 1) {
@@ -364,20 +355,20 @@ export function resolveTaskStatusVisual(
       kind: "in_progress",
       label: "开发中",
       icon: "●",
-      surfaceClass: "is-status-progress",
+      surfaceClass: flowSurface("is-status-progress"),
       pillClass: "is-pill-progress",
-      riskDot: null,
-      isOverdue: false,
+      riskDot: isOverdue ? "overdue" : null,
+      isOverdue,
     };
   }
   return {
     kind: "todo",
     label: "待办",
     icon: "○",
-    surfaceClass: "is-status-todo",
+    surfaceClass: flowSurface("is-status-todo"),
     pillClass: "is-pill-todo",
-    riskDot: null,
-    isOverdue: false,
+    riskDot: isOverdue ? "overdue" : null,
+    isOverdue,
   };
 }
 

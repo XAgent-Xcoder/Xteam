@@ -247,6 +247,7 @@ test("日程表双通道视觉编码：无上限动态项目配色避开红橙�
   const blockedV = resolveTaskStatusVisual({ ...tasks[1], blockedReason: "等待接口" }, todayDay);
   const pendingV = resolveTaskStatusVisual({ ...tasks[1], pendingSchedule: { newDue: "2026-12-25" } }, todayDay);
   const overdueV = resolveTaskStatusVisual({ ...tasks[1], due: "2026-12-18" }, todayDay);
+  const overdueAccV = resolveTaskStatusVisual({ ...tasks[3], due: "2026-12-18" }, todayDay);
 
   assert.equal(todoV.kind, "todo");
   assert.equal(progV.kind, "in_progress");
@@ -256,7 +257,18 @@ test("日程表双通道视觉编码：无上限动态项目配色避开红橙�
   assert.equal(doneV.kind, "done");
   assert.equal(blockedV.riskDot, "blocked");
   assert.equal(pendingV.riskDot, "pending");
+  // 逾期是风险属性，不覆盖当前工作流状态
+  assert.equal(overdueV.kind, "in_progress");
+  assert.equal(overdueV.label, "开发中");
   assert.equal(overdueV.riskDot, "overdue");
+  assert.equal(overdueV.isOverdue, true);
+  assert.equal(overdueV.surfaceClass, "is-status-overdue");
+  assert.equal(overdueAccV.kind, "in_review");
+  assert.equal(overdueAccV.label, "待验收");
+  assert.equal(overdueAccV.pillClass, "is-pill-review");
+  assert.equal(overdueAccV.riskDot, "overdue");
+  assert.equal(revV.isOverdue, false);
+  assert.equal(revV.riskDot, null);
 });
 
 test("派发日历用于时间轴倒推及拖动预览", () => {
