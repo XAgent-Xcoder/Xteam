@@ -411,6 +411,7 @@ const kindLabel: Record<string, string> = {
   transfer_request: "申请转接",
   transfer_reject: "驳回转接",
   transfer_cancel: "撤回转接",
+  move_project: "移动项目",
   progress_blocked: "任务阻塞",
   requirement_deleted: "需求已删除",
   daily_report: "TL 日报",

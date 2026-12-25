@@ -69,6 +69,7 @@ const emailSubjectByEvent: Record<string, string> = {
   transfer: "任务已转接",
   transfer_request: "任务转接待审批",
   transfer_reject: "任务转接被驳回",
+  move_project: "任务已移动项目",
   requirement_deleted: "需求已删除",
   daily_report: "TL 日报",
 };

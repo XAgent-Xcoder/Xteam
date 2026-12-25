@@ -284,6 +284,91 @@ test("任务转接：开发发起需 TL 审批，TL 发起直接生效，通知�
   );
 });
 
+test("任务移动项目：仅 TL 可直接移动，校验版本、状态与目标项目，通知新项目负责人", async (t) => {
+  const keys = sandbox(t);
+  const call = (user, method, path, body = null) =>
+    dispatch(path, method, keys[user], body);
+
+  const task = call("tl", "POST", ["tasks"], taskSpec("移动端", "lin"));
+  const server = call("tl", "POST", ["projects", "create"], {
+    name: "数据分析中心",
+    owner: "chen",
+  }).project;
+  const movePath = ["tasks", String(task.id), "move"];
+
+  // 开发者不能移动项目；审核看不到未提交的任务，按不可见返回 404
+  assert.throws(
+    () => call("lin", "POST", movePath, { version: 0, project: "数据分析中心" }),
+    { status: 403 },
+  );
+  assert.throws(
+    () => call("review", "POST", movePath, { version: 0, project: "数据分析中心" }),
+    { status: 404 },
+  );
+  // 版本过期、同项目、不存在的目标项目
+  assert.throws(
+    () => call("tl", "POST", movePath, { version: 3, project: "数据分析中心" }),
+    { status: 409 },
+  );
+  assert.throws(
+    () => call("tl", "POST", movePath, { version: 0, project: "移动端" }),
+    { status: 400 },
+  );
+  assert.throws(
+    () => call("tl", "POST", movePath, { version: 0, project: "不存在的项目" }),
+    { status: 404 },
+  );
+  // allowed_actions：TL 有 move，开发者没有
+  const actionsOf = (user) =>
+    call(user, "GET", ["tasks"]).tasks.find((x) => x.id === task.id)
+      .allowed_actions;
+  assert.ok(actionsOf("tl").includes("move"));
+  assert.ok(!actionsOf("lin").includes("move"));
+
+  // TL 按名称移动：立即生效，version+1，负责人不变，记录事件
+  const moved = call("tl", "POST", movePath, {
+    version: 0,
+    project: "数据分析中心",
+    reason: "归属调整",
+  });
+  assert.equal(moved.version, 1);
+  assert.equal(moved.spec.project, "数据分析中心");
+  assert.equal(moved.spec.projectId, server.id);
+  assert.equal(moved.spec.assignee, "lin");
+  const ev = moved.history.find((e) => e.kind === "move_project");
+  assert.equal(ev.detail.to_project, server.id);
+  assert.equal(ev.detail.reason, "归属调整");
+
+  // 通知原项目负责人 lin 与新项目负责人 chen，各一条；操作者 TL 不收
+  const notifs = call("tl", "GET", ["notifications"]);
+  const movedNotifs = notifs.filter((n) => n.event_kind === "move_project");
+  assert.deepEqual(movedNotifs.map((n) => n.recipient).sort(), ["chen", "lin"]);
+
+  // 已完成任务不可移动
+  call("lin", "POST", ["tasks", String(task.id), "claim"], {
+    version: 1,
+    note: "开始",
+  });
+  call("lin", "POST", ["tasks", String(task.id), "submit"], {
+    version: 2,
+    note: "提交",
+    revision: "rev-1",
+    tests: "pass",
+  });
+  call("review", "POST", ["tasks", String(task.id), "pass"], {
+    version: 3,
+    note: "初审通过",
+  });
+  call("tl", "POST", ["tasks", String(task.id), "accept"], {
+    version: 4,
+    note: "验收通过",
+  });
+  assert.throws(
+    () => call("tl", "POST", movePath, { version: 5, project: "移动端" }),
+    { status: 409 },
+  );
+});
+
 test("状态变更自动邮件投递：派发通知开发，领取/阻塞/提交通知 TL，普通进度不打扰", async (t) => {
   const keys = sandbox(t);
   const sentEmails = [];

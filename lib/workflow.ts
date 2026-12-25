@@ -105,6 +105,14 @@ const requirementDelete = z
     reason: field.max(1000).optional(),
   })
   .strict();
+// 任务移动项目（XT-408）：仅 TL/admin，直接生效，不改负责人与排期
+const moveProject = z
+  .object({
+    version: z.number().int().nonnegative(),
+    project: field.max(200),
+    reason: field.max(2000).optional(),
+  })
+  .strict();
 // 任务转接（交接）：TL/admin 发起直接生效；开发者发起须 TL/admin 审批
 const transferApply = z
   .object({
@@ -520,7 +528,7 @@ export function dispatch(
         }
         if (row.status < 3) {
           if (isTl || isAdmin) {
-            allowedActions.push("transfer_direct");
+            allowedActions.push("transfer_direct", "move");
             if (pendingTr)
               allowedActions.push("transfer_approve", "transfer_reject");
           } else if (specSnapshot.assignee === me.id) {
@@ -3173,6 +3181,60 @@ export function dispatch(
         "UPDATE notifications SET status='skipped', last_error='任务已撤回' WHERE org=? AND task=? AND event_kind='assign' AND status IN ('pending','failed')",
       ).run(me.org, id);
       event(id, "withdraw", { note: input.note });
+      return view(get(id)!);
+    }
+    // 任务移动项目（XT-408）：TL 或管理员把未完成任务移到另一已存在项目，直接生效。
+    // - POST /{id}/move：{version, project, reason?}，project 为目标项目 ID 或名称，不自动新建；
+    // - 仅改写 spec.project/projectId 并 version+1，不改负责人与排期，关联需求仍属原项目；
+    // - 记录 move_project 事件，通知原项目与新项目负责人（排除操作者本人）。
+    if (path[2] === "move" && path.length === 3) {
+      check(method === "POST", 404, "操作不存在");
+      check(
+        me.roles.includes("tl") || me.roles.includes("admin"),
+        403,
+        "仅 TL 或管理员可移动任务所属项目",
+      );
+      const input = moveProject.parse(body);
+      const spec = JSON.parse(row.spec) as {
+        project?: string;
+        projectId?: string;
+        title?: string;
+      };
+      check(row.version === input.version, 409, "任务已更新，请重新读取");
+      check(row.status < 3, 409, "已完成任务不可移动项目");
+      const target = projectRow(input.project);
+      check(target, 404, "目标项目不存在");
+      const current = projectsOf().find(
+        (p) =>
+          p.id === spec.projectId ||
+          p.id === spec.project ||
+          p.name === spec.project,
+      );
+      check(current?.id !== target.id, 400, "任务已属于该项目，无需移动");
+      const fromProject = current?.id ?? spec.project ?? null;
+      db.prepare("UPDATE tasks SET spec=?, version=version+1 WHERE id=?").run(
+        JSON.stringify({ ...spec, project: target.name, projectId: target.id }),
+        id,
+      );
+      event(id, "move_project", {
+        from_project: fromProject,
+        to_project: target.id,
+        reason: input.reason,
+      });
+      const payload = {
+        task: id,
+        title: spec.title ?? null,
+        from_project: fromProject,
+        to_project: target.id,
+        to_project_name: target.name,
+        actor: me.id,
+        reason: input.reason,
+      };
+      for (const owner of new Set([current?.owner, target.owner])) {
+        const ownerId = owner == null ? "" : String(owner);
+        if (ownerId && ownerId !== me.id)
+          notify(id, "move_project", ownerId, payload);
+      }
       return view(get(id)!);
     }
     // 任务转接（交接）：换开发执行人（与项目默认负责人相互独立）。
