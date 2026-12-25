@@ -3001,13 +3001,13 @@ export default function Page() {
           overdue = late(t);
         const label = blocked
           ? "阻塞中"
-          : overdue
-            ? `逾期 ${todayN - endOf(t)} 天`
-            : ready
-              ? "待验收"
-              : stages[t.status];
-        const icon =
-          blocked ? "stop" : overdue ? "risk" : ["cal", "work", "clock", "check"][t.status];
+          : ready
+            ? "待验收"
+            : stages[t.status];
+        const lateLabel = overdue ? `已逾期 ${todayN - endOf(t)} 天` : "";
+        const icon = blocked
+          ? "stop"
+          : ["cal", "work", "clock", "check"][t.status];
         const hint = n > 1 && !mobile && (blocked || ready || t.status === 2),
           // 多日条显示实际阻塞原因，与设计稿中的副标题一致
           reason =
@@ -3041,8 +3041,8 @@ export default function Page() {
               "--bg": pToken.bg,
               "--fg": pToken.fg,
             } as CSSProperties}
-            title={`${t.spec.title} · T+${t.spec.days} · 北京时间 · 截止 ${t.spec.due}`}
-            aria-label={`${t.spec.title}，${label}，T+${t.spec.days}，截止 ${t.spec.due}`}
+            title={`${t.spec.title} · ${label}${lateLabel ? ` · ${lateLabel}` : ""} · T+${t.spec.days} · 北京时间 · 截止 ${t.spec.due}`}
+            aria-label={`${t.spec.title}，${label}${lateLabel ? `，${lateLabel}` : ""}，T+${t.spec.days}，截止 ${t.spec.due}`}
             onClick={() => detail(t.id)}
           >
             {!mobile && <CalendarCells days={days.slice(b-start,e-start+1)} calendar={calendar} />}
