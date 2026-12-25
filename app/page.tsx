@@ -1073,9 +1073,15 @@ export default function Page() {
     const actual = addBusinessDays(date, 0, calendar);
     return actual !== date ? `休息日，截止顺延至 ${actual}` : "";
   }
+  // 分组与筛选严格按项目 ID 或名称匹配；未登记项目的任务返回 -1，不归入任何项目
   const projectIndex = (t: TaskView) => {
     let i = projects.findIndex((p) => p.id === t.spec.projectId);
     if (i < 0) i = projects.findIndex((p) => p.name === t.spec.project);
+    return i;
+  };
+  // 颜色标记对未登记项目的任务取稳定的伪随机色，避免整列同色
+  const projectColorIndex = (t: TaskView) => {
+    const i = projectIndex(t);
     return i < 0 ? hash(t.spec.project ?? "") % 3 : i;
   };
   // spec.project 可能是项目名（Skill/CLI）或项目 ID（页面表单），显示时统一解析为项目名
@@ -2682,7 +2688,7 @@ export default function Page() {
       >
         <span className="row between">
           <span className="project">
-            <ProjectMark i={projectIndex(t)} sm />
+            <ProjectMark i={projectColorIndex(t)} sm />
             {projectName(t)} <small className="id">·　#{t.id}</small>
           </span>
           <Priority p={t.spec.priority} />
@@ -2718,7 +2724,7 @@ export default function Page() {
         <span className="id">#{t.id}</span>
         <b>{t.spec.title}</b>
         <span className="project">
-          <ProjectMark i={projectIndex(t)} sm />
+          <ProjectMark i={projectColorIndex(t)} sm />
           {projectName(t)}
         </span>
         <StateBadge s={t.status} />
@@ -3041,7 +3047,7 @@ export default function Page() {
               : t.status === 0
                 ? "future"
                 : "";
-        const pToken = generateProjectColorToken(Math.max(0, projectIndex(t)));
+        const pToken = generateProjectColorToken(Math.max(0, projectColorIndex(t)));
         return (
           <button
             key={t.id}
@@ -4378,7 +4384,7 @@ export default function Page() {
           title: (
             <span className="row">
               <span className="project">
-                <ProjectMark i={projectIndex(t)} />
+                <ProjectMark i={projectColorIndex(t)} />
                 {projectName(t)}
               </span>
               <span className="id">#{t.id}</span>
