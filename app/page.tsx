@@ -2765,6 +2765,18 @@ export default function Page() {
             <i className="line" />
           </>
         )}
+        {(page === 2 || page === 6) && (
+          <button
+            className={"btn" + (project >= 0 ? " chosen" : "")}
+            title="筛选项目"
+            aria-label="筛选项目"
+            onClick={() => setDialog({ kind: "picker" })}
+          >
+            <Icon name="box" />
+            {project >= 0 ? projects[project]?.name : "全部项目"}
+            <Icon name="down" />
+          </button>
+        )}
         <button
           className={"btn" + (person || priority >= 0 ? " chosen" : "")}
           onClick={() => setDialog({ kind: "filter" })}
@@ -7481,11 +7493,6 @@ export default function Page() {
                         }[metric]
                       }{" "}
                       ×
-                    </button>
-                  )}
-                  {project >= 0 && (
-                    <button className="xt2-btn" onClick={() => setProject(-1)}>
-                      {projects[project]?.name} ×
                     </button>
                   )}
                   <button className="xt2-btn" onClick={() => setPage(page === 6 ? 2 : 6)}>
