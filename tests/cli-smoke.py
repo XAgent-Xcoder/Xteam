@@ -48,9 +48,20 @@ with tempfile.TemporaryDirectory() as directory:
         assert cli('chen', 'list')['tasks'] == []
         direct = cli('tl', 'create', body=dict(spec, goal='测试', assignee='chen'))
         assert direct['spec']['assignee'] == 'chen'
+        # 移动项目（XT-408）：仅 TL/admin，直接生效并 version+1，负责人不变；开发者被拒
+        moved = cli('tl', 'move', str(direct['id']), str(direct['version']), '服务端',
+                    '--reason', '归属调整')
+        assert (moved['spec']['project'], moved['version']) == ('服务端', direct['version'] + 1)
+        assert moved['spec']['assignee'] == 'chen'
+        assert moved['history'][-1]['kind'] == 'move_project'
+        try:
+            cli('chen', 'move', str(direct['id']), str(moved['version']), '移动端')
+            raise AssertionError('开发者不应能移动项目')
+        except subprocess.CalledProcessError:
+            pass
         # 结构化进度上报（XT-204）：done/blocked 独立落库，服务端 latest_progress 可读
         claimed = cli('chen', 'claim', str(direct['id']),
-                      str(direct['version']), '领取开发')
+                      str(moved['version']), '领取开发')
         assert claimed['status'] == 1
         progress = cli('chen', 'progress', str(direct['id']),
                        str(claimed['version']),

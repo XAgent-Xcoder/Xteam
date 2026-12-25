@@ -33,6 +33,7 @@
 | schedule reject ID V [NOTE] --request R | POST /tasks/{id}/schedule/reject | TL 驳回指定申请 R，保留原日期，version 不变 |
 | schedule cancel ID V [--request R] | POST /tasks/{id}/schedule/cancel | 申请人撤回 pending 申请，version 不变 |
 | schedule list ID | GET /tasks/{id} | 只输出 id、version 与 schedule_requests（含 before/after 前后值） |
+| move ID V PROJECT [--reason 原因] | POST /tasks/{id}/move | 仅 TL/admin；把未完成任务移到已存在项目（ID 或名称，不自动新建），改写 spec.project/projectId 并 version+1，不改负责人与排期；版本不一致 409、已完成 409、同项目 400、项目不存在 404 |
 | design submit ID V CONTENT [--requirement-version N] [--attachment REF] | POST /tasks/{id}/design | 负责人开发中提交方案，version 不变，pending 重复 409 |
 | design approve ID V [NOTE] --request R 或 design reject ID V [NOTE] --request R | POST /tasks/{id}/design/approve 或 /tasks/{id}/design/reject | TL 评审指定方案 R（不能评审本人方案，缺 request 400，已处理 409），只改方案状态，version 不变 |
 | design list ID | GET /tasks/{id} | 只输出 id、version 与 design_reviews（stale=true 表示需求版本已变需重提） |

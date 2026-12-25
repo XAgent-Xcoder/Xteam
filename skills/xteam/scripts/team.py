@@ -256,6 +256,13 @@ def build_parser():
     tr_list = sub.add_parser('list', help='查看任务的转接申请记录')
     tr_list.add_argument('id', type=int)
 
+    # 任务移动项目（XT-408）：仅 TL/admin，直接生效，不改负责人与排期
+    move = commands.add_parser('move', help='移动任务所属项目（仅 TL/admin，直接生效，不改负责人与排期）')
+    move.add_argument('id', type=int)
+    move.add_argument('version', type=int, help='任务当前版本')
+    move.add_argument('project', help='目标项目 ID 或名称（须已存在，不会自动新建）')
+    move.add_argument('--reason', default=None, help='移动原因（可选）')
+
     # 外部通知渠道绑定（平台无关，如 telegram）
     channels = commands.add_parser('channels', help='外部通知渠道：查看已挂载插件与绑定地址')
     sub = channels.add_subparsers(dest='sub', required=True)
@@ -782,6 +789,14 @@ def main(argv=None):
             req_hint = f'（id={req_id}）' if req_id is not None else ''
             emit(write('POST', f'{view_path}/transfer/{args.sub}', body, view_path,
                        {'hint': f'请求超时或连接中断；请回读 transfer_requests{req_hint} 与任务 assignee/version 确认状态'}))
+    elif action == 'move':
+        ident = str(check_id(args.id))
+        view_path = f'/api/tasks/{ident}'
+        body = dict(version=args.version, project=args.project)
+        if args.reason is not None:
+            body['reason'] = args.reason
+        emit(write('POST', view_path + '/move', body, view_path,
+                   {'hint': '请求超时或连接中断；请回读任务 spec.project/projectId 与 version 确认是否已移动'}))
     elif action == 'channels':
         if args.sub == 'list':
             emit(call('GET', '/api/channels'))

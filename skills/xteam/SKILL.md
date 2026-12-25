@@ -107,6 +107,7 @@ description: 在 Xteam 代本人管理研发任务。TL 通过自然语言记需
 - 项目治理（全员可读，仅 TL/admin 可写）：`projects list` / `projects show 项目`；`projects create 名称 [--owner ID] [--info 正文]` 新建项目；`projects edit 项目 [--name 新名] [--owner 新默认人]` 改名/换默认负责人；`projects update 项目 版本`（stdin 传入纯文本，防覆盖）；`projects delete 项目` 删除项目（存在未完成任务时服务端返回 409 拒绝）。
 - 删除与归档需求（仅 TL/admin）：`requirements delete ID [--confirm] [--reason 原因]`。未派发或关联任务均未认领时直接清理；存在已认领/进行中/已完成任务时先返回 409 要求二次确认，确认后传 `--confirm` 转为**软归档**（`archived: true`，退出活跃看板与活跃需求列表，完整保留历史提交证据与历史日报重建，并通知受影响开发）。
 - 任务转接（换开发）：`transfer apply ID VERSION 目标开发 原因`（TL/admin 发起直接生效并通知原/新开发；当前任务开发发起则创建待审批申请并通知 TL）；TL/admin 审批必须绑定具体转接申请编号：`transfer approve/reject ID VERSION [NOTE] --request REQ_ID`；申请人用 `transfer cancel ID VERSION [--request REQ_ID]` 撤回；`transfer list ID` 查看记录。
+- 移动任务所属项目（仅 TL/admin）：`move ID VERSION 目标项目 [--reason 原因]`，目标项目须已存在（ID 或名称，不会自动新建），直接生效并 version+1；只改归属，不改负责人与排期，关联需求仍属原项目。开发者不能移动项目；需要时由 TL 操作。
 - 外部通知渠道（平台无关，当前已挂载 Telegram 子模块）：`channels list` 查看已挂载渠道与绑定；`channels bind 渠道 地址 [--org] [--member ID]` 绑定个人私聊或组织默认群组地址；`channels unbind 渠道 [--org] [--member ID]` 解绑。
 - TL 日报（仅 TL）：`report daily` 按组织时区自然日汇总状态变化、阻塞、临期、延期、未更新与待审事项；`--date YYYY-MM-DD` 缺省为昨日，`--tz-offset` 为分钟偏移（默认 480 即 UTC+8），回答时注明统计窗口与时区。报告每次实时计算、零写入，可安全重试；加 `--send`（可配 `--recipient ID`，缺省本人；`--recipient` 不能单独使用）才落一条待发送通知，按组织、日期与接收人幂等去重。落通知不等于已送达，送达状态以服务端为准。示例：`report daily --date 2026-12-15 --send`。
 

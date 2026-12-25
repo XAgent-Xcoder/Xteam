@@ -99,6 +99,7 @@ GET /api/auth/config 公开模式和浏览器登录配置。线上返回 supabas
 | POST /{id}/transfer | 当前任务开发、TL 或 admin | 发起任务转接（to_assignee 与 reason 必填）；TL/admin 直接生效并 version+1，开发发起落 pending 申请 |
 | POST /{id}/transfer/approve 或 reject | TL 或 admin | 审批或驳回指定 `request` 转接申请（缺省 400，已撤回 409）；通过才变更执行人并 version+1 |
 | POST /{id}/transfer/cancel | 申请人 | 撤回待审批转接申请（可选 `request`），任务与版本不变 |
+| POST /{id}/move | TL 或 admin | 把未完成任务移到已存在项目（`project` 为 ID 或名称，不自动新建）；改写 spec.project/projectId 并 version+1，不改负责人与排期，记录 move_project 事件并通知原/新项目负责人；版本不一致 409、已完成 409、同项目 400、项目不存在 404 |
 | GET /api/settings、POST /api/settings | 全部可读，TL 或 admin 修改 | 组织规则开关 design_review_days（0–30，默认 0=关闭） |
 
 创建字段为 title、goal、acceptance、project、assignee、priority、difficulty、days、due、deliverable。deliverable 缺省时：引用了需求则取交付项标题（去首尾空白），作为业务唯一性的一部分（见「派发唯一性、交付项与请求幂等」）。
