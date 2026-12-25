@@ -370,6 +370,8 @@ type Dialog =
   | { kind: "projectdelete"; p: ProjectRow }
   | { kind: "reqdelete"; req: Requirement }
   | { kind: "transfer"; id: number; action: "apply" | "approve" | "reject" | "cancel"; request?: number }
+  | { kind: "move"; id: number }
+  | { kind: "taskmenu"; id: number }
   | { kind: "design"; id: number; action: "submit" | "approve" | "reject"; request?: number }
   | { kind: "schedule"; id: number; action: "direct" | "apply" | "approve" | "reject" | "cancel"; request?: number }
   | { kind: "agentreview"; id: number; submission: number }
@@ -2047,6 +2049,76 @@ export default function Page() {
     );
   }
 
+  // 转接相关动作：TL/管理员可直接转接并审批；当前负责人可申请或撤回。详情侧栏与卡片菜单共用
+  function transferActions(t: TaskView) {
+    const items: { label: string; icon: string; open: () => void }[] = [];
+    if (t.status >= 3) return items;
+    const canManageTask = isTl || roles.includes("admin");
+    const pendTr = (t.transfer_requests ?? []).find((r) => r.status === "pending");
+    if (canManageTask) {
+      items.push({
+        label: "转接任务",
+        icon: "arrow",
+        open: () => setDialog({ kind: "transfer", id: t.id, action: "apply" }),
+      });
+      if (pendTr) {
+        items.push({
+          label: "批准转接",
+          icon: "check",
+          open: () => setDialog({ kind: "transfer", id: t.id, action: "approve", request: pendTr.id }),
+        });
+        items.push({
+          label: "驳回转接",
+          icon: "stop",
+          open: () => setDialog({ kind: "transfer", id: t.id, action: "reject", request: pendTr.id }),
+        });
+      }
+    } else if (board && t.spec.assignee === board.me.id) {
+      if (!pendTr)
+        items.push({
+          label: "申请转接",
+          icon: "arrow",
+          open: () => setDialog({ kind: "transfer", id: t.id, action: "apply" }),
+        });
+      else if (pendTr.requester === board.me.id)
+        items.push({
+          label: "撤回转接",
+          icon: "stop",
+          open: () => setDialog({ kind: "transfer", id: t.id, action: "cancel", request: pendTr.id }),
+        });
+    }
+    return items;
+  }
+  // 卡片与列表行「⋯」菜单里的快捷动作：转接相关 + 移动项目（按服务端 allowed_actions）
+  function quickActions(t: TaskView) {
+    const items = transferActions(t);
+    if (t.allowed_actions?.includes("move"))
+      items.push({
+        label: "移动项目",
+        icon: "box",
+        open: () => setDialog({ kind: "move", id: t.id }),
+      });
+    return items;
+  }
+
+  function submitMove(
+    e: FormEvent<HTMLFormElement>,
+    task: TaskView,
+  ) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget)) as Record<string, string>;
+    const project = f.project?.trim() || "";
+    if (!project) return setFormError("请选择目标项目");
+    const reason = f.reason?.trim() || undefined;
+    const target = projects.find((p) => p.id === project);
+    void runReq(
+      `/api/tasks/${task.id}/move`,
+      { version: task.version, project, ...(reason ? { reason } : {}) },
+      `已将任务 #${task.id} 移动到 ${target?.name ?? project}`,
+      () => detail(task.id),
+    );
+  }
+
   function sendNotifications() {
     void guarded(
       async () => {
@@ -2681,7 +2753,9 @@ export default function Page() {
   }
   function Card({ t }: { t: TaskView }) {
     const ns = nextStep(t, users, tlUser);
+    const hasMenu = quickActions(t).length > 0;
     return (
+      <div className="cardwrap">
       <button
         className="card"
         onClick={() => detail(t.id)}
@@ -2712,11 +2786,25 @@ export default function Page() {
           </span>
         )}
       </button>
+      {hasMenu && (
+        <button
+          className="cardmenu"
+          aria-label={`任务 #${t.id} 更多操作`}
+          aria-haspopup="dialog"
+          title="转接、移动项目等操作"
+          onClick={() => setDialog({ kind: "taskmenu", id: t.id })}
+        >
+          ⋯
+        </button>
+      )}
+      </div>
     );
   }
   function ListRow({ t }: { t: TaskView }) {
     const ns = nextStep(t, users, tlUser);
+    const hasMenu = quickActions(t).length > 0;
     return (
+      <div className="cardwrap">
       <button
         className="listitem"
         onClick={() => detail(t.id)}
@@ -2738,6 +2826,18 @@ export default function Page() {
         </span>
         <DueDate t={t} />
       </button>
+      {hasMenu && (
+        <button
+          className="cardmenu"
+          aria-label={`任务 #${t.id} 更多操作`}
+          aria-haspopup="dialog"
+          title="转接、移动项目等操作"
+          onClick={() => setDialog({ kind: "taskmenu", id: t.id })}
+        >
+          ⋯
+        </button>
+      )}
+      </div>
     );
   }
   function ListView({ list }: { list: TaskView[] }) {
@@ -3603,50 +3703,13 @@ export default function Page() {
         )}
         {(() => {
           const aux: { label: string; icon: string; open: () => void }[] = [];
-          const canManageTask = isTl || roles.includes("admin");
-          const pendTr = (t.transfer_requests ?? []).find(
-            (r) => r.status === "pending",
-          );
-          if (t.status < 3) {
-            if (canManageTask) {
-              aux.push({
-                label: "转接任务",
-                icon: "arrow",
-                open: () =>
-                  setDialog({ kind: "transfer", id: t.id, action: "apply" }),
-              });
-              if (pendTr) {
-                aux.push({
-                  label: "批准转接",
-                  icon: "check",
-                  open: () =>
-                    setDialog({ kind: "transfer", id: t.id, action: "approve", request: pendTr.id }),
-                });
-                aux.push({
-                  label: "驳回转接",
-                  icon: "stop",
-                  open: () =>
-                    setDialog({ kind: "transfer", id: t.id, action: "reject", request: pendTr.id }),
-                });
-              }
-            } else if (board && t.spec.assignee === board.me.id) {
-              if (!pendTr) {
-                aux.push({
-                  label: "申请转接",
-                  icon: "arrow",
-                  open: () =>
-                    setDialog({ kind: "transfer", id: t.id, action: "apply" }),
-                });
-              } else if (pendTr.requester === board.me.id) {
-                aux.push({
-                  label: "撤回转接",
-                  icon: "stop",
-                  open: () =>
-                    setDialog({ kind: "transfer", id: t.id, action: "cancel", request: pendTr.id }),
-                });
-              }
-            }
-          }
+          aux.push(...transferActions(t));
+          if (t.allowed_actions?.includes("move"))
+            aux.push({
+              label: "移动项目",
+              icon: "box",
+              open: () => setDialog({ kind: "move", id: t.id }),
+            });
           if (t.status === 0 || t.status === 1) {
             if (t.allowed_actions?.includes("schedule_direct"))
               aux.push({
@@ -6463,6 +6526,106 @@ export default function Page() {
           ),
         };
       }
+      case "taskmenu": {
+        const task = board?.tasks.find((t) => t.id === d.id);
+        if (!task)
+          return {
+            label: "任务操作",
+            title: "任务不存在",
+            body: <p>请刷新后重试。</p>,
+            footer: <button className="btn" onClick={close}>关闭</button>,
+          };
+        const acts = quickActions(task);
+        return {
+          label: "任务操作",
+          title: `#${task.id} ${task.spec.title}`,
+          body: (
+            <div className="list">
+              <button className="option" onClick={() => detail(task.id)}>
+                <Icon name="doc" />
+                <span className="txt">打开详情</span>
+              </button>
+              {acts.map((a) => (
+                <button
+                  key={a.label}
+                  className="option"
+                  onClick={() => a.open()}
+                >
+                  <Icon name={a.icon} />
+                  <span className="txt">{a.label}</span>
+                </button>
+              ))}
+            </div>
+          ),
+        };
+      }
+      case "move": {
+        const task = board?.tasks.find((t) => t.id === d.id);
+        if (!task)
+          return {
+            label: "移动项目",
+            title: "任务不存在",
+            body: <p>请刷新后重试。</p>,
+            footer: <button className="btn" onClick={close}>关闭</button>,
+          };
+        const current = projects.find(
+          (p) => p.id === task.spec.projectId || p.name === task.spec.project,
+        );
+        return {
+          label: "移动项目",
+          title: `移动项目 · #${task.id} ${task.spec.title}`,
+          body: (
+            <form id="moveform" onSubmit={(e) => submitMove(e, task)}>
+              <p>
+                当前项目：<b>{current?.name ?? task.spec.project ?? "未登记项目"}</b>
+                {"　"}负责人：<b>{nameOf(task.spec.assignee)}</b>
+              </p>
+              <label>
+                移动到
+                <select name="project" required defaultValue="">
+                  <option value="">请选择目标项目</option>
+                  {projects
+                    .filter((p) => p.id !== current?.id)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                        {p.owner ? `（默认负责人 ${nameOf(String(p.owner))}）` : ""}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label>
+                原因（可选）
+                <textarea name="reason" rows={2} placeholder="说明调整归属的原因" />
+              </label>
+              <small>
+                只改变任务所属项目，负责人与排期保持不变；如需同时换人请另行转接。
+                关联需求仍属于原项目。
+              </small>
+              {formError && (
+                <small className="danger" role="alert">
+                  {formError}
+                </small>
+              )}
+            </form>
+          ),
+          footer: (
+            <>
+              <button className="btn" onClick={() => detail(task.id)}>
+                取消
+              </button>
+              <button
+                className="btn primary"
+                type="submit"
+                form="moveform"
+                disabled={busy}
+              >
+                确认移动
+              </button>
+            </>
+          ),
+        };
+      }
       case "projectedit": {
         const p = d.p;
         return {
@@ -7520,6 +7683,7 @@ export default function Page() {
                     }))}
                     tasks={rows.map(timelineInput)}
                     onSelectTask={detail}
+                    onTaskMenu={(id) => setDialog({ kind: "taskmenu", id })}
                     onConfirmReschedule={async (p, reason) => {
                       const direct = p.permission === "direct_tl";
                       await request("/api/tasks/" + p.taskId + "/schedule" + (direct ? "/direct" : ""), {

@@ -51,6 +51,8 @@ export interface TimelineViewProps {
   overview?: { title: string; open: () => void };
   initialGroupBy?: TimelineGroupBy;
   onSelectTask?: (taskId: number) => void;
+  /** 右键任务条时打开转接、移动项目等快捷操作菜单（工作台只读预览不传） */
+  onTaskMenu?: (taskId: number) => void;
   /**
    * 确认改期或提交改期申请回调（与 XT-402 统一审批契约对接）。
    * 用户点击“取消”或关闭弹窗时绝不触发此回调，原排期完全不变（T04）。
@@ -79,6 +81,7 @@ export function TimelineView({
   initialZoom = "week",
   initialGroupBy = "member",
   onSelectTask,
+  onTaskMenu,
   onConfirmReschedule,
 }: TimelineViewProps) {
   const todayDay = parseIsoDay(todayIso) ?? Math.floor((Date.now() + 8 * 3600_000) / 86_400_000);
@@ -1066,6 +1069,15 @@ export function TimelineView({
                             onMouseLeave={() => setHoverInfo(null)}
                             onFocus={(e) => showHover(e.currentTarget)}
                             onBlur={() => setHoverInfo(null)}
+                            onContextMenu={
+                              overview || !onTaskMenu
+                                ? undefined
+                                : (e) => {
+                                    e.preventDefault();
+                                    setHoverInfo(null);
+                                    onTaskMenu(bar.task.id);
+                                  }
+                            }
                             onClick={
                               overview
                                 ? () => onSelectTask?.(bar.task.id)
@@ -1320,6 +1332,11 @@ export function TimelineView({
               <span>· T+{hoverInfo.bar.task.days}</span>
             )}
           </div>
+          {onTaskMenu && !overview && (
+            <div className="xt2-hover-card-note">
+              右键任务条：转接、移动项目等操作
+            </div>
+          )}
           {hoverInfo.bar.task.blockedReason && (
             <div className="xt2-hover-card-note">
               阻塞原因：{hoverInfo.bar.task.blockedReason}

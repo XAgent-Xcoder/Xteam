@@ -965,6 +965,41 @@ code {
   border-color: #abb6ce;
   box-shadow: 0 4px 14px #3b386509;
 }
+/* 卡片/列表行外层只负责定位右上角「⋯」，避免在按钮里嵌套按钮 */
+.cardwrap {
+  position: relative;
+}
+.cardwrap .card,
+.cardwrap .listitem {
+  padding-right: 46px;
+}
+.cardmenu {
+  position: absolute;
+  top: 10px;
+  right: 8px;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: #616978;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.cardwrap .listitem + .cardmenu {
+  top: 50%;
+  transform: translateY(-50%);
+}
+.cardmenu:hover,
+.cardmenu:focus-visible {
+  background: #f3f5f7;
+  border-color: #e4e6ec;
+  color: #292b35;
+}
 .card .title {
   display: block;
   font-size: 15px;
