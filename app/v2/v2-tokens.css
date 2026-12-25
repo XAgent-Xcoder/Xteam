@@ -267,6 +267,127 @@
   text-align: center;
 }
 
+/* 左上角月份标题即日历入口：点击弹出月历选择日期 */
+.xt2-timeline-datepicker {
+  position: relative;
+  display: inline-flex;
+}
+
+.xt2-timeline-month-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--xt2-radius-md);
+  background: transparent;
+  color: var(--xt2-text);
+  cursor: pointer;
+}
+
+.xt2-timeline-month-btn:hover,
+.xt2-timeline-month-btn[aria-expanded="true"] {
+  background: var(--xt2-surface-subtle);
+  border-color: var(--xt2-border);
+}
+
+.xt2-timeline-month-btn .xt2-caret {
+  font-size: 10px;
+  color: var(--xt2-muted);
+}
+
+.xt2-datepicker-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  width: 276px;
+  padding: 12px;
+  background: var(--xt2-surface);
+  border: 1px solid var(--xt2-border);
+  border-radius: var(--xt2-radius-lg);
+  box-shadow: var(--xt2-shadow-float);
+  cursor: default;
+  user-select: text;
+}
+
+.xt2-datepicker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.xt2-datepicker-head strong {
+  font-size: 14px;
+}
+
+.xt2-datepicker-head .xt2-btn {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.xt2-datepicker-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+  text-align: center;
+}
+
+.xt2-datepicker-wd {
+  font-size: 12px;
+  line-height: 24px;
+  color: var(--xt2-muted);
+}
+
+.xt2-datepicker-day {
+  height: 32px;
+  border: 0;
+  border-radius: var(--xt2-radius-sm);
+  background: transparent;
+  color: var(--xt2-text);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.xt2-datepicker-day:hover {
+  background: var(--xt2-primary-soft);
+}
+
+.xt2-datepicker-day.is-out {
+  color: #c3c5d0;
+}
+
+.xt2-datepicker-day.is-weekend {
+  color: var(--xt2-muted);
+}
+
+.xt2-datepicker-day.is-today {
+  font-weight: 700;
+  color: var(--xt2-primary);
+  box-shadow: inset 0 0 0 1px var(--xt2-primary);
+}
+
+.xt2-datepicker-day.is-selected,
+.xt2-datepicker-day.is-selected:hover {
+  background: var(--xt2-primary);
+  color: #ffffff;
+}
+
+.xt2-datepicker-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.xt2-datepicker-foot .xt2-btn {
+  min-height: 30px;
+  padding: 2px 10px;
+}
+
 .xt2-timeline-scroller {
   overflow-x: auto;
   overflow-y: visible;

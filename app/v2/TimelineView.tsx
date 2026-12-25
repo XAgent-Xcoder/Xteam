@@ -4,6 +4,7 @@ import { CalendarCells, dayMarker } from "../CalendarCells";
 import { makeupDates, type CalendarFeed } from "../../lib/calendar";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  buildMonthGrid,
   buildProjectColorMap,
   buildTimelineDays,
   buildTimelineGroups,
@@ -105,6 +106,12 @@ export function TimelineView({
   const [fitCols, setFitCols] = useState(
     buildTimelineDays(initialWindow.startDay, initialWindow.totalDays, todayDay).length,
   );
+  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [pickerMonth, setPickerMonth] = useState(() => ({
+    year: new Date(todayDay * 86_400_000).getUTCFullYear(),
+    month: new Date(todayDay * 86_400_000).getUTCMonth() + 1,
+  }));
+  const datePickerRef = useRef<HTMLDivElement | null>(null);
   const skipScrollEventRef = useRef(false);
 
   const baseZoomCfg = overview
@@ -230,6 +237,24 @@ export function TimelineView({
     observer.observe(el);
     return () => observer.disconnect();
   }, [memberColWidth]);
+
+  // 日历弹窗：点击外部或按 Esc 关闭
+  useEffect(() => {
+    if (!showDatePicker) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (datePickerRef.current?.contains(e.target as Node)) return;
+      setShowDatePicker(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowDatePicker(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showDatePicker]);
 
   // 首次进入：周视图整周铺满视口，其余缩放将“今天”滚动至视口约 1/3 处
   useEffect(() => {
@@ -539,9 +564,103 @@ export function TimelineView({
               >
                 ‹
               </button>
-              <span className="xt2-timeline-month-label xt2-num">
-                {formatMonthHeading(focusDay)}
-              </span>
+              <div className="xt2-timeline-datepicker" ref={datePickerRef}>
+                <button
+                  type="button"
+                  className="xt2-timeline-month-label xt2-timeline-month-btn"
+                  aria-haspopup="dialog"
+                  aria-expanded={showDatePicker}
+                  title="打开日历选择日期"
+                  onClick={() => {
+                    setPickerMonth({
+                      year: new Date(focusDay * 86_400_000).getUTCFullYear(),
+                      month: new Date(focusDay * 86_400_000).getUTCMonth() + 1,
+                    });
+                    setShowDatePicker((v) => !v);
+                  }}
+                >
+                  {formatMonthHeading(focusDay)}
+                  <span className="xt2-caret" aria-hidden="true">
+                    ▾
+                  </span>
+                </button>
+                {showDatePicker && (
+                  <div
+                    className="xt2-datepicker-pop"
+                    role="dialog"
+                    aria-label="选择日期"
+                  >
+                    <div className="xt2-datepicker-head">
+                      <button
+                        type="button"
+                        className="xt2-btn"
+                        aria-label="上个月"
+                        onClick={() =>
+                          setPickerMonth((m) =>
+                            m.month === 1
+                              ? { year: m.year - 1, month: 12 }
+                              : { ...m, month: m.month - 1 },
+                          )
+                        }
+                      >
+                        ‹
+                      </button>
+                      <strong className="xt2-num">
+                        {pickerMonth.year} 年 {pickerMonth.month} 月
+                      </strong>
+                      <button
+                        type="button"
+                        className="xt2-btn"
+                        aria-label="下个月"
+                        onClick={() =>
+                          setPickerMonth((m) =>
+                            m.month === 12
+                              ? { year: m.year + 1, month: 1 }
+                              : { ...m, month: m.month + 1 },
+                          )
+                        }
+                      >
+                        ›
+                      </button>
+                    </div>
+                    <div className="xt2-datepicker-grid xt2-num">
+                      {["一", "二", "三", "四", "五", "六", "日"].map((w) => (
+                        <span key={w} className="xt2-datepicker-wd">
+                          {w}
+                        </span>
+                      ))}
+                      {buildMonthGrid(pickerMonth.year, pickerMonth.month).map(
+                        (cell, i) => (
+                          <button
+                            key={cell.dayIndex}
+                            type="button"
+                            className={`xt2-datepicker-day${cell.inMonth ? "" : " is-out"}${i % 7 >= 5 ? " is-weekend" : ""}${cell.dayIndex === todayDay ? " is-today" : ""}${cell.dayIndex === focusDay ? " is-selected" : ""}`}
+                            aria-label={formatIsoDay(cell.dayIndex)}
+                            onClick={() => {
+                              jumpToWeek(cell.dayIndex);
+                              setShowDatePicker(false);
+                            }}
+                          >
+                            {cell.dayOfMonth}
+                          </button>
+                        ),
+                      )}
+                    </div>
+                    <div className="xt2-datepicker-foot">
+                      <button
+                        type="button"
+                        className="xt2-btn"
+                        onClick={() => {
+                          jumpToWeek(todayDay);
+                          setShowDatePicker(false);
+                        }}
+                      >
+                        回到今天
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
               <button
                 type="button"
                 className="xt2-btn"

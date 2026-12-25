@@ -5,6 +5,7 @@ import {
   buildProjectColorMap,
   buildTimelineDays,
   buildTimelineGroups,
+  buildMonthGrid,
   buildWeekWindow,
   computeReschedulePreview,
   computeTodayScrollLeft,
@@ -272,7 +273,7 @@ test("日程表双通道视觉编码：无上限动态项目配色避开红橙�
   assert.equal(revV.riskDot, null);
 });
 
-test("周视图视窗：本周占 70%，前后各约 15%", () => {
+test("周视图视窗：本周占 70%，前后各约 15%；月历网格从周一起排 42 格", () => {
   // 2026-12-25 是周五，所在周为 12-21（一）至 12-27（日）
   const fri = parseIsoDay("2026-12-25");
   const shown = buildWeekWindow(fri, true);
@@ -294,6 +295,14 @@ test("周视图视窗：本周占 70%，前后各约 15%", () => {
   );
   // 跨年：2027-01-01 所在周从 2026-12-28 开始
   assert.equal(formatIsoDay(buildWeekWindow(parseIsoDay("2027-01-01"), true).startDay), "2026-12-27");
+
+  const grid = buildMonthGrid(2026, 12);
+  assert.equal(grid.length, 42);
+  assert.equal(formatIsoDay(grid[0].dayIndex), "2026-11-30");
+  assert.equal(grid[0].inMonth, false);
+  assert.equal(grid[1].dayOfMonth, 1);
+  assert.equal(grid[1].inMonth, true);
+  assert.equal(formatIsoDay(grid[41].dayIndex), "2027-01-10");
 });
 
 test("派发日历用于时间轴倒推及拖动预览", () => {

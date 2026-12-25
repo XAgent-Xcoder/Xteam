@@ -545,6 +545,21 @@ export function buildWeekWindow(
   return { startDay, totalDays: before + 7 + after };
 }
 
+/** 日历弹窗的月网格：从当月 1 日所在周的周一起共 42 格，inMonth 标记是否属于当前月 */
+export function buildMonthGrid(
+  year: number,
+  month: number,
+): Array<{ dayIndex: number; dayOfMonth: number; inMonth: boolean }> {
+  const first = parseIsoDay(`${year}-${String(month).padStart(2, "0")}-01`)!;
+  const start = weekStartDay(first);
+  return Array.from({ length: 42 }, (_, i) => {
+    const dayIndex = start + i;
+    const inMonth =
+      new Date(dayIndex * MS_PER_DAY).getUTCMonth() === month - 1;
+    return { dayIndex, dayOfMonth: new Date(dayIndex * MS_PER_DAY).getUTCDate(), inMonth };
+  });
+}
+
 /**
  * 解析任务的计划时间跨度，并将缺少有效日期的任务分流进 unscheduled（A10）。
  * - 同时有 start 与 due（且 start <= due）：精确区间，inferredStart=false
