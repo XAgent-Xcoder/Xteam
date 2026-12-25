@@ -896,7 +896,7 @@ export default function Page() {
     [batchRows, setBatchRows] = useState<BatchRow[]>([]),
     [dialog, setDialog] = useState<Dialog>(),
     [formError, setFormError] = useState(""),
-    [page, setPage] = useState(5),
+    [page, setPage] = useState(6),
     [bench, setBench] = useState<WorkbenchData | null>(null),
     [benchError, setBenchError] = useState(""),
     [metric, setMetric] = useState<WorkbenchMetricFilter>(""),
@@ -1008,7 +1008,7 @@ export default function Page() {
     setDialog(undefined);
     setFormError("");
     setOwner("");
-    setPage(5);
+    setPage(6);
     setMetric("");
     setBench(null);
     setProject(-1);
@@ -1022,7 +1022,7 @@ export default function Page() {
   function resetFilters() {
     setDialog(undefined);
     setOwner("");
-    setPage(5);
+    setPage(6);
     setMetric("");
     setBench(null);
     setProject(-1);
