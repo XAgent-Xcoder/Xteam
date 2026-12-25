@@ -5,6 +5,7 @@ import {
   buildProjectColorMap,
   buildTimelineDays,
   buildTimelineGroups,
+  buildWeekWindow,
   computeReschedulePreview,
   computeTodayScrollLeft,
   countWeekendTasksInRange,
@@ -269,6 +270,30 @@ test("日程表双通道视觉编码：无上限动态项目配色避开红橙�
   assert.equal(overdueAccV.riskDot, "overdue");
   assert.equal(revV.isOverdue, false);
   assert.equal(revV.riskDot, null);
+});
+
+test("周视图视窗：本周占 70%，前后各约 15%", () => {
+  // 2026-12-25 是周五，所在周为 12-21（一）至 12-27（日）
+  const fri = parseIsoDay("2026-12-25");
+  const shown = buildWeekWindow(fri, true);
+  assert.equal(formatIsoDay(shown.startDay), "2026-12-20");
+  assert.equal(shown.totalDays, 10);
+  assert.equal(
+    buildTimelineDays(shown.startDay, shown.totalDays, fri, true).length,
+    10,
+  );
+  // 同周任意一天得到相同视窗
+  assert.deepEqual(buildWeekWindow(parseIsoDay("2026-12-21"), true), shown);
+  assert.deepEqual(buildWeekWindow(parseIsoDay("2026-12-27"), true), shown);
+  // 折叠周末：前一个工作日 + 本周 5 天 + 后一个工作日 = 7 列
+  const hidden = buildWeekWindow(fri, false);
+  assert.equal(formatIsoDay(hidden.startDay), "2026-12-18");
+  assert.equal(
+    buildTimelineDays(hidden.startDay, hidden.totalDays, fri, false).length,
+    7,
+  );
+  // 跨年：2027-01-01 所在周从 2026-12-28 开始
+  assert.equal(formatIsoDay(buildWeekWindow(parseIsoDay("2027-01-01"), true).startDay), "2026-12-27");
 });
 
 test("派发日历用于时间轴倒推及拖动预览", () => {

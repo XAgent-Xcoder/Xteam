@@ -7,6 +7,7 @@ import {
   buildProjectColorMap,
   buildTimelineDays,
   buildTimelineGroups,
+  buildWeekWindow,
   computeReschedulePreview,
   computeTodayScrollLeft,
   countWeekendTasksInRange,
@@ -32,6 +33,7 @@ import {
   TimelineRequirementRef,
   TimelineTaskInput,
   TimelineZoom,
+  weekStartDay,
 } from "./timeline-model";
 
 export interface TimelineViewProps {
@@ -87,17 +89,34 @@ export function TimelineView({
   const [showUnscheduled, setShowUnscheduled] = useState(false);
   const [compactMobileList, setCompactMobileList] = useState(false);
 
-  const zoomCfg = overview
+  const memberColWidth = overview ? 146 : 168;
+  const initialCfg = TIMELINE_ZOOM_CONFIG[initialZoom];
+  const initialWindow =
+    initialZoom === "week"
+      ? buildWeekWindow(todayDay, true)
+      : {
+          startDay: todayDay - initialCfg.defaultBefore,
+          totalDays: initialCfg.defaultBefore + initialCfg.defaultAfter + 1,
+        };
+  const [windowRange, setWindowRange] = useState(initialWindow);
+  const [focusDay, setFocusDay] = useState(todayDay);
+  // 周视图按看板宽度均分列宽，使整个视窗刚好铺满；滚动扩展日期时不改变列宽
+  const [trackWidth, setTrackWidth] = useState(0);
+  const [fitCols, setFitCols] = useState(
+    buildTimelineDays(initialWindow.startDay, initialWindow.totalDays, todayDay).length,
+  );
+  const skipScrollEventRef = useRef(false);
+
+  const baseZoomCfg = overview
     ? { ...TIMELINE_ZOOM_CONFIG.week, colWidth: 82 }
     : TIMELINE_ZOOM_CONFIG[zoom];
-  const [windowRange, setWindowRange] = useState(() => ({
-    startDay: todayDay - TIMELINE_ZOOM_CONFIG[initialZoom].defaultBefore,
-    totalDays:
-      TIMELINE_ZOOM_CONFIG[initialZoom].defaultBefore +
-      TIMELINE_ZOOM_CONFIG[initialZoom].defaultAfter +
-      1,
-  }));
-  const [focusDay, setFocusDay] = useState(todayDay);
+  const zoomCfg =
+    zoom === "week" && trackWidth > 0
+      ? {
+          ...baseZoomCfg,
+          colWidth: Math.min(168, Math.max(72, Math.floor(trackWidth / fitCols))),
+        }
+      : baseZoomCfg;
 
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const panStateRef = useRef<{
@@ -200,11 +219,27 @@ export function TimelineView({
     [groupBy, scheduled, visibleDays, members, projects, requirements],
   );
 
-  // 首次进入将“今天”滚动至视口约 1/3 处
+  // 测量看板可用宽度，供周视图均分列宽
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    const trackWidth = Math.max(240, el.clientWidth - (overview ? 146 : 168));
+    const measure = () =>
+      setTrackWidth(Math.max(0, el.clientWidth - memberColWidth));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [memberColWidth]);
+
+  // 首次进入：周视图整周铺满视口，其余缩放将“今天”滚动至视口约 1/3 处
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    if (initialZoom === "week") {
+      el.scrollLeft = 0;
+      return;
+    }
+    const trackWidth = Math.max(240, el.clientWidth - memberColWidth);
     el.scrollLeft = computeTodayScrollLeft(
       visibleDays,
       todayDay,
@@ -214,7 +249,30 @@ export function TimelineView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /** 跳到某一天所在周：本周占看板 70%，前后各约 15% */
+  function jumpToWeek(day: number, withWeekends = showWeekends) {
+    const next = buildWeekWindow(day, withWeekends);
+    setWindowRange(next);
+    setFitCols(
+      buildTimelineDays(next.startDay, next.totalDays, todayDay, withWeekends, workWeekends)
+        .length,
+    );
+    setFocusDay(day);
+    // 定位滚动会被滚动监听误判为"贴近左边缘"而向前扩展、并把焦点改到缓冲日，需跳过这一次事件
+    skipScrollEventRef.current = true;
+    requestAnimationFrame(() => {
+      if (scrollerRef.current) scrollerRef.current.scrollLeft = 0;
+      requestAnimationFrame(() => {
+        skipScrollEventRef.current = false;
+      });
+    });
+  }
+
   function jumpToToday() {
+    if (zoom === "week") {
+      jumpToWeek(todayDay);
+      return;
+    }
     const cfg = TIMELINE_ZOOM_CONFIG[zoom];
     const nextStart = todayDay - cfg.defaultBefore;
     const nextTotal = cfg.defaultBefore + cfg.defaultAfter + 1;
@@ -234,7 +292,7 @@ export function TimelineView({
         nextDays,
         todayDay,
         cfg.colWidth,
-        Math.max(240, el.clientWidth - 168),
+        Math.max(240, el.clientWidth - memberColWidth),
       );
     });
   }
@@ -250,19 +308,28 @@ export function TimelineView({
 
   function handleChangeZoom(nextZoom: TimelineZoom) {
     if (nextZoom === zoom) return;
+    if (nextZoom === "week") {
+      setZoom(nextZoom);
+      // 今天仍在当前可见范围内时回到本周，否则跟随焦点日
+      const todayVisible =
+        todayDay >= windowRange.startDay &&
+        todayDay <= windowRange.startDay + windowRange.totalDays - 1;
+      jumpToWeek(todayVisible ? todayDay : focusDay);
+      return;
+    }
     const el = scrollerRef.current;
     const nextCfg = TIMELINE_ZOOM_CONFIG[nextZoom];
     let anchorDay = focusDay;
     let offsetInTrack = 200;
     if (el && visibleDays.length > 0) {
       const centerPx =
-        el.scrollLeft + Math.max(160, (el.clientWidth - 168) / 2);
+        el.scrollLeft + Math.max(160, (el.clientWidth - memberColWidth) / 2);
       const colIdx = Math.min(
         visibleDays.length - 1,
         Math.max(0, Math.floor(centerPx / zoomCfg.colWidth)),
       );
       anchorDay = visibleDays[colIdx].dayIndex;
-      offsetInTrack = Math.max(120, (el.clientWidth - 168) / 2);
+      offsetInTrack = Math.max(120, (el.clientWidth - memberColWidth) / 2);
     }
     const nextStart = Math.min(
       windowRange.startDay,
@@ -296,7 +363,13 @@ export function TimelineView({
   // 接近左右边缘时连续扩展相邻日期并保持当前屏幕日期位置不跳动（§05.C）
   function handleTrackScroll(e: React.UIEvent<HTMLDivElement>) {
     const el = e.currentTarget;
+    if (skipScrollEventRef.current) {
+      skipScrollEventRef.current = false;
+      return;
+    }
     if (!visibleDays.length) return;
+    // 周视图整周刚好铺满视口时，视窗只由 今天/前后一周/日历 控制，不因滚动改焦点或扩展
+    if (zoom === "week" && el.scrollWidth <= el.clientWidth + 1) return;
     const colIdx = Math.min(
       visibleDays.length - 1,
       Math.max(0, Math.floor((el.scrollLeft + 120) / zoomCfg.colWidth)),
@@ -434,6 +507,9 @@ export function TimelineView({
   }
 
   const colTemplate = `var(--xt2-member-col-w) repeat(${visibleDays.length}, ${zoomCfg.colWidth}px)`;
+  const focusWeekStart = weekStartDay(focusDay);
+  const isFocusWeek = (day: number) =>
+    day >= focusWeekStart && day < focusWeekStart + 7;
 
   return (
     <section
@@ -499,7 +575,11 @@ export function TimelineView({
                 className="xt2-btn"
                 title="折叠周末时保留补班日。斜纹表示休息日，班表示补班。"
                 aria-pressed={showWeekends}
-                onClick={() => setShowWeekends((v) => !v)}
+                onClick={() => {
+                  const next = !showWeekends;
+                  setShowWeekends(next);
+                  if (zoom === "week") jumpToWeek(focusDay, next);
+                }}
               >
                 {showWeekends
                   ? "周末 ✓"
@@ -676,11 +756,11 @@ export function TimelineView({
                     : "需求"}
               </div>
 
-              {/* 连续日期列头 */}
+              {/* 连续日期列头（焦点所在周带浅色标记，与前后各 15% 的缓冲日区分） */}
               {visibleDays.map((day) => (
                 <div
                   key={day.dayIndex}
-                  className={`xt2-timeline-day-head${day.isWeekend && !workWeekends.has(day.dayIndex) ? " is-weekend" : ""}${day.isToday ? " is-today" : ""}`}
+                  className={`xt2-timeline-day-head${isFocusWeek(day.dayIndex) ? " is-week" : ""}${day.isWeekend && !workWeekends.has(day.dayIndex) ? " is-weekend" : ""}${day.isToday ? " is-today" : ""}`}
                 >
                   <span>{day.isToday ? "今天" : day.weekdayLabel}</span>
                   <strong className="xt2-timeline-day-num xt2-num">
@@ -752,7 +832,7 @@ export function TimelineView({
                         key={day.dayIndex}
                         data-day={dayMarker(day.dayIndex, calendar)}
                         title={dayMarker(day.dayIndex, calendar)}
-                        className={`xt2-timeline-bg-cell${day.isToday ? " is-today" : ""}`}
+                        className={`xt2-timeline-bg-cell${isFocusWeek(day.dayIndex) ? " is-week" : ""}${day.isToday ? " is-today" : ""}`}
                         style={{ gridColumn: colIdx + 1 }}
                       />
                     ))}

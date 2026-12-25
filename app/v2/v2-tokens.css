@@ -311,6 +311,11 @@
   background: var(--xt2-surface);
 }
 
+.xt2-timeline-day-head.is-week {
+  color: var(--xt2-text);
+  box-shadow: inset 0 -2px 0 rgba(96, 85, 216, 0.55);
+}
+
 .xt2-timeline-day-head.is-weekend {
   background: var(--xt2-weekend-bg);
 }
@@ -372,6 +377,10 @@
   border-right: 1px solid var(--xt2-border-subtle);
   grid-row: 1 / -1;
   min-height: 52px;
+}
+
+.xt2-timeline-bg-cell.is-week {
+  background: rgba(96, 85, 216, 0.05);
 }
 
 .xt2-timeline-bg-cell.is-weekend {

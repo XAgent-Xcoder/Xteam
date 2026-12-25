@@ -524,6 +524,27 @@ export function preserveAnchorScrollLeft(
   return Math.max(0, Math.round(idx * newColWidth - anchorViewportOffsetPx));
 }
 
+/** 所在周的周一（UTC 整日序号） */
+export function weekStartDay(dayIndex: number): number {
+  const weekday = new Date(dayIndex * MS_PER_DAY).getUTCDay();
+  return dayIndex - ((weekday + 6) % 7);
+}
+
+/**
+ * 周视图视窗：本周（周一至周日）约占看板 70%，前后各留约 15%。
+ * 展开周末时本周为 7 列，前后各补 1–2 天凑成 10 列；
+ * 折叠周末时本周为 5 列，前后各补 1 个工作日凑成 7 列（左侧需跨过被折叠的周末）。
+ */
+export function buildWeekWindow(
+  focusDay: number,
+  showWeekends: boolean,
+): { startDay: number; totalDays: number } {
+  const before = showWeekends ? 1 : 3;
+  const after = showWeekends ? 2 : 1;
+  const startDay = weekStartDay(focusDay) - before;
+  return { startDay, totalDays: before + 7 + after };
+}
+
 /**
  * 解析任务的计划时间跨度，并将缺少有效日期的任务分流进 unscheduled（A10）。
  * - 同时有 start 与 due（且 start <= due）：精确区间，inferredStart=false
